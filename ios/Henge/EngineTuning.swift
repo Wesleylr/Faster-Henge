@@ -20,6 +20,8 @@ enum EngineTuning {
         // base register) and far fewer display freezes with the refresh event (issue #164). The Mac tool leaves both off.
         "HV_GROUPS": "1",
         "HV_PVG_VBLANK": "1",
+        // Keep nested dyld shared-region TLB entries across process switches (PR #157).
+        "HV_SHARED_KEEP": "1",
         "HV_STATS": "10",      // seconds between engine stats lines in the log; 0 = off
     ]
 

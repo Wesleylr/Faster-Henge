@@ -1234,6 +1234,63 @@ int hv_tlb_check_all(HvCpu *cpu) {
     return bad;
 }
 
+/* HV_SHARED_KEEP=1: user entries stay live across a process switch when both address spaces reach them through the
+   same page table. xnu nests the dyld shared region: every process's level 2 entries for it point at the same level 3
+   tables, so a translation found through one of those tables is the same in every process that shares it. A switch
+   compares the old and the new process's level 2 entries over SHARED_CHUNKS 32 MB chunks from SHARED_LO (and the
+   level 1 entry's table attributes above them); where they are equal, the entries in that chunk are neither put aside
+   nor dropped. Nothing else changes: a TLBI by VA drops the slot whatever its ASID, and one by ASID drops every user
+   entry. 16 KB granule with more than a 36-bit user VA only (macOS's); anything else keeps nothing.
+   HV_SHARED_KEEP=2 (checking): also walks every live and stashed entry again after one kept switch in 64
+   (hv_tlb_check_all), counted as bad in the stats if any no longer matches. */
+#define SHARED_LO 0x180000000ull
+#define SHARED_CHUNKS 256 /* 8 GB */
+
+static int shared_keep_on(void) {
+    return hv_knob[HV_K_SHAREDKEEP];
+}
+
+/* Level 2 table of address space ttbr0's first 64 GB, or 0; the table attributes on the way in *attrs. */
+static uint64_t user_l2_table(HvCpu *cpu, uint64_t ttbr0, uint64_t *attrs) {
+    uint64_t tcr = cpu->tcr_el1;
+    int inputsize = 64 - (int)(tcr & 63);
+    if (granule_bits((tcr >> 14) & 3, 0) != 14 || inputsize <= 36 || inputsize > 48 || ((tcr >> 7) & 1)) return 0;
+    uint64_t t = ttbr0 & OA_MASK & ~1ull, d;
+    *attrs = 0;
+    for (int level = inputsize > 47 ? 0 : 1; level <= 1; level++) { /* index 0 at each: VAs below 64 GB */
+        if (read_desc(cpu->m, t, &d) != 0 || (d & 3) != 3) return 0;
+        *attrs = *attrs << 5 | d >> 59;
+        t = d & OA_MASK & ~((1ull << 14) - 1);
+    }
+    return t;
+}
+
+/* Chunks (bit c: SHARED_LO + c * 32 MB) that old and now reach through the same level 2 entry. */
+static int shared_chunks(HvCpu *cpu, uint64_t old, uint64_t now, uint64_t keep[SHARED_CHUNKS / 64]) {
+    memset(keep, 0, SHARED_CHUNKS / 8);
+    uint64_t ao = 0, an = 0, to = user_l2_table(cpu, old, &ao), tn = user_l2_table(cpu, now, &an);
+    if (!to || !tn || ao != an || to == tn) return 0; /* the same table: the same process, nothing to compare */
+    const uint64_t base_off = (SHARED_LO >> 25) * 8;
+    const uint64_t bytes = (uint64_t)SHARED_CHUNKS * 8;
+    HvRam *ro = ram_of(cpu->m, to + base_off), *rn = ram_of(cpu->m, tn + base_off);
+    if (!ro || !rn || to + base_off + bytes - ro->pa > ro->size || tn + base_off + bytes - rn->pa > rn->size) return 0;
+    const uint64_t *po = (const uint64_t *)(const void *)(ro->host + (to + base_off - ro->pa));
+    const uint64_t *pn = (const uint64_t *)(const void *)(rn->host + (tn + base_off - rn->pa));
+    int any = 0;
+    for (uint32_t c = 0; c < SHARED_CHUNKS; c++) {
+        uint64_t a = __atomic_load_n(&po[c], __ATOMIC_RELAXED);
+        uint64_t b = __atomic_load_n(&pn[c], __ATOMIC_RELAXED);
+        if (a == b && (a & 1)) keep[c / 64] |= 1ull << (c % 64), any = 1;
+    }
+    return any;
+}
+
+static int entry_kept(const HvTlbEntry *e, const uint64_t keep[SHARED_CHUNKS / 64]) {
+    uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) : e->write_tag + HV_TLB_ADJ;
+    uint64_t c = ((tag & 0x00ffffffffffffffull) - SHARED_LO) >> 25;
+    return c < SHARED_CHUNKS && (keep[c / 64] >> (c % 64) & 1);
+}
+
 /* TTBR0 went from old to now (a process switch): keep old's user entries
    aside, drop them from the TLB, and bring back now's if they were kept and no
    TLBI touched them since. */
@@ -1247,9 +1304,12 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
         hv_tlb_flush_user(cpu);
         return;
     }
+    uint32_t n = cpu->nuser_fills;
+    uint64_t keep[SHARED_CHUNKS / 64];
+    /* Compare L2 tables before walk_begin so other CPUs' remote TLBIs do not stall on this scan. */
+    int keeping = shared_keep_on() && old && n <= HV_USER_FILLS && shared_chunks(cpu, old, now, keep);
     walk_begin(cpu, HV_WALK_ANY);
     m->stats.tlb_flushes++;
-    uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
     HvTlbStash *s = NULL;
     if (old) {
@@ -1279,11 +1339,19 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
        between saves (the pass clears every code it set, below), and only this
        CPU's own thread touches it. */
     uint32_t k = 0;
+    uint32_t nkept = 0;
     if (n <= HV_USER_FILLS) {
         for (uint32_t i = 0; i < n; i++) {
             uint16_t code = cpu->user_fills[i];
             HvTlbEntry *e = &cpu->tlb[0] + code;
             if (!user_entry(e)) continue; /* the slot may hold a kernel page by now */
+            if (keeping && entry_kept(e, keep)) {
+                if (cpu->stash_ix[code] != 0xffff) {
+                    cpu->stash_ix[code] = 0xffff;
+                    cpu->user_fills[nkept++] = code; /* nkept <= i: the list is rewritten in place behind the read */
+                }
+                continue;
+            }
             if (s) {
                 uint32_t at = cpu->stash_ix[code];
                 if (at) s->ent[at - 1] = *e;
@@ -1298,7 +1366,8 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
             memset(e, 0x80, sizeof *e);
         }
         if (s)
-            for (uint32_t i = 0; i < n; i++) cpu->stash_ix[cpu->user_fills[i]] = 0;
+            for (uint32_t i = 0; i < k; i++) cpu->stash_ix[s->slot[i]] = 0;
+        for (uint32_t i = 0; i < nkept; i++) cpu->stash_ix[cpu->user_fills[i]] = 0;
     } else {
         /* The log overflowed, so it cannot say which entries are live: scan the
            tables. The scan visits each slot once, so the stash it fills needs no
@@ -1316,6 +1385,8 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
             }
     }
     if (s) s->n = k;
+    cpu->nuser_fills = nkept;
+    if (keeping && m->stats_interval) m->stats.shared_keeps++, m->stats.shared_kept += nkept;
 
     for (int i = 0; i < HV_STASHES; i++) {
         HvTlbStash *r = &p->stash[i];
@@ -1336,7 +1407,8 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
                 continue; /* its page had a TLBI while it was put aside (stash_drop_va) */
             HvTlbEntry *e = &cpu->tlb[0] + r->slot[j];
             *e = *from;
-            cpu->user_fills[cpu->nuser_fills++] = r->slot[j];
+            if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = r->slot[j];
+            cpu->nuser_fills++; /* past HV_USER_FILLS: the next flush scans the whole TLB */
             if (e->write_tag != HV_TLB_INVALID) {
                 const uint8_t *host = (const uint8_t *)(uintptr_t)(from->write_tag + HV_TLB_ADJ + from->addend);
                 HvRam *ram = ram_of_host(m, host);
@@ -1357,4 +1429,9 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
         break;
     }
     walk_end(cpu);
+    static _Thread_local uint32_t nth_kept;
+    if (keeping && shared_keep_on() >= 2 && !(nth_kept++ & 63) && hv_tlb_check_all(cpu)) {
+        if (m->stats_interval) m->stats.shared_bad++;
+        hv_tlb_flush_user(cpu);
+    }
 }
