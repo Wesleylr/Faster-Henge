@@ -270,9 +270,20 @@ static void put_ijc_jump(Emit *e, int check) {
         put(e, 0x35000000u | 6);                            /* cbnz w6, exit (x15 still the VA) */
     }
     /* The tag, VA ^ salt, also picks the slot (hv_ijc_index), so each address
-       space's copy of shared library code gets its own slots. */
+       space's copy of shared library code gets its own slots — unless HV_SHARED_IJC
+       is on, in which case EL0 targets in [0x180000000, 0x280000000) use
+       ijc_shared_salt (which equals ijc_salt[0] for non-sharing processes). */
     uint32_t salt = HV_CPU_IJC_SALT + 8 * (e->flags & HV_BLOCK_EL1);
-    put(e, LDR_X(6, 28, salt));
+    int shared_ijc = !(e->flags & HV_BLOCK_EL1) && hv_knob[HV_K_SHAREDIJC];
+    if (shared_ijc) {
+        put(e, UBFM_X(7, 15, 31, 63));                      /* lsr x7, x15, #31 */
+        put(e, 0xd1000000u | (3u << 10) | (7u << 5) | 7u);  /* sub x7, x7, #3: 0 iff in [0x180000000, 0x200000000) */
+        put(e, LDR_X(6, 28, HV_CPU_IJC_SHARED_SALT));
+        put(e, CBZ_X(7) | (2u << 5));                       /* skip private load on shared-region target */
+        put(e, LDR_X(6, 28, salt));
+    } else {
+        put(e, LDR_X(6, 28, salt));
+    }
     put(e, 0xca000000u | 6 << 16 | 15 << 5 | 15);           /* eor x15, x15, x6: the tag */
     put(e, 0xca400000u | 15 << 16 | 16 << 10 | 15 << 5 | 7); /* eor x7, x15, x15, lsr #16 */
     put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);  /* eor x7, x7, x15, lsr #46 */
@@ -294,8 +305,18 @@ static void put_ijc_jump(Emit *e, int check) {
     put(e, LDR_X(6, 6, 24));
     put(e, BR_X(6));
     patch_branch(&e->w[to_miss], (int64_t)e->n - to_miss);  /* miss: x15 is the tag, so the VA is x15 ^ salt */
-    put(e, LDR_X(7, 28, salt));
-    put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15: the VA */
+    if (shared_ijc) {
+        put(e, LDR_X(7, 28, HV_CPU_IJC_SHARED_SALT));
+        put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);        /* eor x7, x7, x15: candidate shared VA */
+        put(e, UBFM_X(6, 7, 31, 63));                       /* lsr x6, x7, #31 */
+        put(e, 0xd1000000u | (3u << 10) | (6u << 5) | 6u);  /* sub x6, x6, #3: 0 iff in [0x180000000, 0x200000000) */
+        put(e, CBZ_X(6) | (3u << 5));                       /* keep x7 if shared */
+        put(e, LDR_X(7, 28, salt));
+        put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);        /* eor x7, x7, x15: private VA */
+    } else {
+        put(e, LDR_X(7, 28, salt));
+        put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);        /* eor x7, x7, x15: the VA */
+    }
     put(e, STR_X(30, 28, HV_CPU_X(30)));
     put(e, LDR_X(15, 28, HV_CPU_IJC_THUNK));
     put(e, BLR_X(15));                                      /* the block exists? then the thunk goes there */

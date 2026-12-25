@@ -293,7 +293,7 @@ static void *fast_resume(HvCpu *cpu) {
     int kernel = flags & HV_BLOCK_EL1;
     uint64_t va = cpu->pc;
     if ((int)((va >> 55) & 1) != kernel || (va & 3)) return NULL;
-    uint64_t tag = va ^ cpu->ijc_salt[kernel];
+    uint64_t tag = va ^ hv_ijc_salt_for(cpu, va, kernel);
     uint64_t *ent = p->ijc + (size_t)(flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2;
     void *code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
     if (!code) code = hv_ijc_resolve(cpu, va, flags); /* made already but not cached: cache it */
@@ -727,6 +727,8 @@ static void print_stats(HvCpu *cpu, int force) {
             fprintf(stderr, "  shared tables kept live: %.0f switches/s (%.0f entries each), %.0f checks found one stale\n", RATE(shared_keeps),
                     s->shared_keeps - last.shared_keeps ? (double)(s->shared_kept - last.shared_kept) / (s->shared_keeps - last.shared_keeps) : 0.0,
                     (double)(s->shared_bad - last.shared_bad));
+        if (s->shared_ijc_hits != last.shared_ijc_hits || s->shared_ijc_misses != last.shared_ijc_misses)
+            fprintf(stderr, "  shared IJC switches: %.0f/s shared, %.0f/s private fallback\n", RATE(shared_ijc_hits), RATE(shared_ijc_misses));
         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",
                 RATE(tlb_miss_kind[0]) / 1e3, RATE(tlb_miss_kind[1]) / 1e3, RATE(tlb_miss_kind[2]) / 1e3, RATE(tlb_miss_kind[3]) / 1e3);
         fprintf(stderr, "  slow mem causes K/s: mmio %.0f code-page write %.0f page end %.0f tlb miss %.0f other %.0f entry-but-tag %.0f\n",
@@ -1044,7 +1046,7 @@ static int run_loop(HvCpu *cpu, int one) {
         if (m->chain && b->va != m->stop_pc && b->va != m->stop_pc2 && (int)((b->va >> 55) & 1) == kernel) {
             HvPerCpu *pcs = cpu->pc_state;
             uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
-            uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
+            uint64_t tag = b->va ^ hv_ijc_salt_for(cpu, b->va, kernel);
             uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
             if (why == 5 && (ent[0] == tag || ent[2] == tag)) {
                 why = 4; /* it was cached: not a miss */

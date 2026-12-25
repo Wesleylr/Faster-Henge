@@ -30,6 +30,7 @@
 #define CPU_LAST_STUB 0x3c8
 #define CPU_REFILL_RET 0x438
 #define CPU_IJC_SALT 0x3d8
+#define CPU_IJC_SHARED_SALT 0x518
 #define CPU_IJC_TAB 0x440
 #define CPU_MISS_SITE 0x3e8
 #define IJC_BITS 18
@@ -351,6 +352,13 @@ _hv_xjump_thunk:
     and x6, x15, #1
     add x6, x28, x6, lsl #3
     ldr x6, [x6, #CPU_IJC_SALT]
+    tbnz x15, #0, 5f
+    ldr x7, [x7, #8]
+    lsr x7, x7, #31
+    sub x7, x7, #3
+    cbnz x7, 5f
+    ldr x6, [x28, #CPU_IJC_SHARED_SALT]
+5:  ldr x7, [x28, #CPU_REFILL_RET]
     and x15, x15, #15
     add x15, x28, x15, lsl #3
     ldr x15, [x15, #CPU_IJC_TAB]  // this flags value's table

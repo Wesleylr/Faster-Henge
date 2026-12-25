@@ -624,6 +624,85 @@ int main(void) {
         hv_knob[HV_K_SHAREDKEEP] = 0;
     }
 
+    /* HV_SHARED_IJC: processes with identical [0x180000000, 0x280000000) L2 tables share
+       ijc_shared_salt; a process with a different L2 table falls back to ijc_salt[0];
+       VA drop clears the shared slot while ASID drop preserves it for other processes. */
+    {
+        static HvCpu c5;
+        hv_cpu_reset_index(&c5, &m, 3);
+        c5.sctlr_el1 = 1, c5.mair_el1 = 0x00ff;
+        c5.tcr_el1 = 17 | 2u << 14 | 25u << 16 | 1u << 30 | 1u << 23 | 5ull << 32;
+        uint64_t ra = alloc_table(), rb = alloc_table(), rc = alloc_table();
+        const uint64_t leaf = PT_PA + PT_SIZE - 0x4000;
+        const uint64_t shared = 0x180004000ull, other = 0x182004000ull;
+        map(ra, 14, 47, shared, 3, leaf | PAGE | AF | AP(1), 0);
+        map(rb, 14, 47, other, 3, leaf | PAGE | AF | AP(1), 0);
+        map(rc, 14, 47, shared, 3, leaf | PAGE | AF | AP(1), 0);
+        /* Make B share A's chunk 0 plus lazily map an extra chunk 1; C keeps its own conflicting L3 table. */
+        uint64_t l2a = host(ra)[0] & 0x0000ffffffffc000ull, l2b = host(rb)[0] & 0x0000ffffffffc000ull;
+        host(l2b)[shared >> 25] = host(l2a)[shared >> 25];
+        const uint64_t A = 1ull << 48 | ra, B = 2ull << 48 | rb, C = 3ull << 48 | rc;
+
+        hv_knob[HV_K_SHAREDIJC] = 1;
+        c5.ttbr0_el1 = A;
+        hv_ijc_reset(&c5, 0);
+        uint64_t sa_priv = c5.ijc_salt[0], sa_sh = c5.ijc_shared_salt;
+        checks++;
+        if (!sa_sh || sa_sh == sa_priv) printf("  FAIL shared ijc A: sh=%llx priv=%llx\n", (unsigned long long)sa_sh, (unsigned long long)sa_priv), failures++;
+
+        /* Fill a shared-region block under A, then switch to B: same shared salt and slot hit. */
+        HvBlock blk = {0};
+        blk.va = shared;
+        blk.pa = leaf;
+        blk.flags = 0;
+        blk.code = (void *)(uintptr_t)0xdeadbeef0000ull;
+        hv_ijc_fill(&c5, &blk);
+
+        c5.ttbr0_el1 = B;
+        hv_ijc_switch(&c5);
+        checks++;
+        if (c5.ijc_shared_salt != sa_sh || c5.ijc_salt[0] == sa_priv)
+            printf("  FAIL shared ijc B: sh=%llx expected=%llx\n", (unsigned long long)c5.ijc_shared_salt, (unsigned long long)sa_sh), failures++;
+
+        /* Dropping A's ASID must not drop B's shared slot. */
+        hv_ijc_drop_asid(&c5, 1);
+        uint64_t *tab0 = c5.pc_state->ijc;
+        uint64_t tag = shared ^ c5.ijc_shared_salt;
+        uint64_t *ent = tab0 + (size_t)hv_ijc_index(tag) * 2;
+        checks++;
+        if (ent[0] != tag || ent[1] != (uint64_t)(uintptr_t)blk.code)
+            printf("  FAIL shared ijc survived ASID drop\n"), failures++;
+
+        /* C has a different L2 table in shared region: must fall back to its private salt. */
+        c5.ttbr0_el1 = C;
+        hv_ijc_switch(&c5);
+        checks++;
+        if (c5.ijc_shared_salt != c5.ijc_salt[0] || c5.ijc_shared_salt == sa_sh)
+            printf("  FAIL shared ijc C fallback: sh=%llx priv=%llx\n", (unsigned long long)c5.ijc_shared_salt, (unsigned long long)c5.ijc_salt[0]), failures++;
+
+        /* VA drop on shared address clears the shared slot even when keyed to ASID 2. */
+        hv_ijc_drop_va(&c5, shared, 2);
+        checks++;
+        if (ent[0] != 0) printf("  FAIL shared ijc VA drop left tag=%llx\n", (unsigned long long)ent[0]), failures++;
+
+        /* All-ASID (asid < 0) VA drop on one page must clear only that page and preserve other cached pages. */
+        c5.ttbr0_el1 = B;
+        hv_ijc_switch(&c5);
+        HvBlock blk2 = blk;
+        blk2.va = shared + 0x4000;
+        hv_ijc_fill(&c5, &blk);
+        hv_ijc_fill(&c5, &blk2);
+        hv_ijc_drop_va(&c5, shared, -1);
+        uint64_t tag2 = blk2.va ^ c5.ijc_shared_salt;
+        uint64_t *ent2 = tab0 + (size_t)hv_ijc_index(tag2) * 2;
+        checks++;
+        if (ent[0] != 0) printf("  FAIL all-ASID VA drop did not clear target page\n"), failures++;
+        checks++;
+        if (ent2[0] != tag2) printf("  FAIL all-ASID VA drop cleared unrelated shared page\n"), failures++;
+
+        hv_knob[HV_K_SHAREDIJC] = 0;
+    }
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

@@ -174,6 +174,11 @@ static int current_asid(HvCpu *cpu) {
     return (cpu->tcr_el1 >> 22) & 1 ? -1 : (int)(cpu->ttbr0_el1 >> 48);
 }
 
+#define SHARED_IJC_LO     0x180000000ull
+#define SHARED_IJC_CHUNKS 64u /* 2 GB: [0x180000000, 0x200000000) */
+
+static uint64_t user_l2_table(HvCpu *cpu, uint64_t ttbr0, uint64_t *attrs);
+
 /* ---- the (user id, page) set ---- */
 
 static uint64_t ucode_key(uint32_t cid, uint64_t va) {
@@ -200,7 +205,7 @@ static int ucode_has(HvPerCpu *m, uint32_t cid, uint64_t va) {
 
 void hv_ucode_add(HvCpu *cpu, uint64_t va) {
     HvPerCpu *m = cpu->pc_state;
-    uint32_t cid = (uint32_t)(cpu->ijc_salt[0] >> 48);
+    uint32_t cid = (uint32_t)(hv_ijc_salt_for(cpu, va, 0) >> 48);
     if (!m || !cid) return;
     uint64_t key = ucode_key(cid, va);
     uint32_t i = ucode_slot(key);
@@ -210,7 +215,7 @@ void hv_ucode_add(HvCpu *cpu, uint64_t va) {
         ucode_clear(m);
         hv_ijc_reset(cpu, 0);
         hv_ijc_switch(cpu);
-        cid = (uint32_t)(cpu->ijc_salt[0] >> 48);
+        cid = (uint32_t)(hv_ijc_salt_for(cpu, va, 0) >> 48);
         key = ucode_key(cid, va);
         i = ucode_slot(key);
     }
@@ -222,7 +227,12 @@ void hv_ucode_add(HvCpu *cpu, uint64_t va) {
 static uint16_t fresh_cid(HvCpu *cpu) {
     if (cpu->next_cid == 0 || cpu->next_cid > 0xffff) {
         if (cpu->pc_state && cpu->pc_state->cid_chunks) memset(cpu->pc_state->cid_chunks, 0, 65536 * sizeof *cpu->pc_state->cid_chunks);
-        if (cpu->pc_state) cpu->pc_state->last_fill[0] = cpu->pc_state->last_fill[1] = 0;
+        if (cpu->pc_state) {
+            cpu->pc_state->last_fill[0] = cpu->pc_state->last_fill[1] = 0;
+            cpu->pc_state->shared_cid = 0;
+            cpu->pc_state->shared_l2_valid = 0;
+            cpu->pc_state->shared_private = 0;
+        }
         ijc_clear(cpu, 0);
         ucode_clear(cpu->pc_state);
         memset(cpu->asid_cid, 0, sizeof cpu->asid_cid);
@@ -250,11 +260,122 @@ static int ret_new_remote(HvCpu *cpu, int kernel) {
     return 1;
 }
 
+/* Update cpu->ijc_shared_salt for the current TTBR0. Processes whose 4 GB
+   [0x180000000, 0x280000000) L2 descriptors (and L1 table attributes) match
+   the snapshot byte-for-byte share cpu->shared_cid; any other process falls
+   back seamlessly to its own private ijc_salt[0]. */
+static void ijc_clear_page(HvCpu *cpu, uint64_t page, int kernel, uint64_t salt, int local);
+
+static void ijc_drop_shared_chunk(HvCpu *cpu, uint32_t chunk) {
+    HvPerCpu *pcs = cpu->pc_state;
+    if (!pcs || !pcs->shared_cid) return;
+    uint32_t scid = pcs->shared_cid;
+    uint64_t c = (SHARED_IJC_LO >> 25) + chunk;
+    if (!(pcs->cid_chunks[scid][(c & 255) >> 6] >> (c & 63) & 1)) return;
+    uint64_t ssalt = (uint64_t)scid << 48;
+    uint64_t base = SHARED_IJC_LO + ((uint64_t)chunk << 25);
+    for (uint64_t p = 0; p < (1ull << 11); p++) {
+        uint64_t pg = base + (p << HV_TLB_PAGE_BITS);
+        if (ucode_has(pcs, scid, pg)) ijc_clear_page(cpu, pg, 0, ssalt, 1);
+    }
+}
+
+/* Update cpu->ijc_shared_salt for the current TTBR0. Processes that share at
+   least one non-private 32 MB L2 chunk in [0x180000000, 0x200000000) (and the
+   same L1 table attrs) share cpu->shared_cid. Any chunk whose L2 descriptor
+   differs across processes (such as COW __DATA segments) is marked in
+   pcs->shared_private, cleared from shared_cid if present, and never cached
+   under shared_cid again. */
+static void ijc_update_shared(HvCpu *cpu) {
+    HvPerCpu *pcs = cpu->pc_state;
+    if (!hv_knob[HV_K_SHAREDIJC] || current_asid(cpu) < 0 || !cpu->m || !pcs) {
+        cpu->ijc_shared_salt = cpu->ijc_salt[0];
+        return;
+    }
+    uint64_t attrs = 0, l2 = user_l2_table(cpu, cpu->ttbr0_el1, &attrs);
+    const uint64_t base_off = (SHARED_IJC_LO >> 25) * 8;
+    const uint64_t bytes = (uint64_t)SHARED_IJC_CHUNKS * 8;
+    HvRam *r = l2 ? ram_of(cpu->m, l2 + base_off) : NULL;
+    if (!r || l2 + base_off + bytes - r->pa > r->size) {
+        cpu->ijc_shared_salt = cpu->ijc_salt[0];
+        return;
+    }
+    const uint64_t *p = (const uint64_t *)(const void *)(r->host + (l2 + base_off - r->pa));
+    uint64_t cur[SHARED_IJC_CHUNKS];
+    int any = 0;
+    for (uint32_t i = 0; i < SHARED_IJC_CHUNKS; i++) {
+        uint64_t d = __atomic_load_n(&p[i], __ATOMIC_RELAXED);
+        cur[i] = d;
+        if (d & 1) any = 1;
+    }
+    if (!any) {
+        cpu->ijc_shared_salt = cpu->ijc_salt[0];
+        return;
+    }
+    if (!pcs->shared_l2_valid) {
+        memcpy(pcs->shared_l2, cur, sizeof cur);
+        pcs->shared_l1_attrs = attrs;
+        pcs->shared_private = 0;
+        pcs->shared_l2_valid = 1;
+    } else {
+        if (attrs != pcs->shared_l1_attrs) {
+            if (cpu->m->stats_interval) cpu->m->stats.shared_ijc_misses++;
+            cpu->ijc_shared_salt = cpu->ijc_salt[0];
+            return;
+        }
+        int matched = 0;
+        uint64_t new_priv = 0;
+        for (uint32_t i = 0; i < SHARED_IJC_CHUNKS; i++) {
+            if (pcs->shared_private & (1ull << i)) continue;
+            uint64_t a = pcs->shared_l2[i], b = cur[i];
+            if ((a & 1) && (b & 1)) {
+                if (a == b) matched++;
+                else new_priv |= 1ull << i;
+            }
+        }
+        if (!matched) {
+            if (cpu->m->stats_interval) cpu->m->stats.shared_ijc_misses++;
+            cpu->ijc_shared_salt = cpu->ijc_salt[0];
+            return;
+        }
+        if (new_priv) {
+            pcs->shared_private |= new_priv;
+            for (uint32_t i = 0; i < SHARED_IJC_CHUNKS; i++)
+                if (new_priv & (1ull << i)) ijc_drop_shared_chunk(cpu, i);
+        }
+        /* Merge newly faulted non-private shared chunks from this verified member. */
+        for (uint32_t i = 0; i < SHARED_IJC_CHUNKS; i++)
+            if (!(pcs->shared_private & (1ull << i)) && !(pcs->shared_l2[i] & 1) && (cur[i] & 1))
+                pcs->shared_l2[i] = cur[i];
+    }
+    if (!pcs->shared_cid) {
+        uint16_t scid = fresh_cid(cpu);
+        /* If fresh_cid wrapped and cleared asid_cid, restore the current ASID's cid too. */
+        int asid = current_asid(cpu);
+        if (asid >= 0 && !cpu->asid_cid[asid]) {
+            uint64_t base = cpu->ttbr0_el1 & OA_MASK & ~1ull;
+            cpu->asid_cid[asid] = fresh_cid(cpu);
+            cpu->asid_base[asid] = base;
+            cpu->cid_asid[cpu->asid_cid[asid]] = (uint16_t)asid;
+            cpu->asid_log[cpu->nasid_log++] = (uint16_t)asid;
+            cpu->ijc_salt[0] = (uint64_t)cpu->asid_cid[asid] << 48;
+            memcpy(pcs->shared_l2, cur, sizeof cur);
+            pcs->shared_l1_attrs = attrs;
+            pcs->shared_private = 0;
+            pcs->shared_l2_valid = 1;
+        }
+        pcs->shared_cid = scid;
+    }
+    if (cpu->m->stats_interval) cpu->m->stats.shared_ijc_hits++;
+    cpu->ijc_shared_salt = (uint64_t)pcs->shared_cid << 48;
+}
+
 void hv_ijc_switch(HvCpu *cpu) {
     int asid = current_asid(cpu);
     ret_new(cpu, 0); /* a switch forgets the old process's returns: its frames miss once at worst */
     if (asid < 0) { /* no ASIDs to tell processes apart: a switch forgets the old one */
         cpu->ijc_salt[0] = (uint64_t)fresh_cid(cpu) << 48;
+        cpu->ijc_shared_salt = cpu->ijc_salt[0];
         return;
     }
     uint64_t base = cpu->ttbr0_el1 & OA_MASK & ~1ull;
@@ -266,6 +387,7 @@ void hv_ijc_switch(HvCpu *cpu) {
         if (cpu->nasid_log <= HV_ASID_LOG) cpu->nasid_log++;
     }
     cpu->ijc_salt[0] = (uint64_t)cpu->asid_cid[asid] << 48;
+    ijc_update_shared(cpu);
 }
 
 void hv_ijc_drop_asid(HvCpu *cpu, uint16_t asid) {
@@ -301,7 +423,12 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
     else
         memset(cpu->asid_cid, 0, sizeof cpu->asid_cid);
     cpu->nasid_log = 0;
-    if (cpu->pc_state) cpu->pc_state->last_fill[0] = 0;
+    if (cpu->pc_state) {
+        cpu->pc_state->shared_cid = 0;
+        cpu->pc_state->shared_l2_valid = 0;
+        cpu->pc_state->shared_private = 0;
+        cpu->pc_state->last_fill[0] = 0;
+    }
     hv_ijc_switch(cpu);
 }
 
@@ -469,8 +596,28 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
             m->stats.reset_why[kernel ? 3 : 2]++;
             uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
             if (kernel) ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], !remote);
-            else if (asid < 0) m->stats.reset_why[5]++, hv_ijc_reset(cpu, 0); /* every address space: their slots differ, so start the user half over */
-            else ijc_clear_page(cpu, page, 0, current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48, !remote);
+            else if (asid < 0) {
+                /* Drop just this page from every live user cid (and shared_cid) instead of resetting the whole user half. */
+                if (current_asid(cpu) < 0) {
+                    ijc_clear_page(cpu, page, 0, cpu->ijc_salt[0], 1);
+                } else if (cpu->nasid_log > HV_ASID_LOG) {
+                    m->stats.reset_why[5]++;
+                    hv_ijc_reset(cpu, 0);
+                } else {
+                    for (uint32_t k = 0; k < cpu->nasid_log; k++) {
+                        uint32_t cid = cpu->asid_cid[cpu->asid_log[k]];
+                        if (cid && ucode_has(p, cid, page)) ijc_clear_page(cpu, page, 0, (uint64_t)cid << 48, 1);
+                    }
+                    if (p->shared_cid && ucode_has(p, p->shared_cid, page))
+                        ijc_clear_page(cpu, page, 0, (uint64_t)p->shared_cid << 48, 1);
+                }
+            } else ijc_clear_page(cpu, page, 0, current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48, !remote);
+        }
+        /* A shared-region VA may also live under p->shared_cid. */
+        if (!kernel && asid >= 0 && hv_va_in_shared_ijc(va) && p->shared_cid && ucode_has(p, p->shared_cid, va)) {
+            m->stats.reset_why[2]++;
+            uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+            ijc_clear_page(cpu, page, 0, (uint64_t)p->shared_cid << 48, !remote);
         }
     }
     return 1;
@@ -523,6 +670,36 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
         return;
     }
     if (asid == current_asid(cpu) || current_asid(cpu) < 0) ret_new(cpu, 0);
+    /* Also drop any shared-region entries if the range overlaps [SHARED_IJC_LO, SHARED_IJC_LO + 4 GB). */
+    if (cpu->pc_state && cpu->pc_state->shared_cid && va < SHARED_IJC_LO + ((uint64_t)SHARED_IJC_CHUNKS << 25) && va + len > SHARED_IJC_LO) {
+        HvPerCpu *pcs = cpu->pc_state;
+        uint64_t lo = va > SHARED_IJC_LO ? va : SHARED_IJC_LO;
+        uint64_t hi = va + len < SHARED_IJC_LO + ((uint64_t)SHARED_IJC_CHUNKS << 25) ? va + len : SHARED_IJC_LO + ((uint64_t)SHARED_IJC_CHUNKS << 25);
+        uint32_t scid = pcs->shared_cid;
+        uint64_t sfirst = lo >> HV_TLB_PAGE_BITS, slast = (hi - 1) >> HV_TLB_PAGE_BITS;
+        uint64_t sc0 = lo >> 25, sc1 = (hi - 1) >> 25, sn = 0;
+        for (uint64_t c = sc0; c <= sc1 && sn < 4096; c++)
+            if (pcs->cid_chunks[scid][(c & 255) >> 6] >> (c & 63) & 1) {
+                uint64_t a = c << 11 > sfirst ? c << 11 : sfirst, b = ((c + 1) << 11) - 1 < slast ? ((c + 1) << 11) - 1 : slast;
+                sn += b - a + 1;
+            }
+        if (sn >= 4096) {
+            pcs->shared_cid = 0;
+            pcs->shared_l2_valid = 0;
+            ijc_update_shared(cpu);
+        } else if (sn > 0) {
+            uint64_t ssalt = (uint64_t)scid << 48;
+            for (uint64_t c = sc0; c <= sc1; c++) {
+                if (!(pcs->cid_chunks[scid][(c & 255) >> 6] >> (c & 63) & 1)) continue;
+                uint64_t a = c << 11 > sfirst ? c << 11 : sfirst, b = ((c + 1) << 11) - 1 < slast ? ((c + 1) << 11) - 1 : slast;
+                for (uint64_t p = a; p <= b; p++)
+                    if (ucode_has(pcs, scid, p << HV_TLB_PAGE_BITS)) {
+                        m->stats.reset_why[2]++;
+                        ijc_clear_page(cpu, p << HV_TLB_PAGE_BITS, 0, ssalt, 1);
+                    }
+            }
+        }
+    }
     uint64_t salt = current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48;
     uint32_t cid = (uint32_t)(salt >> 48);
     if (!cid) return; /* nothing cached for it */
@@ -908,30 +1085,37 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
     HvPerCpu *pcs = cpu->pc_state;
     int kernel = b->flags & HV_BLOCK_EL1;
     uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
-    uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
+    uint64_t salt = hv_ijc_salt_for(cpu, b->va, kernel);
+    /* Never cache a chunk marked private/conflicting under shared_cid. */
+    if (!kernel && pcs->shared_cid && salt == ((uint64_t)pcs->shared_cid << 48)) {
+        uint64_t chunk = (b->va - SHARED_IJC_LO) >> 25;
+        if (chunk < SHARED_IJC_CHUNKS && (pcs->shared_private & (1ull << chunk))) return;
+    }
+    uint64_t tag = b->va ^ salt;
     uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
     if (ent[0] != tag && ent[0]) ent[2] = ent[0], ent[3] = ent[1]; /* way 0's goes to way 1 (over this one's, if there) */
     ent[0] = tag;
     ent[1] = (uint64_t)(uintptr_t)b->code;
     pcs->ijc_tables_used |= 1u << (b->flags & (HV_IJC_TABLES - 1));
     {   /* the page's hint: which piece has a target now */
-        uint64_t key = ((b->va & ~(uint64_t)PAGE_MASK) ^ cpu->ijc_salt[kernel]) | 1, bit = 1ull << ((b->va >> 8) & 63);
+        uint64_t key = ((b->va & ~(uint64_t)PAGE_MASK) ^ salt) | 1, bit = 1ull << ((b->va >> 8) & 63);
         __typeof__(pcs->ijc_hint[0][0]) *h = &pcs->ijc_hint[kernel][hint_slot(key)];
         if (h->key == key) h->bits |= bit;
         else if (!h->key) h->bits = bit, __atomic_store_n(&h->key, key, __ATOMIC_RELEASE);
         else if (h->key != ~0ull) h->bits = ~0ull, __atomic_store_n(&h->key, ~0ull, __ATOMIC_RELEASE);
     }
     /* The filters below are per page: the next fill is mostly in the same one. */
-    uint64_t pkey = (b->va & ~(uint64_t)PAGE_MASK) ^ cpu->ijc_salt[kernel] ^ 1;
+    uint64_t pkey = (b->va & ~(uint64_t)PAGE_MASK) ^ salt ^ 1;
     if (pcs->last_fill[kernel] == pkey) return;
     if (!kernel) {
         hv_ucode_add(cpu, b->va);
+        salt = hv_ijc_salt_for(cpu, b->va, 0); /* the salt after any reset in ucode_add */
         uint32_t h = (uint32_t)(b->va >> HV_TLB_PAGE_BITS) & 0xffff;
         pcs->ijc_pages[0][h >> 6] |= 1ull << (h & 63);
-        uint32_t ch = (uint32_t)(b->va >> 25) & 255, cid = (uint32_t)(cpu->ijc_salt[0] >> 48); /* the id after any reset in ucode_add */
+        uint32_t ch = (uint32_t)(b->va >> 25) & 255, cid = (uint32_t)(salt >> 48);
         pcs->cid_chunks[cid][ch >> 6] |= 1ull << (ch & 63);
     }
-    uint32_t k = hv_ijc_key(b->va, cpu->ijc_salt[kernel]);
+    uint32_t k = hv_ijc_key(b->va, salt);
     if (!(pcs->ijc_keyed[k >> 6] >> (k & 63) & 1)) {
         pcs->ijc_keyed[k >> 6] |= 1ull << (k & 63);
         if (++pcs->ijc_keyed_count > (1u << 17)) { /* an eighth full: start the cache and the filter over */
@@ -942,7 +1126,7 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
             pcs->ijc_keyed_count = 0;
         }
     }
-    pcs->last_fill[kernel] = (b->va & ~(uint64_t)PAGE_MASK) ^ cpu->ijc_salt[kernel] ^ 1; /* the salt after any reset above */
+    pcs->last_fill[kernel] = (b->va & ~(uint64_t)PAGE_MASK) ^ hv_ijc_salt_for(cpu, b->va, kernel) ^ 1; /* the salt after any reset above */
 }
 
 /* An indirect-branch cache miss in translated code, before the dispatcher: if
@@ -1004,6 +1188,8 @@ void hv_ijc_drop_code_page(HvCpu *cpu, uint64_t v) {
         uint32_t cid = cpu->asid_cid[cpu->asid_log[k]];
         if (cid && ucode_has(cpu->pc_state, cid, page)) ijc_clear_page(cpu, page, 0, (uint64_t)cid << 48, 1);
     }
+    if (cpu->pc_state->shared_cid && ucode_has(cpu->pc_state, cpu->pc_state->shared_cid, page))
+        ijc_clear_page(cpu, page, 0, (uint64_t)cpu->pc_state->shared_cid << 48, 1);
 }
 
 int hv_ijc_fill_checked(HvCpu *cpu, HvBlock *b) {
@@ -1067,12 +1253,12 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
     }
     if (m->stats_interval) { /* what the fill replaces, as the dispatcher counts it */
         uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
-        uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
+        uint64_t tag = b->va ^ hv_ijc_salt_for(cpu, b->va, kernel);
         uint64_t old = t[(size_t)hv_ijc_index(tag) * 2];
         int k = !old ? 0 : (old >> 48) != (tag >> 48) ? 1 : 2;
         if (k == 1) {
             uint32_t c = (uint32_t)(old >> 48);
-            if (!(kernel ? (c ^ 0xffff) == cpu->kernel_gen : cpu->asid_cid[cpu->cid_asid[c]] == c)) k = 3;
+            if (!(kernel ? (c ^ 0xffff) == cpu->kernel_gen : (c == pcs->shared_cid || cpu->asid_cid[cpu->cid_asid[c]] == c))) k = 3;
         }
         m->stats.light_kind[k]++;
         m->stats.ijc_light++;
