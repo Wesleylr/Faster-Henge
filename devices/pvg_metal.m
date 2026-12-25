@@ -68,6 +68,8 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     id object;
     MTLComputePipelineDescriptor *compute_descriptor;
     NSMutableDictionary<NSNumber *, id<MTLComputePipelineState>> *compute_variants;
+    MTLTileRenderPipelineDescriptor *tile_descriptor;
+    NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *tile_variants;
     uint32_t entry[3];
     /* A buffer's guest pages, mapped contiguously. */
     uint8_t *mapped;
@@ -156,6 +158,8 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     BOOL pipeline_set; /* in the open encoder */
     HvObject *bound_compute;
     id<MTLComputePipelineState> active_compute;
+    HvObject *bound_tile;
+    id<MTLRenderPipelineState> active_tile;
     BOOL tess_factors; /* so is a tessellation factor buffer */
     uint32_t pre_raster_samples, pre_imageblock, pre_threadgroup, pre_tile_w, pre_tile_h; /* for the next pass */
     BOOL tracing; /* HV_PVG_TRACE_FILE exists: say what each exec draws */
@@ -775,6 +779,7 @@ static unsigned long long archive_cap(void) {
             MTLRenderPipelineDescriptor *rp = descriptor;
             objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"%@ / %@ -> fmt %lu blend %d", rp.vertexFunction.name, rp.fragmentFunction.name, (unsigned long)rp.colorAttachments[0].pixelFormat, (int)rp.colorAttachments[0].blendingEnabled], OBJC_ASSOCIATION_RETAIN);
         }
+        if (state && tag == 0x33) o->tile_descriptor = descriptor;
         return state;
     }
     if (tag == 0xb) { /* compute pipeline: {tag, size, ref, length, data} */
@@ -1685,7 +1690,10 @@ typedef struct {
         if (r.size >= 4 + U32(0) * 4ull) [self useHeaps:(const uint32_t *)(r.p + 4) count:U32(0) task:task encoder:e stages:-1];
         break;
     case 116: { /* Metal crashes on a missing pipeline, and on drawing without one */
-        id state = [self get:U32(0) task:task];
+        HvObject *po = [self object:U32(0) task:task];
+        id state = po ? po->object : nil;
+        bound_tile = (po && po->tile_descriptor) ? po : nil;
+        active_tile = bound_tile ? state : nil;
         if (state) [e setRenderPipelineState:state];
         pipeline_set = state != nil;
         if (tracing) fprintf(stderr, "trace:  pipeline %u %s\n", U32(0), [objc_getAssociatedObject(state, "hvname") UTF8String]);
@@ -2017,6 +2025,7 @@ typedef struct {
     case 155: {
         MTLSize s;
         memcpy(&s, r.p, sizeof s);
+        if (![self prepareTileGroup:s encoder:e]) break;
         [e dispatchThreadsPerTile:s];
         break;
     }
@@ -2025,6 +2034,7 @@ typedef struct {
         MTLRegion region;
         memcpy(&s, r.p, sizeof s);
         memcpy(&region, r.p + sizeof s, sizeof region);
+        if (![self prepareTileGroup:s encoder:e]) break;
         SEL sel = sel_registerName("dispatchThreadsPerTile:inRegion:");
         if ([(id)e respondsToSelector:sel]) ((void (*)(id, SEL, MTLSize, MTLRegion))objc_msgSend)(e, sel, s, region);
         else [e dispatchThreadsPerTile:s];
@@ -2043,6 +2053,45 @@ typedef struct {
         [self complain:[NSString stringWithFormat:@"render command %u (%u bytes) skipped", tag, r.size]];
         break;
     }
+}
+
+/* Same as prepareComputeGroup, for tile render pipelines (e.g. QuartzCore's
+   tile_simd_blur_15/19/23 on M1): the default compiled tile pipeline can have
+   a maxTotalThreadsPerThreadgroup of 448-640 while the guest dispatches 32x32
+   (1024) threads per tile, causing the blur pass to be silently skipped and
+   leaving unblurred text ghosting in the menu bar shadow. */
+- (BOOL)prepareTileGroup:(MTLSize)group encoder:(id<MTLRenderCommandEncoder>)encoder {
+    if (!bound_tile) return YES;
+    NSUInteger xy, threads;
+    if (__builtin_mul_overflow(group.width, group.height, &xy) ||
+        __builtin_mul_overflow(xy, group.depth, &threads) || !threads) return NO;
+    id<MTLRenderPipelineState> state = bound_tile->object;
+    if (threads > state.maxTotalThreadsPerThreadgroup) {
+        MTLTileRenderPipelineDescriptor *original = bound_tile->tile_descriptor;
+        MTLSize limit = device.maxThreadsPerThreadgroup;
+        if (!original || group.width > limit.width || group.height > limit.height || group.depth > limit.depth ||
+            (original.maxTotalThreadsPerThreadgroup && threads > original.maxTotalThreadsPerThreadgroup)) return NO;
+        NSNumber *key = @(threads);
+        state = bound_tile->tile_variants[key];
+        if (!state) {
+            MTLTileRenderPipelineDescriptor *desc = [original copy];
+            desc.maxTotalThreadsPerThreadgroup = threads;
+            NSError *error = nil;
+            state = [device newRenderPipelineStateWithTileDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&error];
+            if (!state || state.maxTotalThreadsPerThreadgroup < threads)
+                [self complain:[NSString stringWithFormat:@"tile %@ cannot run %lu threads per tile: %@",
+                                desc.tileFunction.name, (unsigned long)threads, error.localizedDescription ?: @"host pipeline limit"]];
+            if (!state) return NO;
+            if (!bound_tile->tile_variants) bound_tile->tile_variants = [NSMutableDictionary dictionary];
+            bound_tile->tile_variants[key] = state;
+        }
+        if (state.maxTotalThreadsPerThreadgroup < threads) return NO;
+    }
+    if (state != active_tile) {
+        [encoder setRenderPipelineState:state];
+        active_tile = state;
+    }
+    return YES;
 }
 
 /* The guest can dispatch a legal 32x32 group even when the host compiler's
@@ -2472,6 +2521,7 @@ typedef struct {
                     if (e) [e endEncoding];
                     e = [self beginPass:r task:task commandBuffer:cb];
                     pipeline_set = NO, tess_factors = NO;
+                    bound_tile = nil, active_tile = nil;
                 } else if (e) {
                     if (etype == 0) [self render:e tag:tag rec:r task:task];
                     else if (etype == 1) [self compute:e tag:tag rec:r task:task];
@@ -2499,6 +2549,8 @@ typedef struct {
     }
     bound_compute = nil;
     active_compute = nil;
+    bound_tile = nil;
+    active_tile = nil;
     double t1 = now_seconds();
     [self commit:cb channel:ch stamp:stamp complete:YES];
     double t2 = now_seconds();
