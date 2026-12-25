@@ -112,14 +112,16 @@ typedef struct HvCpu {
     uint64_t amair_el1;      /* 0x568 */
     uint64_t mpidr;          /* 0x570 */
     uint64_t cntv_cval;      /* 0x578 */
-    /* 0x580: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
+    uint64_t slots_base;     /* 0x580: m->slots, for 32-bit slot_index in hv_chain_thunk */
+    uint64_t exit_x15_thunk; /* 0x588: hv_exit_x15, shared exit_req tail for put_ijc_jump */
+    /* 0x600: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
     HvTlbEntry tlb[HV_TLB_SIZE * 4] __attribute__((aligned(128))); /* four tables; where an entry is: hv_tlb_code */
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from the HvCpu, as the
        translated code adds it with one ADD. */
-    char ret_pad[HV_CPU_RET_TAB - 0x580 - (HV_TLB_SIZE * 4 * 32)];
+    char ret_pad[HV_CPU_RET_TAB - 0x600 - (HV_TLB_SIZE * 4 * 32)];
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
 
     /* The rest is only touched by C. */
@@ -224,7 +226,9 @@ typedef struct HvCpu {
 #define HV_CPU_SPSEL       0x3fc
 #define HV_CPU_SP_EL1      0x398
 #define HV_CPU_IJC_TAB     0x440
-#define HV_CPU_TLB         0x580
+#define HV_CPU_TLB         0x600
+#define HV_CPU_SLOTS       0x580
+#define HV_CPU_EXIT_X15    0x588
 #define HV_CPU_RET_SALT    0x500
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0
@@ -264,6 +268,8 @@ _Static_assert(offsetof(HvCpu, fpsr) == HV_CPU_FPSR, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_routine) == HV_CPU_HELPER, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_ret) == HV_CPU_HELPER_RET, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb) == HV_CPU_TLB, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, slots_base) == HV_CPU_SLOTS, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, exit_x15_thunk) == HV_CPU_EXIT_X15, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_salt) == HV_CPU_RET_SALT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tcr_el1) == HV_CPU_TCR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, cntvoff) == HV_CPU_CNTVOFF, "HvCpu layout");

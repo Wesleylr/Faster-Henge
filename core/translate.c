@@ -299,44 +299,17 @@ static void put_ijc_jump(Emit *e, int check) {
     put(e, BR_X(6));                                        /* hit: x0, x1 are the guest's */
     if (!p0) cold_on(e);
     link_here(e, to_way1, p0);
-    put(e, LDR_X(7, 6, 16));                                /* way 1's */
-    put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);
-    uint32_t to_miss = e->n;
-    put(e, CBNZ_X(7));
-    put(e, LDR_X(6, 6, 24));
-    put(e, BR_X(6));
-    patch_branch(&e->w[to_miss], (int64_t)e->n - to_miss);  /* miss: x15 is the tag, so the VA is x15 ^ salt */
-    if (shared_ijc) {
-        put(e, LDR_X(7, 28, HV_CPU_IJC_SHARED_SALT));
-        put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);        /* eor x7, x7, x15: candidate shared VA */
-        put(e, UBFM_X(6, 7, 31, 63));                       /* lsr x6, x7, #31 */
-        put(e, 0xd1000000u | (3u << 10) | (6u << 5) | 6u);  /* sub x6, x6, #3: 0 iff in [0x180000000, 0x200000000) */
-        put(e, CBZ_X(6) | (3u << 5));                       /* keep x7 if shared */
-        put(e, LDR_X(7, 28, salt));
-        put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);        /* eor x7, x7, x15: private VA */
-    } else {
-        put(e, LDR_X(7, 28, salt));
-        put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);        /* eor x7, x7, x15: the VA */
-    }
-    put(e, STR_X(30, 28, HV_CPU_X(30)));
+    /* Way-1 check, miss resolution and dispatcher exit all live in hv_ijc_thunk. */
+    put(e, STR_X(15, 28, HV_CPU_SPILL(3)));
+    uint32_t farg = (e->flags & 0x7fffu) | (shared_ijc ? 1u << 15 : 0);
+    put(e, 0x52800000u | (farg << 5) | 7u); /* movz w7, #farg */
     put(e, LDR_X(15, 28, HV_CPU_IJC_THUNK));
-    put(e, BLR_X(15));                                      /* the block exists? then the thunk goes there */
-    put(e, e->flags);
-    put(e, STP_X(0, 1, 28, 0));
-    put(e, MOV_X(0, 7));
+    put(e, BR_X(15));
     if (check) {
-        uint32_t to_common = e->n;
-        put(e, B_OP);
-        link_here(e, to_exit, p0);                          /* exit_req: x15 is the VA */
-        put(e, STP_X(0, 1, 28, 0));
-        put(e, MOV_X(0, 15));
-        patch_branch(&e->w[to_common], (int64_t)e->n - to_common);
+        link_here(e, to_exit, p0); /* exit_req: x15 is the raw VA */
+        put(e, LDR_X(6, 28, HV_CPU_EXIT_X15));
+        put(e, BR_X(6));
     }
-    put(e, STR_X(0, 28, HV_CPU_PC));
-    put_lit(e, 1, e->cur_pc);                               /* say where, for --stats */
-    put(e, STR_X(1, 28, HV_CPU_MISS_SITE));
-    put(e, LDR_X(1, 28, HV_CPU_EXIT));
-    put(e, BR_X(1));
     if (!p0) cold_off(e);
 }
 
@@ -349,12 +322,10 @@ static void put_xjump(Emit *e, uint64_t target, int check) {
         put_ijc_jump(e, 1);
         return;
     }
-    if (!(e->n & 1)) put(e, 0xd503201f); /* nop: the data after the br starts 8-byte aligned */
     put(e, 0x10000007u | 3u << 5);       /* adr x7, data */
     put(e, LDR_X(15, 28, HV_CPU_XJUMP_THUNK));
     put(e, BR_X(15));
     put(e, (e->flags & 0x7fffffffu) | (check ? 1u << 31 : 0));
-    put(e, 0);
     put(e, (uint32_t)target);
     put(e, (uint32_t)(target >> 32));
 }
@@ -482,12 +453,10 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
         e->site_direct = !check && !xa;
     }
     if (check) link_here(e, to_exit, p0);
-    put(e, STR_X(30, 28, HV_CPU_X(30)));
+    put(e, 0x10000007u | 3u << 5); /* adr x7, data */
     put(e, LDR_X(15, 28, HV_CPU_CHAIN_THUNK));
-    if ((e->n & 1) == 0) put(e, 0xd503201f);                         /* nop: the data starts 8-byte aligned */
-    put(e, BLR_X(15));
-    put(e, (uint32_t)(uintptr_t)slot);
-    put(e, (uint32_t)((uintptr_t)slot >> 32));
+    put(e, BR_X(15));
+    put(e, slot_index);
     put(e, (uint32_t)target);
     put(e, (uint32_t)(target >> 32));
     if (xa) {
@@ -511,23 +480,22 @@ static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op);
    from where the helper would resume (bits 31..19, in words). */
 static void put_helper_refill(Emit *e, uint64_t pc, uint32_t insn, uint32_t rflags, uint32_t retry) {
     put_helper(e, pc, insn, HV_OP_MEM);
-    uint32_t resume = e->n; /* where BLR returns (thunk already reloads x0) */
+    uint32_t resume = e->n; /* right after inline HvHelperInfo: where hv_helper_thunk returns */
     uint32_t back = resume - retry;
-    if (back < (1u << 13) && rflags < (1u << 11)) e->pool[e->npool - 1] = (uint64_t)insn | (uint64_t)(HV_OP_MEM | rflags << 8 | back << 19) << 32;
+    if (resume <= MAX_WORDS && back < (1u << 13) && rflags < (1u << 11))
+        e->w[resume - 1] = HV_OP_MEM | rflags << 8 | back << 19;
 }
 
-/* The return address is where it goes back to, so the thunk's RET goes where the CPU expects
-   and leaves its stack of return addresses as it was. The HvHelperInfo is in the pool. */
+/* The return address points at the inline 16-byte HvHelperInfo; hv_helper_thunk
+   advances x30 past it so RET resumes right after the inline data. */
 static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op) {
-    uint32_t info = e->npool;
-    e->pool[info] = pc;
-    e->pool[info + 1] = (uint64_t)insn | (uint64_t)op << 32;
-    e->npool += 2;
     put(e, STR_X(30, 28, HV_CPU_X(30)));
     put(e, LDR_X(15, 28, HV_CPU_HELPER_THUNK));
-    e->fix[e->nfix++] = (LitFix){e->n, FIX_ADR, info, (uint8_t)(e->in_cold && !e->flat)};
-    put(e, 0x10000006u); /* adr x6, info */
     put(e, BLR_X(15));
+    put(e, (uint32_t)pc);
+    put(e, (uint32_t)(pc >> 32));
+    put(e, insn);
+    put(e, op);
 }
 
 /* d = n + imm for |imm| < 2^24; n and d are general registers, never SP. */
@@ -552,7 +520,9 @@ static void put_add_imm(Emit *e, int d, int n, int64_t imm) {
 /* Host x6, x7 and x15 hold no guest register (guest x6, x7, x15 live in the
    HvCpu, like x18 and x28: they are the least used in compiled code), so they
    are free scratch: picked first and never spilled. */
-static const uint8_t candidates[] = {6, 7, 15, 9, 10, 11, 12, 13, 14, 0, 1, 2, 3, 4, 5, 8,
+/* Pick x7 first so translate_mem's address register lands in x7 (matching
+   hv_helper_thunk's refill convention) and emit_ool skips `mov x7, addr`. */
+static const uint8_t candidates[] = {7, 6, 15, 9, 10, 11, 12, 13, 14, 0, 1, 2, 3, 4, 5, 8,
                                      16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27, 29, 30};
 
 static int is_free(int reg) {
@@ -2000,7 +1970,7 @@ static void emit_ool(Emit *e) {
             /* A TLB miss: hv_helper_thunk tries the light refill first (x7 = the
                address; x7 is never a guest register) and, if it filled the TLB,
                comes back to run the access again; else it is the usual helper. */
-            put(e, MOV_X(7, o->addr));
+            if (o->addr != 7) put(e, MOV_X(7, o->addr));
             unspill(e, o->restore, o->nrestore);
             put_helper_refill(e, o->pc, o->insn, o->rflags, retry);
             put(e, B_OP);

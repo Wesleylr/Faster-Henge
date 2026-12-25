@@ -17,6 +17,7 @@ extern void hv_helper_thunk(void);
 extern void hv_chain_thunk(void);
 extern void hv_ijc_thunk(void);
 extern void hv_xjump_thunk(void);
+extern void hv_exit_x15(void);
 
 static int init_rest(HvMachine *m);
 
@@ -705,6 +706,8 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->chain_thunk = (uint64_t)hv_chain_thunk;
     cpu->ijc_thunk = (uint64_t)hv_ijc_thunk;
     cpu->xjump_thunk = (uint64_t)hv_xjump_thunk;
+    cpu->slots_base = (uint64_t)(uintptr_t)m->slots;
+    cpu->exit_x15_thunk = (uint64_t)hv_exit_x15;
     cpu->el = 1;
     cpu->spsel = 1;
     cpu->daif = HV_PSTATE_DAIF;

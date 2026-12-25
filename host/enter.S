@@ -31,6 +31,9 @@
 #define CPU_REFILL_RET 0x438
 #define CPU_IJC_SALT 0x3d8
 #define CPU_IJC_SHARED_SALT 0x518
+#define CPU_SLOTS 0x580
+#define CPU_SPILL2 0x128
+#define CPU_SPILL3 0x130
 #define CPU_IJC_TAB 0x440
 #define CPU_MISS_SITE 0x3e8
 #define IJC_BITS 18
@@ -44,6 +47,7 @@
     .globl _hv_chain_thunk
     .globl _hv_ijc_thunk
     .globl _hv_xjump_thunk
+    .globl _hv_exit_x15
     .globl _hv_fp_enter
     .globl _hv_fp_leave
 
@@ -215,11 +219,13 @@ _hv_helper_entry:
 // stub's data follows its blr; blocks reach these through HvCpu, not BL, since
 // the JIT region may be further away than a BL goes).
 //
-// hv_helper_thunk: a helper call. The site did `str x30, [x28, #x30]`, `adr x6, info`
-// and `blr`; x6 is its HvHelperInfo, x30 where the block resumes (`ldr x0, [x28]` there
-// reloads guest x0). Everything that goes back to the block goes by RET, popping what
-// the BLR pushed on the CPU's own stack of return addresses.
+// hv_helper_thunk: a helper call. The site did `str x30, [x28, #x30]`, `ldr x15, ...`
+// and `blr x15` followed inline by the 16-byte HvHelperInfo {pc, insn, op}.
+// x30 points at HvHelperInfo; we move it to x6 and advance x30 past the 16 bytes
+// so returning goes straight to the instruction after HvHelperInfo.
 _hv_helper_thunk:
+    mov x6, x30
+    add x30, x30, #16
     // A memory access whose op word names refill flags (bits 18..8): try the
     // light TLB refill (hv_tlb_refill) with x7 = the address before the helper.
     ldr w15, [x6, #12]
@@ -271,32 +277,52 @@ _hv_helper_thunk:
     mov x0, x6
     b _hv_helper_entry
 
-// hv_chain_thunk: a chainable exit's slow side. The site did `str x30, [x28, #x30]`
-// and `blr`; x30 points at {slot address, target VA}. Follows the slot when
-// chained beyond the stub's B (out of range), else leaves for the dispatcher,
-// naming the slot (last_stub) unless an exit was asked for.
+// hv_chain_thunk: a chainable exit's slow side. The site did `adr x7, data; ldr x15, ...; br x15`;
+// x7 points at {uint32_t slot_index, uint64_t target}. Guest x30 is untouched.
+// Follows the slot when chained beyond the stub's B (out of range), else leaves
+// for the dispatcher, naming the slot (last_stub) unless an exit was asked for.
 _hv_chain_thunk:
-    mov x7, x30
-    ldr x30, [x28, #240]
     ldr w15, [x28, #CPU_EXIT_REQ]
     cbnz w15, 1f
-    ldr x6, [x7]
+    ldr w6, [x7]
+    ldr x15, [x28, #CPU_SLOTS]
+    add x6, x15, x6, lsl #3
     ldr x15, [x6]
     cbz x15, 2f
-    ret x15
+    br x15
 2:  str x6, [x28, #CPU_LAST_STUB]
 1:  stp x0, x1, [x28]
-    ldr x0, [x7, #8]
+    ldr x0, [x7, #4]
     str x0, [x28, #CPU_PC]
     ldr x1, [x28, #CPU_EXIT]
     br x1
 
-// hv_ijc_thunk: an indirect-branch cache miss, before the dispatcher. x7 = the
-// target VA, x30 = the site's flags word (guest x30 already saved). Jumps to
-// the target block if hv_ijc_resolve found it; else returns after the word,
-// with x7 still the VA. Saves only what C may clobber, as the refill does.
+// hv_ijc_thunk: shared way-1 check + miss resolution + exit tail for put_ijc_jump.
+// Entry: x6 = IJC set pointer, w7 = flags | (shared_ijc << 15), [x28, #CPU_SPILL3] = tag.
+// Guest x30 is untouched on a way-1 hit.
 _hv_ijc_thunk:
-    str x30, [x28, #CPU_REFILL_RET]
+    str x7, [x28, #CPU_SPILL2]
+    ldr x7, [x28, #CPU_SPILL3]
+    ldr x15, [x6, #16]
+    eor x15, x15, x7
+    cbnz x15, 1f
+    ldr x6, [x6, #24]
+    br x6
+1:  ldr x15, [x28, #CPU_SPILL2]
+    tbz w15, #15, 2f
+    ldr x6, [x28, #CPU_IJC_SHARED_SALT]
+    eor x6, x6, x7
+    lsr x15, x6, #31
+    sub x15, x15, #3
+    cbnz x15, 2f
+    mov x7, x6
+    b 3f
+2:  ldr x15, [x28, #CPU_SPILL2]
+    and x15, x15, #1
+    add x15, x28, x15, lsl #3
+    ldr x6, [x15, #CPU_IJC_SALT]
+    eor x7, x7, x6
+3:  str x30, [x28, #240]
     stp x0, x1, [x28, #0]
     stp x2, x3, [x28, #16]
     stp x4, x5, [x28, #32]
@@ -305,7 +331,7 @@ _hv_ijc_thunk:
     stp x12, x13, [x28, #96]
     str x14, [x28, #112]
     stp x16, x17, [x28, #128]
-    str x7, [x28, #0x130]   // spill[3]: free at a block's end, where these lookups are
+    str x7, [x28, #CPU_SPILL3]
     mrs x15, nzcv
     str x15, [x28, #CPU_NZCV]
     mov x15, sp
@@ -314,7 +340,8 @@ _hv_ijc_thunk:
     mov sp, x15
     mov x0, x28
     mov x1, x7
-    ldr w2, [x30]
+    ldr w2, [x28, #CPU_SPILL2]
+    and w2, w2, #0x7fff
     bl _hv_ijc_resolve
     mov x6, x0
     ldr x0, [x28, #CPU_SP]
@@ -329,19 +356,22 @@ _hv_ijc_thunk:
     ldp x12, x13, [x28, #96]
     ldr x14, [x28, #112]
     ldp x16, x17, [x28, #128]
-    ldr x7, [x28, #0x130]
     ldr x30, [x28, #240]
-    cbz x6, 1f
+    cbz x6, 4f
     isb                           // a block found in the hash may be one another CPU just wrote
-    ret x6
-1:  ldr x15, [x28, #CPU_REFILL_RET]
-    add x15, x15, #4
-    ret x15
+    br x6
+4:  ldr x15, [x28, #CPU_SPILL3]
+_hv_exit_x15:
+    stp x0, x1, [x28]
+    str x15, [x28, #CPU_PC]
+    str xzr, [x28, #CPU_MISS_SITE]
+    ldr x1, [x28, #CPU_EXIT]
+    br x1
 
 // hv_xjump_thunk: a direct branch to another page that is not chained, looked
 // up in the indirect-branch cache here instead of in the block (one copy of the
 // lookup for all of them). x7 = the site's data: .word flags (bit 31: check
-// exit_req first), .word 0, .quad the target VA. x30 is still the guest's. A
+// exit_req first), .quad the target VA (at +4). x30 is still the guest's. A
 // cache miss tries hv_ijc_resolve, then leaves for the dispatcher.
 _hv_xjump_thunk:
     ldr w15, [x7]
@@ -353,7 +383,7 @@ _hv_xjump_thunk:
     add x6, x28, x6, lsl #3
     ldr x6, [x6, #CPU_IJC_SALT]
     tbnz x15, #0, 5f
-    ldr x7, [x7, #8]
+    ldr x7, [x7, #4]
     lsr x7, x7, #31
     sub x7, x7, #3
     cbnz x7, 5f
@@ -362,7 +392,7 @@ _hv_xjump_thunk:
     and x15, x15, #15
     add x15, x28, x15, lsl #3
     ldr x15, [x15, #CPU_IJC_TAB]  // this flags value's table
-    ldr x7, [x7, #8]
+    ldr x7, [x7, #4]
     eor x7, x7, x6                // the tag
     eor x6, x7, x7, lsr #16
     eor x6, x6, x7, lsr #46
@@ -396,7 +426,7 @@ _hv_xjump_thunk:
     ldr x15, [x28, #CPU_HOST_SP]
     mov sp, x15
     mov x0, x28
-    ldr x1, [x7, #8]
+    ldr x1, [x7, #4]
     ldr w2, [x7]
     and w2, w2, #0x7fffffff
     bl _hv_ijc_resolve
@@ -419,7 +449,7 @@ _hv_xjump_thunk:
     isb                           // as in hv_ijc_thunk
     br x6
 3:  stp x0, x1, [x28]             // leave with pc = the target (and the guest's x30: hv_exit saves it)
-    ldr x0, [x7, #8]
+    ldr x0, [x7, #4]
     str x0, [x28, #CPU_PC]
     str xzr, [x28, #CPU_MISS_SITE]
     ldr x1, [x28, #CPU_EXIT]
