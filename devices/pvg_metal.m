@@ -582,6 +582,8 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
    on the Duo, serializing an archive that was loaded from a file wrote only what had been added to it, so one file
    rewritten in place kept losing the earlier boots' pipelines. Past 32 files or the size cap nothing more is added.
    HV_PVG_ARCHIVE=0: none (for A/B); HV_PVG_ARCHIVE=reset: start again. HV_PVG_ARCHIVE_MB: the cap (default 768). */
+#define HV_PVG_ARCHIVE_MAX_FILES 128
+
 static unsigned long long archive_cap(void) {
     const char *mb = getenv("HV_PVG_ARCHIVE_MB");
     return (mb && atoi(mb) > 0 ? (unsigned long long)atoi(mb) : 768ull) << 20;
@@ -648,7 +650,7 @@ static unsigned long long archive_cap(void) {
     if (!archive) return;
     archives = loaded;
     archive_bytes = bytes;
-    archive_full = loaded.count >= 32 || bytes > archive_cap();
+    archive_full = loaded.count >= HV_PVG_ARCHIVE_MAX_FILES || bytes > archive_cap();
     fprintf(stderr, "hengevm: pvg-metal: saved pipelines: %lu files, %.1f MB%s%s\n", (unsigned long)loaded.count, bytes / 1048576.0,
             unreadable ? " (some unreadable, removed)" : "", archive_full ? " (full: nothing more is added)" : "");
 }
@@ -710,8 +712,9 @@ static unsigned long long archive_cap(void) {
         return;
     }
     uint32_t seq = ++archive_save_seq;
+    int64_t delay_s = pipes_unsaved >= 32 ? 8 : 30;
     HvReplay *__weak weak = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * (int64_t)NSEC_PER_SEC), worker, ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_s * (int64_t)NSEC_PER_SEC), worker, ^{
         HvReplay *r = weak;
         if (r && r->archive_save_seq == seq && !atomic_load(&r->stopping)) [r saveArchive];
     });
@@ -739,7 +742,7 @@ static unsigned long long archive_cap(void) {
     archives = [archives arrayByAddingObject:archive];
     archive = next;
     archive_dirty = NO;
-    if (archives.count >= 32 || archive_bytes > archive_cap()) archive_full = YES;
+    if (archives.count >= HV_PVG_ARCHIVE_MAX_FILES || archive_bytes > archive_cap()) archive_full = YES;
     fprintf(stderr, "hengevm: pvg-metal: saved pipelines: %llu added in file %d (%.1f MB, %.1f MB in %lu files) in %.0f ms%s; this session %llu from the "
                     "archives (%.1f ms each), %llu compiled (%.0f ms each), %llu not saveable\n",
             pipes_unsaved, archive_next - 1, bytes / 1048576.0, archive_bytes / 1048576.0, (unsigned long)archives.count,
