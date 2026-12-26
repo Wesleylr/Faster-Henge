@@ -372,7 +372,9 @@ static void ijc_update_shared(HvCpu *cpu) {
                 if (a == b) matched++;
                 else {
                     uint64_t c = (SHARED_IJC_LO >> 25) + i;
-                    if (scid && (pcs->cid_chunks[scid][(c & 255) >> 6] >> (c & 63) & 1)) {
+                    int has_code = (scid && (pcs->cid_chunks[scid][(c & 255) >> 6] >> (c & 63) & 1)) ||
+                                   ((pcs->shared_code_chunks[i >> 6] >> (i & 63)) & 1);
+                    if (has_code) {
                         code_conflict = 1;
                         break;
                     }
@@ -1356,17 +1358,27 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
     int kernel = b->flags & HV_BLOCK_EL1;
     uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
     uint64_t salt = hv_ijc_salt_for(cpu, b->va, kernel);
-    /* Never cache a chunk marked private/conflicting under a shared_ijc group's cid. */
-    if (!kernel) {
-        uint16_t scid = (uint16_t)(salt >> 48);
-        for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++) {
-            if (pcs->shared_ijc[g].cid && pcs->shared_ijc[g].cid == scid) {
-                uint64_t chunk = (b->va - SHARED_IJC_LO) >> 25;
-                if (chunk < SHARED_IJC_CHUNKS && (pcs->shared_ijc[g].priv[chunk >> 6] & (1ull << (chunk & 63)))) {
-                    if (m->stats_interval) m->stats.shared_ijc_priv_skips++;
-                    return;
+    /* Track every 32 MB shared-region chunk that ever holds executable code so no group
+       marks it private. If an existing group already marked it priv before code ran there,
+       retire that group once (no libc/SIMD calls here: hv_ijc_resolve runs with guest SIMD
+       live), cache immediately under private salt, and let the next switch re-seed cleanly. */
+    if (!kernel && hv_va_in_shared_ijc(b->va)) {
+        uint64_t chunk = (b->va - SHARED_IJC_LO) >> 25;
+        if (chunk < SHARED_IJC_CHUNKS) {
+            uint64_t mask = 1ull << (chunk & 63);
+            pcs->shared_code_chunks[chunk >> 6] |= mask;
+            uint16_t scid = (uint16_t)(salt >> 48);
+            for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++) {
+                if (pcs->shared_ijc[g].cid && pcs->shared_ijc[g].cid == scid) {
+                    if (pcs->shared_ijc[g].priv[chunk >> 6] & mask) {
+                        if (m->stats_interval) m->stats.shared_ijc_priv_skips++;
+                        pcs->shared_ijc[g].valid = 0;
+                        pcs->shared_ijc[g].cid = 0;
+                        cpu->ijc_shared_salt = cpu->ijc_salt[0];
+                        salt = cpu->ijc_salt[0];
+                    }
+                    break;
                 }
-                break;
             }
         }
     }
@@ -1435,12 +1447,34 @@ static int ijc_note_page(const HvBlock *b) {
     HvRam *r = b->ram;
     if (!r || !r->ijc_va) return 1;
     uint64_t pg = (b->pa - r->pa) >> HV_TLB_PAGE_BITS, v = (b->va & ~(uint64_t)PAGE_MASK) | 2;
-    uint64_t *slot = &r->ijc_va[pg];
-    uint64_t old = __atomic_load_n(slot, __ATOMIC_RELAXED);
-    /* Noted already (v, or ~0): what this read saw is what the next change's exchange sees first, so that change
-       drops this target too (its request reaches this CPU after the fill). Else noted here, in the order. */
-    while (old != v && old != ~0ull)
-        if (__atomic_compare_exchange_n(slot, &old, old ? ~0ull : v, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) break;
+    int is_kern = (int)((v >> 55) & 1);
+    uint64_t *s1 = &r->ijc_va[pg], *s2 = r->ijc_va2 ? &r->ijc_va2[pg] : NULL;
+    for (;;) {
+        uint64_t old1 = __atomic_load_n(s1, __ATOMIC_SEQ_CST);
+        if (old1 == v || old1 == ~0ull) break;
+        if (old1 == 3) {
+            if (!is_kern) break;
+            if (__atomic_compare_exchange_n(s1, &old1, ~0ull, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) break;
+            continue;
+        }
+        if (!old1) {
+            if (__atomic_compare_exchange_n(s1, &old1, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) break;
+            continue;
+        }
+        if (s2) {
+            uint64_t old2 = __atomic_load_n(s2, __ATOMIC_SEQ_CST);
+            if (old2 == v) break;
+            if (!old2) {
+                if (__atomic_compare_exchange_n(s2, &old2, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) break;
+                continue;
+            }
+            uint64_t next = (!is_kern && !((old1 >> 55) & 1) && !((old2 >> 55) & 1)) ? 3ull : ~0ull;
+            if (__atomic_compare_exchange_n(s1, &old1, next, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) break;
+        } else {
+            uint64_t next = (!is_kern && !((old1 >> 55) & 1)) ? 3ull : ~0ull;
+            if (__atomic_compare_exchange_n(s1, &old1, next, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) break;
+        }
+    }
     return __atomic_load_n(&r->page_gen[pg], __ATOMIC_SEQ_CST) == b->gen;
 }
 

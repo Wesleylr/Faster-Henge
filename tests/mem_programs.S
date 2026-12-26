@@ -208,6 +208,20 @@ PROGRAM atomics
     ldadd x28, x18, [x28]
     ldr x15, [x28]
     cas x18, x28, [x28]
+    // CASP with stolen register pairs (x6/x7, x14/x15, x18/x19, x28/x29): match, mismatch, 32-bit, and same-pair.
+    add x1, x0, #400
+    stp x2, x3, [x1]
+    mov x6, x2
+    mov x7, x3
+    mov x14, #0x111
+    mov x15, #0x222
+    casp x6, x7, x14, x15, [x1]
+    caspa x14, x15, x6, x7, [x1]
+    caspal x18, x19, x6, x7, [x1]
+    mov x14, x2
+    mov x15, x3
+    casp w14, w15, w6, w7, [x1]
+    casp x28, x29, x28, x29, [x1]
 END atomics
 
 PROGRAM literal

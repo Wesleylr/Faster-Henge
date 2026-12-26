@@ -35,6 +35,8 @@
 _Static_assert(JIT_CHUNK_WORDS - 2 <= (1u << 18), "the out-of-line recheck's cbz must reach the hot part");
 
 enum { FIX_LDR, FIX_ADR };
+enum { TRAMP_HELPER, TRAMP_CHAIN, TRAMP_XJUMP, TRAMP_IJC, TRAMP_EXIT15, TRAMP_COUNT };
+#define TRAMP_WORDS (TRAMP_COUNT * 2) /* 10 words (40 bytes, 8-byte aligned) at start of each 1 MB chunk */
 
 typedef struct {
     uint32_t at, kind, idx;
@@ -88,6 +90,8 @@ typedef struct {
     int flat;           /* HV_K2: all in one, in the order written */
     struct { uint32_t at, target; uint8_t from_cold; } rel[MAX_RELS]; /* a branch in one part to a word in the other */
     uint32_t nrel;
+    struct { uint32_t at; uint8_t kind, cold; } trel[MAX_RELS]; /* direct B/BL to chunk.tramp */
+    uint32_t ntrel;
     uint32_t nhot, ncold; /* the finished block's parts in words, ncold with the pool */
     uint64_t pool[MAX_LITS];
     uint32_t npool;
@@ -132,6 +136,7 @@ static __thread Emit E; /* each CPU translates on its own thread, outside the tr
 #define UBFM_X(d, n, immr, imms) (0xd3400000u | (immr) << 16 | (imms) << 10 | (n) << 5 | (d))
 #define BFM_X(d, n, immr, imms) (0xb3400000u | (immr) << 16 | (imms) << 10 | (n) << 5 | (d))
 #define B_OP 0x14000000u
+#define BL_OP 0x94000000u
 #define MOV_X(d, m) (0xaa0003e0u | (m) << 16 | (d))
 #define ADD_SP_TO(d) (0x910003e0u | (d)) /* add xd, sp, #0: what mov from SP is (an ORR would read XZR) */
 #define ADD_LSL(d, n, m, sh) (0x8b000000u | (m) << 16 | (sh) << 10 | (n) << 5 | (d))
@@ -210,6 +215,19 @@ static void plink(Emit *e, uint32_t at, int from_cold, uint32_t target, int to_c
 /* To the next word to be written. */
 static void link_here(Emit *e, uint32_t at, int from_cold) {
     plink(e, at, from_cold, e->n, e->in_cold);
+}
+
+/* Emit a 1-word direct B or BL to the chunk-level thunk trampoline table (patched in hv_translate_place). */
+static void put_tramp(Emit *e, uint32_t op, uint8_t kind) {
+    if (e->ntrel < MAX_RELS) {
+        e->trel[e->ntrel].at = e->n;
+        e->trel[e->ntrel].kind = kind;
+        e->trel[e->ntrel].cold = (uint8_t)(e->in_cold && !e->flat);
+        e->ntrel++;
+    } else {
+        e->overflow = 1;
+    }
+    put(e, op);
 }
 
 /* xR = value with MOVZ or MOVN and then MOVKs, if that takes at most max instructions. */
@@ -315,12 +333,10 @@ static void put_ijc_jump(Emit *e, int check) {
     put(e, STR_X(15, 28, HV_CPU_SPILL(3)));
     uint32_t farg = (e->flags & 0x7fffu) | (shared_ijc ? 1u << 15 : 0);
     put(e, 0x52800000u | (farg << 5) | 7u); /* movz w7, #farg */
-    put(e, LDR_X(15, 28, HV_CPU_IJC_THUNK));
-    put(e, BR_X(15));
+    put_tramp(e, B_OP, TRAMP_IJC);
     if (check) {
         link_here(e, to_exit, p0); /* exit_req: x15 is the raw VA */
-        put(e, LDR_X(6, 28, HV_CPU_EXIT_X15));
-        put(e, BR_X(6));
+        put_tramp(e, B_OP, TRAMP_EXIT15);
     }
     if (!p0) cold_off(e);
 }
@@ -334,9 +350,8 @@ static void put_xjump(Emit *e, uint64_t target, int check) {
         put_ijc_jump(e, 1);
         return;
     }
-    put(e, 0x10000007u | 3u << 5);       /* adr x7, data */
-    put(e, LDR_X(15, 28, HV_CPU_XJUMP_THUNK));
-    put(e, BR_X(15));
+    put(e, 0x10000007u | 2u << 5);       /* adr x7, data (+8 bytes: adr, b -> data) */
+    put_tramp(e, B_OP, TRAMP_XJUMP);
     put(e, (e->flags & 0x7fffffffu) | (check ? 1u << 31 : 0));
     put(e, (uint32_t)target);
     put(e, (uint32_t)(target >> 32));
@@ -465,9 +480,8 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
         e->site_direct = !check && !xa;
     }
     if (check) link_here(e, to_exit, p0);
-    put(e, 0x10000007u | 3u << 5); /* adr x7, data */
-    put(e, LDR_X(15, 28, HV_CPU_CHAIN_THUNK));
-    put(e, BR_X(15));
+    put(e, 0x10000007u | 2u << 5); /* adr x7, data (+8 bytes: adr, b -> data) */
+    put_tramp(e, B_OP, TRAMP_CHAIN);
     put(e, slot_index);
     put(e, (uint32_t)target);
     put(e, (uint32_t)(target >> 32));
@@ -502,8 +516,7 @@ static void put_helper_refill(Emit *e, uint64_t pc, uint32_t insn, uint32_t op, 
    advances x30 past it so RET resumes right after the inline data. */
 static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op) {
     put(e, STR_X(30, 28, HV_CPU_X(30)));
-    put(e, LDR_X(15, 28, HV_CPU_HELPER_THUNK));
-    put(e, BLR_X(15));
+    put_tramp(e, BL_OP, TRAMP_HELPER);
     put(e, (uint32_t)pc);
     put(e, (uint32_t)(pc >> 32));
     put(e, insn);
@@ -1102,8 +1115,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         ? (1u << 9) | (uint32_t)(op.align && op.bytes > 1 ? 1u << 10 : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3
         : 0;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
-                     /* Only narrower accesses need an exact recheck: the fast tag already checks all 16 bytes. */
-                     .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ, .addr = (uint8_t)addr,
+                     /* Only narrower hot accesses need an exact recheck: cold group fallback copies are rare
+                        and the fast tag already checks all 16 bytes for 16-byte accesses. */
+                     .recheck = hv_knob[HV_K_RECHECK] && !e->in_cold && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ, .addr = (uint8_t)addr,
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                      .tag_off = (uint32_t)(el_idx * 2 + (op.store ? 1 : 0)), .retry = retry, .rflags = rflags});
     slow = e->nool - 1;
@@ -2194,7 +2208,7 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
         uint32_t end = g->end < ntrans ? g->end : ntrans - 1;
         g->copy_at = e->n;
         for (uint32_t i = g->first; i <= end; i++) {
-            if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL) return -1;
+            if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->ntrel + 64 > MAX_RELS) return -1;
             e->cur_pc = va + 4ull * i;
             e->cur_i = i;
             e->u_prev = e->u_live = 0;
@@ -2217,7 +2231,7 @@ int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t a
 
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup) {
     Emit *e = &E;
-    e->n = e->other_n = e->npool = e->nfix = e->nool = e->nsite = e->nrel = 0;
+    e->n = e->other_n = e->npool = e->nfix = e->nool = e->nsite = e->nrel = e->ntrel = 0;
     e->w = e->hot;
     e->in_cold = 0;
     e->flat = hv_knob[HV_K_TEST2];
@@ -2251,7 +2265,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         }
         e->after[i] = e->n;
         i++;
-        if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->other_n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->nrel + 256 > MAX_RELS) break;
+        if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->other_n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->nrel + 256 > MAX_RELS || e->ntrel + 64 > MAX_RELS) break;
     }
     if (!ended) put_branch_exit(e, b->va + 4ull * i, 1);
     b->ninsns = i;
@@ -2299,42 +2313,58 @@ int hv_branch_retarget(uint32_t *w, int64_t off) {
     return 1;
 }
 
-/* Each CPU places code in its own 1 MB at a time. */
+/* Each CPU places code in its own 1 MB at a time, with a 10-word thunk trampoline table at the start. */
 static __thread struct {
     HvMachine *m;
     uint64_t gen;
-    uint32_t *hot, *cold;
+    uint32_t *tramp, *hot, *cold;
 } chunk;
 
-static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_at, uint32_t **cold_at) {
+static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_at, uint32_t **cold_at, uint32_t **tramp_at) {
     uint64_t gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
     if (chunk.m != m || chunk.gen != gen || !chunk.hot || (size_t)(chunk.cold - chunk.hot) < (size_t)hot + cold) {
+        size_t need = (size_t)hot + cold + TRAMP_WORDS;
         size_t want = JIT_CHUNK_WORDS;
         if (want > m->jit.capacity) want = m->jit.capacity;
-        if (want < (size_t)hot + cold) want = (size_t)hot + cold;
+        if (want < need) want = need;
         uint32_t *p = hv_jit_reserve(&m->jit, want);
         if (!p) {
             chunk.hot = NULL;
             return -1;
         }
-        chunk.m = m, chunk.gen = gen, chunk.hot = p, chunk.cold = p + ((want + 1) & ~(size_t)1);
+        static const uint32_t tramp[TRAMP_WORDS] = {
+            LDR_X(15, 28, HV_CPU_HELPER_THUNK), BR_X(15),
+            LDR_X(15, 28, HV_CPU_CHAIN_THUNK),  BR_X(15),
+            LDR_X(15, 28, HV_CPU_XJUMP_THUNK),  BR_X(15),
+            LDR_X(15, 28, HV_CPU_IJC_THUNK),    BR_X(15),
+            LDR_X(6, 28, HV_CPU_EXIT_X15),      BR_X(6),
+        };
+        hv_jit_write(&m->jit, p, tramp, sizeof tramp);
+        hv_jit_finish(&m->jit, p, TRAMP_WORDS);
+        chunk.m = m, chunk.gen = gen, chunk.tramp = p, chunk.hot = p + TRAMP_WORDS, chunk.cold = p + ((want + 1) & ~(size_t)1);
     }
     *hot_at = chunk.hot;
     chunk.hot += hot;
     chunk.cold -= cold;
     *cold_at = chunk.cold;
+    *tramp_at = chunk.tramp;
     return 0;
 }
 
 int hv_translate_place(HvMachine *m, HvBlock *b) {
     Emit *e = &E;
     uint32_t pad = hv_knob[HV_K_TEST1] & ~1u; /* HV_K1: words of nothing after each block's hot part, to see what density is worth */
-    uint32_t *dst, *cold;
-    if (chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold) != 0) return -1;
+    uint32_t *dst, *cold, *tramp;
+    if (chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold, &tramp) != 0) return -1;
     for (uint32_t k = 0; k < e->nrel; k++) {
         uint32_t at = e->rel[k].at, target = e->rel[k].target;
         if (e->rel[k].from_cold) patch_branch(&e->cold[at], (dst + target) - (cold + at));
         else patch_branch(&e->hot[at], (cold + target) - (dst + at));
+    }
+    for (uint32_t k = 0; k < e->ntrel; k++) {
+        uint32_t at = e->trel[k].at;
+        int is_cold = e->trel[k].cold;
+        patch_branch(&(is_cold ? e->cold : e->hot)[at], (tramp + (uint32_t)e->trel[k].kind * 2) - ((is_cold ? cold : dst) + at));
     }
     /* Exits in the page to blocks that exist already (or back to this one's
        start) are chained now, in the copy about to be written: no trip through

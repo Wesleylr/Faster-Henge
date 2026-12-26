@@ -9,7 +9,7 @@
 #include "sysreg.h"
 
 #define PT_PA 0x80000000ull
-#define PT_SIZE (1u << 21)
+#define PT_SIZE (1u << 22)
 
 static uint8_t *pt;
 static uint64_t pt_next;
@@ -753,7 +753,114 @@ int main(void) {
         if (ent_up[0] != 0 || c5.ijc_shared_salt != sa_sh)
             printf("  FAIL all-ASID code range drop did not selectively clear page\n"), failures++;
 
+        /* Self-healing priv + global shared_code_chunks: if a group marked a chunk priv before any
+           code executed in it, the first fill in that chunk records shared_code_chunks, retires the
+           stale group, caches immediately under private salt, and prevents future groups from marking it priv. */
+        const uint64_t chunk2 = 0x184004000ull; /* chunk index 2 */
+        c5.ttbr0_el1 = B;
+        hv_ijc_switch(&c5);
+        int g0 = -1;
+        for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++)
+            if (c5.pc_state->shared_ijc[g].valid && ((uint64_t)c5.pc_state->shared_ijc[g].cid << 48) == c5.ijc_shared_salt)
+                g0 = g;
+        checks++;
+        if (g0 < 0) printf("  FAIL self-heal setup: no active shared group\n"), failures++;
+        else {
+            c5.pc_state->shared_ijc[g0].priv[0] |= 1ull << 2;
+            HvBlock blk_c2 = blk;
+            blk_c2.va = chunk2;
+            hv_ijc_fill(&c5, &blk_c2);
+            uint64_t tag_c2 = chunk2 ^ c5.ijc_salt[0];
+            uint64_t *ent_c2 = tab0 + (size_t)hv_ijc_index(tag_c2) * 2;
+            checks++;
+            if (!(c5.pc_state->shared_code_chunks[0] & (1ull << 2)) || c5.pc_state->shared_ijc[g0].valid ||
+                c5.ijc_shared_salt != c5.ijc_salt[0] || ent_c2[0] != tag_c2)
+                printf("  FAIL self-heal priv did not retire group or cache under private salt\n"), failures++;
+        }
+
         hv_knob[HV_K_SHAREDIJC] = 0;
+    }
+
+    /* 2-VA ijc_va2 precise code invalidation, 3-VA user-only reset preserving kernel half, and queue dedup. */
+    {
+        static HvCpu c6;
+        hv_cpu_reset_index(&c6, &m, 4);
+        c6.sctlr_el1 = 1, c6.mair_el1 = 0x00ff;
+        c6.tcr_el1 = 17 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32;
+        uint64_t ru = alloc_table(), rk = alloc_table();
+        HvRam *ram = &m.ram[0];
+        const uint64_t code_pg = ram->npages - 2;
+        const uint64_t code_pa = ram->pa + (code_pg << HV_TLB_PAGE_BITS);
+        const uint64_t u1 = 0x100004000ull, u2 = 0x100008000ull, u3 = 0x10000c000ull, uother = 0x100010000ull;
+        const uint64_t k1 = 0xffffff8000004000ull;
+        map(ru, 14, 47, u1, 3, code_pa | PAGE | AF | AP(1), 0);
+        map(ru, 14, 47, u2, 3, code_pa | PAGE | AF | AP(1), 0);
+        map(ru, 14, 47, u3, 3, code_pa | PAGE | AF | AP(1), 0);
+        map(ru, 14, 47, uother, 3, (code_pa - 0x4000) | PAGE | AF | AP(1), 0);
+        map(rk, 14, 39, k1, 3, (code_pa - 0x4000) | PAGE | AF | AP(0), 0);
+        c6.ttbr0_el1 = (7ull << 48) | ru;
+        c6.ttbr1_el1 = rk;
+        hv_tlb_flush(&c6);
+        hv_ijc_switch(&c6);
+        uint32_t avail = 0;
+        uint64_t fpa = 0;
+        c6.el = 0;
+        hv_mmu_fetch(&c6, u1, &fpa, &avail);
+        hv_mmu_fetch(&c6, u2, &fpa, &avail);
+        hv_mmu_fetch(&c6, u3, &fpa, &avail);
+        hv_mmu_fetch(&c6, uother, &fpa, &avail);
+        c6.el = 1;
+        hv_mmu_fetch(&c6, k1, &fpa, &avail);
+
+        /* Cache 2 user VAs on the same physical page + 1 unrelated user VA + 1 kernel VA. */
+        ram->code_pages[code_pg] = 1;
+        uint32_t gen = ram->page_gen[code_pg];
+        HvBlock bu1 = {.va = u1, .pa = code_pa, .flags = 0, .gen = gen, .ram = ram, .pg = code_pg, .code = (void *)(uintptr_t)0x11110000ull};
+        HvBlock bu2 = {.va = u2, .pa = code_pa, .flags = 0, .gen = gen, .ram = ram, .pg = code_pg, .code = (void *)(uintptr_t)0x22220000ull};
+        HvBlock bu3 = {.va = u3, .pa = code_pa, .flags = 0, .gen = gen, .ram = ram, .pg = code_pg, .code = (void *)(uintptr_t)0x33330000ull};
+        HvBlock buo = {.va = uother, .pa = code_pa - 0x4000, .flags = 0, .gen = ram->page_gen[code_pg - 1], .ram = ram, .pg = code_pg - 1, .code = (void *)(uintptr_t)0x44440000ull};
+        HvBlock bk1 = {.va = k1, .pa = code_pa - 0x4000, .flags = HV_BLOCK_EL1, .gen = ram->page_gen[code_pg - 1], .ram = ram, .pg = code_pg - 1, .code = (void *)(uintptr_t)0x55550000ull};
+
+        uint64_t usalt0 = c6.ijc_salt[0], ksalt0 = c6.ijc_salt[1];
+        checks++;
+        if (!hv_ijc_fill_checked(&c6, &bu1) || !hv_ijc_fill_checked(&c6, &bu2) ||
+            !hv_ijc_fill_checked(&c6, &buo) || !hv_ijc_fill_checked(&c6, &bk1))
+            printf("  FAIL 2-VA ijc_va2 fill_checked setup\n"), failures++;
+        hv_invalidate_code(&m, code_pa);
+        hv_cpu_process_requests(&c6);
+        uint64_t *tab0 = c6.pc_state->ijc;
+        uint64_t *tab1 = c6.pc_state->ijc + HV_IJC_TABLE_BYTES / 8;
+        checks++;
+        if (c6.ijc_salt[0] != usalt0 || c6.ijc_salt[1] != ksalt0)
+            printf("  FAIL 2-VA code invalidate reset salt unnecessarily\n"), failures++;
+        checks++;
+        if (tab0[hv_ijc_index(u1 ^ usalt0) * 2] != 0 || tab0[hv_ijc_index(u2 ^ usalt0) * 2] != 0)
+            printf("  FAIL 2-VA code invalidate did not clear both VAs\n"), failures++;
+        checks++;
+        if (tab0[hv_ijc_index(uother ^ usalt0) * 2] != (uother ^ usalt0) ||
+            tab1[hv_ijc_index(k1 ^ ksalt0) * 2] != (k1 ^ ksalt0))
+            printf("  FAIL 2-VA code invalidate disturbed unrelated user or kernel entry\n"), failures++;
+
+        /* Now cache 3 distinct user VAs on the same physical page: must reset user half ONLY, preserving kernel half. */
+        ram->code_pages[code_pg] = 1;
+        bu1.gen = bu2.gen = bu3.gen = ram->page_gen[code_pg];
+        hv_ijc_fill_checked(&c6, &bu1);
+        hv_ijc_fill_checked(&c6, &bu2);
+        hv_ijc_fill_checked(&c6, &bu3);
+        hv_invalidate_code(&m, code_pa);
+        hv_cpu_process_requests(&c6);
+        checks++;
+        if (c6.ijc_salt[0] == usalt0 || c6.ijc_salt[1] != ksalt0)
+            printf("  FAIL 3-VA user code invalidate: usalt %llx->%llx ksalt %llx->%llx\n",
+                   (unsigned long long)usalt0, (unsigned long long)c6.ijc_salt[0],
+                   (unsigned long long)ksalt0, (unsigned long long)c6.ijc_salt[1]), failures++;
+
+        /* Queue dedup: posting the same VA page 200 times must not overflow ijc_page[128] into HV_REQ_IJC_RESET. */
+        for (int i = 0; i < 200; i++) hv_cpu_post_ijc_page(&c6, u1 | 2);
+        checks++;
+        if (c6.pc_state->req_flags & HV_REQ_IJC_RESET || c6.pc_state->nijc_page != 1)
+            printf("  FAIL ijc_page queue dedup: flags=%u n=%u\n", c6.pc_state->req_flags, c6.pc_state->nijc_page), failures++;
+        hv_cpu_process_requests(&c6);
     }
 
     printf("%d checks, %d failures\n", checks, failures);

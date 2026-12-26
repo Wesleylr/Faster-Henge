@@ -21,9 +21,11 @@ typedef struct HvRam {
        were more. When the page becomes code only those are dropped, not a whole
        TLB scanned. */
     uint64_t *whint;     /* CPU-major: whint[cpu * npages + page], so CPUs filling the same pages write their own lines */
-    /* Per page: the VA page (| 2) its blocks have been cached as branch targets under since its code last changed;
-       0 none, ~0 more than one. So a code change drops just those cached targets (hv_invalidate_code). */
+    /* Per page: up to two VA pages (| 2) its blocks have been cached as branch targets under since its code last
+       changed; 0 none, 3 more than two (all user), ~0 more than two (including kernel). So a code change drops
+       just those cached targets (hv_invalidate_code) without nuking both halves on JSC dual-mapped/recycled pages. */
     uint64_t *ijc_va;
+    uint64_t *ijc_va2;
     /* Per page: the exits from other pages chained into it (a slot + 1, 0 none), listed through HvMachine.slot_xnext,
        so its code changing unchains just those (it scanned every such exit, under the translation lock: 2.3% of the
        phone's busy time at a login, and the other CPUs waited for the lock). */
@@ -203,7 +205,7 @@ typedef struct HvPerCpu {
     uint32_t nreq;
     struct { uint32_t op1, crn, crm, op2; uint64_t xt; } req[64]; /* TLBIs to apply */
     uint32_t nijc_page;
-    uint64_t ijc_page[16];       /* code changed: cached targets to forget (hv_ijc_drop_code_page), queued as req */
+    uint64_t ijc_page[128];      /* code changed: cached targets to forget (hv_ijc_drop_code_page), queued as req */
     uint64_t req_seq, ack_seq;
     /* active: inside the dispatcher loop (0 while parked: WFI, powered off, at a
        flush barrier). tlb_live: active and not itself waiting for acks, i.e. it
@@ -231,11 +233,13 @@ typedef struct HvPerCpu {
     } shared_ijc[HV_SHARED_IJC_GROUPS];
     uint64_t shared_ijc_clock;
     uint32_t shared_ijc_miss_streak;
+    uint64_t shared_code_chunks[2]; /* 128 bits: chunks in [0x180000000, 0x280000000) known to hold executable code */
 } HvPerCpu;
 
 enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
-#define HV_REQ_TLB_ALL 1u   /* drop the whole TLB and branch cache */
-#define HV_REQ_IJC_RESET 2u /* drop the branch cache (code changed) */
+#define HV_REQ_TLB_ALL 1u        /* drop the whole TLB and branch cache */
+#define HV_REQ_IJC_RESET 2u      /* drop both halves of the branch cache (code changed) */
+#define HV_REQ_IJC_USER_RESET 4u /* drop only the user half of the branch cache (user-only multi-VA code change) */
 
 typedef struct HvMachine {
     int locks_initialized;

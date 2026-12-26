@@ -225,6 +225,17 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         seen_vapa[hp >> 6] |= 1ull << (hp & 63);
     }
     m->nblocks++;
+    /* Lock-free stale block pruning under tr_mu: HvBlock storage lives until STW flush,
+       so bypassing stale nodes without mutating cur->next keeps concurrent hv_block_find
+       traversals safe while preventing JSC recompilation from building deep hash chains. */
+    HvBlock **pp = &m->hash[h];
+    while (*pp) {
+        HvBlock *cur = *pp;
+        if (cur->ram && __atomic_load_n(&cur->ram->page_gen[cur->pg], __ATOMIC_RELAXED) != cur->gen)
+            __atomic_store_n(pp, cur->next, __ATOMIC_RELEASE);
+        else
+            pp = &cur->next;
+    }
     b->next = m->hash[h];
     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&m->tr_mu);

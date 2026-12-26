@@ -191,12 +191,21 @@ uint64_t hv_cpu_post_tlbi(HvCpu *target, uint32_t op1, uint32_t crn, uint32_t cr
 }
 
 /* Code changed in a page whose blocks were cached as branch targets at VA page v (| 2), or v = 1: only the return
-   predictions. Too many queued: the whole branch cache instead. */
+   predictions. Deduplicated in the queue; too many distinct queued pages: the whole branch cache instead. */
 uint64_t hv_cpu_post_ijc_page(HvCpu *target, uint64_t v) {
     HvPerCpu *p = target->pc_state;
     pthread_mutex_lock(&p->req_mu);
-    if (p->nijc_page < sizeof p->ijc_page / sizeof p->ijc_page[0]) p->ijc_page[p->nijc_page++] = v;
-    else p->req_flags |= HV_REQ_IJC_RESET;
+    if (!(p->req_flags & HV_REQ_IJC_RESET)) {
+        int dup = 0;
+        for (uint32_t i = 0; i < p->nijc_page; i++)
+            if (p->ijc_page[i] == v) { dup = 1; break; }
+        if (!dup) {
+            if (p->nijc_page < sizeof p->ijc_page / sizeof p->ijc_page[0])
+                p->ijc_page[p->nijc_page++] = v;
+            else
+                p->req_flags |= HV_REQ_IJC_RESET;
+        }
+    }
     return post_locked_done(target, p);
 }
 
@@ -231,7 +240,7 @@ void hv_cpu_process_requests(HvCpu *cpu) {
     uint64_t seq = __atomic_load_n(&p->req_seq, __ATOMIC_ACQUIRE);
     if (seq == __atomic_load_n(&p->ack_seq, __ATOMIC_RELAXED)) return;
     static __thread struct { uint32_t op1, crn, crm, op2; uint64_t xt; } q[64];
-    static __thread uint64_t pages[16];
+    static __thread uint64_t pages[128];
     pthread_mutex_lock(&p->req_mu);
     seq = p->req_seq;
     uint32_t flags = p->req_flags, n = p->nreq, npages = p->nijc_page;
@@ -250,6 +259,11 @@ void hv_cpu_process_requests(HvCpu *cpu) {
     if (flags & HV_REQ_IJC_RESET) {
         hv_ijc_reset(cpu, 0);
         hv_ijc_reset(cpu, 1);
+    } else if (flags & HV_REQ_IJC_USER_RESET) {
+        hv_ijc_reset(cpu, 0);
+        /* Preserve any queued kernel code-page or return-prediction drops from the same batch. */
+        for (uint32_t i = 0; i < npages; i++)
+            if (pages[i] == 1 || ((pages[i] >> 55) & 1)) hv_ijc_drop_code_page(cpu, pages[i]);
     } else {
         for (uint32_t i = 0; i < npages; i++) hv_ijc_drop_code_page(cpu, pages[i]);
     }
@@ -398,6 +412,7 @@ void hv_machine_free(HvMachine *m) {
         free(m->ram[i].page_gen);
         free(m->ram[i].whint);
         free(m->ram[i].ijc_va);
+        free(m->ram[i].ijc_va2);
         free(m->ram[i].xhead);
     }
     free(m->blocks);
@@ -452,9 +467,10 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     r->npages = pages;
     r->whint = calloc(pages * HV_MAX_CPUS, sizeof *r->whint);
     r->ijc_va = calloc(pages, sizeof *r->ijc_va);
+    r->ijc_va2 = calloc(pages, sizeof *r->ijc_va2);
     r->xhead = calloc(pages, sizeof *r->xhead);
     r->code_hash = getenv("HV_CODE_CHECK") ? calloc(pages, sizeof *r->code_hash) : NULL;
-    return r->code_pages && r->page_gen && r->whint && r->ijc_va && r->xhead ? 0 : -1;
+    return r->code_pages && r->page_gen && r->whint && r->ijc_va && r->ijc_va2 && r->xhead ? 0 : -1;
 }
 
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
@@ -520,10 +536,11 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
        chained exits check exit_req first). Which entries: the page's blocks were cached under one VA page (ijc_va,
        read after the generation went up; a fill notes its page before checking the generation, see
        hv_ijc_fill_checked), so only that page's; under none, only the return predictions go; under several, all. */
-    uint64_t v = __atomic_exchange_n(&r->ijc_va[pg], 0, __ATOMIC_SEQ_CST);
-    if (!hv_knob[HV_K_IJCPAGES]) v = ~0ull;
-    if (m->stats_interval) m->stats.code_ijc[!v ? 0 : v == ~0ull ? 2 : 1]++;
-    if (!v) v = 1;
+    uint64_t v1 = __atomic_exchange_n(&r->ijc_va[pg], 0, __ATOMIC_SEQ_CST);
+    uint64_t v2 = r->ijc_va2 ? __atomic_exchange_n(&r->ijc_va2[pg], 0, __ATOMIC_SEQ_CST) : 0;
+    if (!hv_knob[HV_K_IJCPAGES]) v1 = ~0ull, v2 = 0;
+    if (v1 == 3 && v2 && ((v2 >> 55) & 1)) v1 = ~0ull;
+    if (m->stats_interval) m->stats.code_ijc[(!v1 && !v2) ? 0 : (v1 == ~0ull || v1 == 3) ? 2 : 1]++;
     for (int i = 0; i < m->ncpus; i++) {
         HvCpu *c = m->cpus[i];
         if (!c) continue;
@@ -531,16 +548,26 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
            or no CPU running yet) it is a request, or a running CPU could read a
            half-written entry and jump into the wrong code. */
         if (c == hv_self) {
-            if (v == ~0ull) {
+            if (v1 == ~0ull) {
                 hv_ijc_reset(c, 0);
                 hv_ijc_reset(c, 1);
+            } else if (v1 == 3) {
+                hv_ijc_reset(c, 0);
+            } else if (!v1 && !v2) {
+                hv_ijc_drop_code_page(c, 1);
             } else {
-                hv_ijc_drop_code_page(c, v);
+                if (v1) hv_ijc_drop_code_page(c, v1);
+                if (v2 && v2 != v1) hv_ijc_drop_code_page(c, v2);
             }
-        } else if (v == ~0ull) {
+        } else if (v1 == ~0ull) {
             hv_cpu_post(c, HV_REQ_IJC_RESET);
+        } else if (v1 == 3) {
+            hv_cpu_post(c, HV_REQ_IJC_USER_RESET);
+        } else if (!v1 && !v2) {
+            hv_cpu_post_ijc_page(c, 1);
         } else {
-            hv_cpu_post_ijc_page(c, v);
+            if (v1) hv_cpu_post_ijc_page(c, v1);
+            if (v2 && v2 != v1) hv_cpu_post_ijc_page(c, v2);
         }
     }
     m->stats.reset_why[4]++;
@@ -692,6 +719,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     memset(p->ijc_pages, 0, sizeof p->ijc_pages);
     memset(p->ijc_hint, 0, sizeof p->ijc_hint);
     memset(p->jc, 0, sizeof p->jc);
+    memset(p->shared_code_chunks, 0, sizeof p->shared_code_chunks);
     cpu->ijc = (uint64_t)(uintptr_t)p->ijc;
     cpu->lines_ptr = (uint64_t)(uintptr_t)&p->irq_line;
     for (int t = 0; t < HV_IJC_TABLES; t++) cpu->ijc_tab[t] = (uint64_t)(uintptr_t)(p->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8));
