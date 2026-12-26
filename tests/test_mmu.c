@@ -741,6 +741,18 @@ int main(void) {
         checks++;
         if (ent_up[0] != 0) printf("  FAIL shared ijc upper 2 GB VA drop\n"), failures++;
 
+        /* All-ASID range drop on a pure data range (no cached code pages) preserves shared IJC;
+           one overlapping a cached code page clears just that page without nuking unrelated pages. */
+        hv_ijc_fill(&c5, &blk_up);
+        hv_ijc_drop_range(&c5, 0x300000000ull, 64ull << 20, -1);
+        checks++;
+        if (ent_up[0] != tag_up || c5.ijc_shared_salt != sa_sh)
+            printf("  FAIL all-ASID data range drop cleared shared IJC\n"), failures++;
+        hv_ijc_drop_range(&c5, upper, 64ull << 14, -1);
+        checks++;
+        if (ent_up[0] != 0 || c5.ijc_shared_salt != sa_sh)
+            printf("  FAIL all-ASID code range drop did not selectively clear page\n"), failures++;
+
         hv_knob[HV_K_SHAREDIJC] = 0;
     }
 

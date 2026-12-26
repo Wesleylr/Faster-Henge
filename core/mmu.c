@@ -791,6 +791,45 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
     HvMachine *m = cpu->m;
     if (!m) return;
     if (asid < 0) { /* every address space */
+        ret_new(cpu, 0);
+        uint64_t first = va >> HV_TLB_PAGE_BITS, last = (va + len - 1) >> HV_TLB_PAGE_BITS;
+        uint64_t npages = last - first + 1;
+        if (cpu->pc_state && current_asid(cpu) >= 0 && npages <= 4096 && cpu->nasid_log <= HV_ASID_LOG) {
+            HvPerCpu *pcs = cpu->pc_state;
+            uint32_t hits = 0;
+            for (uint64_t p = first; p <= last && hits <= 64; p++) {
+                uint32_t h = (uint32_t)p & 0xffff;
+                if (pcs->ijc_pages[0][h >> 6] >> (h & 63) & 1) hits++;
+            }
+            if (hits == 0) {
+                if (m->stats_interval) m->stats.range_spared++;
+                return;
+            }
+            if (hits <= 64) {
+                for (uint64_t p = first; p <= last; p++) {
+                    uint32_t h = (uint32_t)p & 0xffff;
+                    if (!(pcs->ijc_pages[0][h >> 6] >> (h & 63) & 1)) continue;
+                    uint64_t pg = p << HV_TLB_PAGE_BITS;
+                    for (uint32_t k = 0; k < cpu->nasid_log; k++) {
+                        uint32_t cid = cpu->asid_cid[cpu->asid_log[k]];
+                        if (cid && ucode_has(pcs, cid, pg)) {
+                            m->stats.reset_why[2]++;
+                            ijc_clear_page(cpu, pg, 0, (uint64_t)cid << 48, 1);
+                        }
+                    }
+                    if (hv_va_in_shared_ijc(pg)) {
+                        for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++) {
+                            uint16_t scid = pcs->shared_ijc[g].cid;
+                            if (scid && ucode_has(pcs, scid, pg)) {
+                                m->stats.reset_why[2]++;
+                                ijc_clear_page(cpu, pg, 0, (uint64_t)scid << 48, 1);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
         m->stats.reset_why[5]++;
         hv_ijc_reset(cpu, 0);
         return;
@@ -1148,8 +1187,73 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
         if (i < HV_L1_TLB_SIZE) l1_drop_slot(target, idx & (HV_L1_TLB_SIZE - 1));
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    for (uint64_t i = 0; i < npages; i++)
-        if (!ijc_drop_va(target, va + (i << HV_TLB_PAGE_BITS), asid, 1)) return -1;
+    int kernel = (va >> 55) & 1;
+    uint64_t first = va >> HV_TLB_PAGE_BITS, last = first + npages - 1;
+    if (kernel) {
+        if (fetched && !ret_new_remote(target, 1)) return -1;
+        for (uint64_t pg_idx = first; pg_idx <= last; pg_idx++) {
+            uint64_t pg = pg_idx << HV_TLB_PAGE_BITS;
+            uint32_t k = hv_ijc_key(pg, target->ijc_salt[1]);
+            if (p->ijc_keyed[k >> 6] >> (k & 63) & 1) {
+                target->m->stats.reset_why[3]++;
+                ijc_clear_page(target, pg, 1, target->ijc_salt[1], 0);
+            }
+        }
+    } else if (asid < 0) {
+        if (!ret_new_remote(target, 0)) return -1;
+        for (uint64_t pg_idx = first; pg_idx <= last; pg_idx++) {
+            uint32_t h = (uint32_t)pg_idx & 0xffff;
+            if (p->ijc_pages[0][h >> 6] >> (h & 63) & 1) return -1; /* only target drops all-ASID code pages */
+        }
+    } else {
+        int cur_asid = current_asid(target);
+        if (asid == cur_asid || cur_asid < 0) {
+            if (!ret_new_remote(target, 0)) return -1;
+        }
+        uint64_t span = npages << HV_TLB_PAGE_BITS;
+        int overlaps_shared = va < SHARED_IJC_LO + ((uint64_t)SHARED_IJC_CHUNKS << 25) && va + span > SHARED_IJC_LO;
+        if (overlaps_shared && asid == cur_asid) return -1; /* target must refresh ijc_update_shared on its own L2 */
+        uint32_t cid = cur_asid < 0 ? (uint32_t)(target->ijc_salt[0] >> 48) : target->asid_cid[asid];
+        if (cid) {
+            uint64_t c0 = first >> 11, c1 = last >> 11;
+            uint64_t salt = (uint64_t)cid << 48;
+            for (uint64_t c = c0; c <= c1; c++) {
+                if (!(p->cid_chunks[cid][(c & 255) >> 6] >> (c & 63) & 1)) continue;
+                uint64_t a = c << 11 > first ? c << 11 : first, b = ((c + 1) << 11) - 1 < last ? ((c + 1) << 11) - 1 : last;
+                for (uint64_t pg_idx = a; pg_idx <= b; pg_idx++) {
+                    uint64_t pg = pg_idx << HV_TLB_PAGE_BITS;
+                    if (ucode_has(p, cid, pg)) {
+                        target->m->stats.reset_why[2]++;
+                        ijc_clear_page(target, pg, 0, salt, 0);
+                    }
+                }
+            }
+        }
+        if (overlaps_shared) {
+            uint64_t lo = va > SHARED_IJC_LO ? va : SHARED_IJC_LO;
+            uint64_t hi = va + span < SHARED_IJC_LO + ((uint64_t)SHARED_IJC_CHUNKS << 25) ? va + span : SHARED_IJC_LO + ((uint64_t)SHARED_IJC_CHUNKS << 25);
+            uint64_t sfirst = lo >> HV_TLB_PAGE_BITS, slast = (hi - 1) >> HV_TLB_PAGE_BITS;
+            uint64_t sc0 = lo >> 25, sc1 = (hi - 1) >> 25;
+            for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++) {
+                uint32_t scid = p->shared_ijc[g].cid;
+                if (!scid) continue;
+                uint64_t ssalt = (uint64_t)scid << 48;
+                for (uint64_t c = sc0; c <= sc1; c++) {
+                    uint32_t ci = (uint32_t)(c - (SHARED_IJC_LO >> 25));
+                    if (ci < SHARED_IJC_CHUNKS && (p->shared_ijc[g].confirmed[ci >> 6] & (1ull << (ci & 63)))) continue;
+                    if (!(p->cid_chunks[scid][(c & 255) >> 6] >> (c & 63) & 1)) continue;
+                    uint64_t a = c << 11 > sfirst ? c << 11 : sfirst, b = ((c + 1) << 11) - 1 < slast ? ((c + 1) << 11) - 1 : slast;
+                    for (uint64_t pg_idx = a; pg_idx <= b; pg_idx++) {
+                        uint64_t pg = pg_idx << HV_TLB_PAGE_BITS;
+                        if (ucode_has(p, scid, pg)) {
+                            target->m->stats.reset_why[2]++;
+                            ijc_clear_page(target, pg, 0, ssalt, 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     int ok = walks_elsewhere(target, s1, __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST), va, npages) &&
              ijc_fills_elsewhere(target, c1, __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST), va, npages);
@@ -1215,6 +1319,7 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     int el = table ? 1 : 0;
     uint64_t off = va & PAGE_MASK;
     if (align && (va & (bytes - 1))) return 1; /* misaligned aligned-access: the helper raises alignment fault */
+    if (align && write && bytes == 64 && table == 0 && !((cpu->sctlr_el1 >> 14) & 1)) return 1; /* EL0 DC ZVA with DZE=0 traps UNDEF */
     if (off + bytes > PAGE_MASK + 1) return 1; /* crosses into the next page: the helper */
     /* In the page, but where the unaligned fast check cannot pass (it allows HV_TLB_ADJ bytes of every access, so a small
        one in a page's last HV_TLB_ADJ bytes misses): a refill would come straight back here. Aligned accesses use an

@@ -490,12 +490,12 @@ static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op);
 /* A memory slow path whose thunk may refill the TLB and resume at `retry`:
    the op word carries the refill flags (bits 18..8) and how far back retry is
    from where the helper would resume (bits 31..19, in words). */
-static void put_helper_refill(Emit *e, uint64_t pc, uint32_t insn, uint32_t rflags, uint32_t retry) {
-    put_helper(e, pc, insn, HV_OP_MEM);
+static void put_helper_refill(Emit *e, uint64_t pc, uint32_t insn, uint32_t op, uint32_t rflags, uint32_t retry) {
+    put_helper(e, pc, insn, op);
     uint32_t resume = e->n; /* right after inline HvHelperInfo: where hv_helper_thunk returns */
     uint32_t back = resume - retry;
     if (resume <= MAX_WORDS && back < (1u << 13) && rflags < (1u << 11))
-        e->w[resume - 1] = HV_OP_MEM | rflags << 8 | back << 19;
+        e->w[resume - 1] = op | rflags << 8 | back << 19;
 }
 
 /* The return address points at the inline 16-byte HvHelperInfo; hv_helper_thunk
@@ -969,11 +969,13 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         translate_excl(e, insn, pc);
         return;
     }
-    /* CASP on the host address, as the guest wrote it, when its two pairs are guest registers that live
-       in their own host registers (pairs must be even and consecutive: no stand-ins). macOS 27 runs tens of
-       thousands a second, and each took the helper. */
+    /* CASP on the host address: when a register pair includes a stolen register (x6/x7, x14/x15,
+       x18/x19, x28/x29), borrow an even-aligned non-stolen pair after the TLB check so every CASP
+       runs inline in hardware instead of falling back to hv_mem_emulate. */
     int casp = op.kind == HV_MEM_CASP;
-    if (casp && (is_stolen(op.rs) || is_stolen(op.rs + 1) || is_stolen(op.rt) || is_stolen((op.rt + 1) & 31))) casp = -1;
+    int casp_rs_stolen = casp && (is_stolen(op.rs) || is_stolen(op.rs + 1));
+    int casp_rt_stolen = casp && (is_stolen(op.rt) || is_stolen(op.rt + 1));
+    if (casp && (op.rs == 30 || op.rt == 30 || ((casp_rs_stolen || casp_rt_stolen) && hv_knob[HV_K_TEST3]))) casp = -1;
     if (e->slow_mem || op.kind == HV_MEM_EXCL || casp < 0) {
         put_helper(e, pc, insn, HV_OP_MEM);
         return;
@@ -1121,9 +1123,43 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
 
     /* Stand-ins for x18/x28 operands: Rt (or Rs for RMW) in T, the other in U. */
     int rt = op.rt, rt2 = op.rt2, rs = op.rs;
-    int rt_stolen = !op.vec && is_stolen(op.rt);
+    int rt_stolen = !op.vec && !casp && is_stolen(op.rt);
     int rt2_stolen = pair && !op.vec && is_stolen(op.rt2);
-    int rs_stolen = rmw && is_stolen(op.rs);
+    int rs_stolen = rmw && !casp && is_stolen(op.rs);
+    int casp_rs_p = -1, casp_rt_p = -1;
+    if (casp && (casp_rs_stolen || casp_rt_stolen)) {
+        static const uint8_t even_pairs[] = {0, 2, 4, 8, 10, 12, 16, 20, 22, 24, 26};
+        uint32_t pused = (1u << op.rn) | (1u << op.rs) | (1u << (op.rs + 1)) | (1u << op.rt) | (1u << (op.rt + 1)) |
+                         (1u << A) | (1u << T) | (1u << U);
+        int sp_off = 0;
+        if (casp_rs_stolen) {
+            for (unsigned i = 0; i < sizeof even_pairs; i++)
+                if (!(pused & (3u << even_pairs[i]))) { casp_rs_p = even_pairs[i]; pused |= 3u << casp_rs_p; break; }
+            put(e, STP_X(casp_rs_p, casp_rs_p + 1, 28, HV_CPU_SPILL(sp_off)));
+            sp_off += 2;
+            for (int k = 0; k < 2; k++) {
+                int gr = op.rs + k;
+                if (is_stolen(gr)) put(e, LDR_X(casp_rs_p + k, 28, slot_of(gr)));
+                else put(e, MOV_X(casp_rs_p + k, gr));
+            }
+            rs = casp_rs_p;
+        }
+        if (casp_rt_stolen) {
+            if (op.rt == op.rs) {
+                rt = casp_rs_p;
+            } else {
+                for (unsigned i = 0; i < sizeof even_pairs; i++)
+                    if (!(pused & (3u << even_pairs[i]))) { casp_rt_p = even_pairs[i]; pused |= 3u << casp_rt_p; break; }
+                put(e, STP_X(casp_rt_p, casp_rt_p + 1, 28, HV_CPU_SPILL(sp_off)));
+                for (int k = 0; k < 2; k++) {
+                    int gr = op.rt + k;
+                    if (is_stolen(gr)) put(e, LDR_X(casp_rt_p + k, 28, slot_of(gr)));
+                    else put(e, MOV_X(casp_rt_p + k, gr));
+                }
+                rt = casp_rt_p;
+            }
+        }
+    }
     if (rmw) {
         if (rs_stolen) rs = T;
         if (rt_stolen) rt = (op.rt == op.rs) ? T : U;
@@ -1175,6 +1211,21 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         break;
     }
     put(e, out);
+
+    if (casp && (casp_rs_stolen || casp_rt_stolen)) {
+        int sp_off = 0;
+        if (casp_rs_stolen) {
+            for (int k = 0; k < 2; k++) {
+                int gr = op.rs + k;
+                if (is_stolen(gr)) put(e, STR_X(casp_rs_p + k, 28, slot_of(gr)));
+                else put(e, MOV_X(gr, casp_rs_p + k));
+            }
+            put(e, LDP_X(casp_rs_p, casp_rs_p + 1, 28, HV_CPU_SPILL(sp_off)));
+            sp_off += 2;
+        }
+        if (casp_rt_stolen && op.rt != op.rs)
+            put(e, LDP_X(casp_rt_p, casp_rt_p + 1, 28, HV_CPU_SPILL(sp_off)));
+    }
 
     if (rmw) {
         if (rs_stolen && op.kind == HV_MEM_CAS) put(e, STR_X(rs, 28, slot_of(op.rs)));
@@ -1266,9 +1317,11 @@ static void translate_ic_ivau(Emit *e, uint32_t insn, uint64_t pc) {
 static void translate_dc_zva(Emit *e, uint32_t insn, uint64_t pc) {
     int rt = insn & 0x1f;
     uint32_t used = 1u << rt;
+    if (!hv_knob[HV_K_TEST3]) used &= ~(1u << 6 | 1u << 7 | 1u << 15);
     uint8_t s[3];
     for (int i = 0; i < 3; i++) s[i] = pick(&used);
     int A = s[0], T = s[1], U = s[2];
+    uint32_t retry = e->n;
     spill(e, s, 3);
     if (is_stolen(rt)) put(e, LDR_X(A, 28, slot_of(rt)));
     else put(e, MOV_X(A, rt)); /* rt 31 is XZR here */
@@ -1279,7 +1332,10 @@ static void translate_dc_zva(Emit *e, uint32_t insn, uint64_t pc) {
     put(e, SUB_X(T, A, T));
     put(e, UBFM_X(T, T, HV_TLB_PAGE_BITS, 63));
     put(e, CBNZ_X(T));
-    put_ool(e, (Ool){.kind = OOL_SYS, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U}});
+    /* Light write-TLB refill (align=1, write=1, bytes=64) so bzero/memset on fresh pages retries inline. */
+    uint32_t rflags = (1u << 9) | (1u << 10) | 1u | (uint32_t)el_idx << 1 | (63u << 3);
+    put_ool(e, (Ool){.kind = OOL_SYS, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
+                     .addr = (uint8_t)A, .retry = retry, .rflags = rflags});
     uint32_t slow = e->nool - 1;
     put(e, ADD_LSL(A, A, U, 0));
     put(e, 0xd50b7420u | A); /* dc zva, A */
@@ -1967,7 +2023,7 @@ static void emit_ool(Emit *e) {
     for (uint32_t i = 0; i < e->nool; i++) {
         Ool *o = &e->ool[i];
         int to_cold = o->in_cold;
-        int refill = o->kind == OOL_SLOW && o->rflags;
+        int refill = (o->kind == OOL_SLOW || o->kind == OOL_SYS) && o->rflags;
         uint32_t retry = o->retry;
         if (refill && !e->flat && !to_cold) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
@@ -1975,14 +2031,18 @@ static void emit_ool(Emit *e) {
             plink(e, retry, 1, o->retry, 0);
         }
         uint32_t site_at = to_cold ? (link_here(e, o->at, 1), o->at) : link_site(e, o->at);
-        if (o->recheck) { /* the fast check refuses a page's last 15 bytes: check exactly, preserving o->u (addend) */
-            put_l1_slot(e, o->t, o->addr, (int)(o->tag_off >> 1), (int)(o->tag_off & 1));
-            put(e, LDR_X(o->t, o->t, 0));
-            put(e, SUB_X(o->t, o->addr, o->t));
-            put_add_imm(e, o->t, o->t, (int64_t)o->bytes - 1 - HV_TLB_ADJ);
-            put(e, UBFM_X(o->t, o->t, HV_TLB_PAGE_BITS, 63));
-            put(e, CBZ_X(o->t));
-            plink(e, e->n - 1, 1, o->at + 1, to_cold);
+        if (o->recheck) { /* fast check refused a page's last 15 bytes iff T == 1 (preserving U and NZCV) */
+            put(e, 0xd1000400u | (uint32_t)o->t << 5 | (uint32_t)o->t); /* sub T, T, #1 */
+            if (o->bytes == 1) {
+                put(e, CBZ_X(o->t));
+                plink(e, e->n - 1, 1, o->at + 1, to_cold);
+            } else {
+                put(e, CBNZ_X(o->t) | (4u << 5)); /* real TLB miss: skip to refill */
+                put(e, 0x91000000u | (uint32_t)(o->bytes - 1) << 10 | (uint32_t)o->addr << 5 | (uint32_t)o->t); /* add T, addr, #(bytes-1) */
+                put(e, 0x927c0000u | (uint32_t)o->t << 5 | (uint32_t)o->t); /* and T, T, #0x10: bit 4 stays 1 iff within page */
+                put(e, CBNZ_X(o->t));
+                plink(e, e->n - 1, 1, o->at + 1, to_cold);
+            }
         }
         if (o->kind == OOL_GROUP) {
             unspill(e, o->restore, o->nrestore);
@@ -1996,7 +2056,7 @@ static void emit_ool(Emit *e) {
                comes back to run the access again; else it is the usual helper. */
             if (o->addr != 7) put(e, MOV_X(7, o->addr));
             unspill(e, o->restore, o->nrestore);
-            put_helper_refill(e, o->pc, o->insn, o->rflags, retry);
+            put_helper_refill(e, o->pc, o->insn, o->kind == OOL_SYS ? HV_OP_SYS : HV_OP_MEM, o->rflags, retry);
             put(e, B_OP);
             plink(e, e->n - 1, 1, o->join, to_cold);
             continue;
