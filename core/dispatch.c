@@ -306,8 +306,15 @@ static void *fast_resume(HvCpu *cpu) {
         if (m->stats_interval) m->stats.fr_fail[1]++;
         return NULL;
     }
+    if (cpu->timer_due && mach_absolute_time() >= cpu->timer_due) {
+        if (m->timer_tick) {
+            cpu->timer_due = m->timer_tick(m, cpu);
+        } else {
+            if (m->stats_interval) m->stats.fr_fail[3]++;
+            return NULL;
+        }
+    }
     if ((p->irq_line && !(cpu->daif & HV_PSTATE_I)) || (p->fiq_line && !(cpu->daif & HV_PSTATE_F))) { if (m->stats_interval) m->stats.fr_fail[2]++; return NULL; }
-    if (cpu->timer_due && mach_absolute_time() >= cpu->timer_due) { if (m->stats_interval) m->stats.fr_fail[3]++; return NULL; }
     uint32_t flags = block_flags(cpu);
     int kernel = flags & HV_BLOCK_EL1;
     uint64_t va = cpu->pc;
@@ -738,8 +745,8 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(chained_early), RATE(fast_resumes));
         fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kick all %.0f, own %.0f\n",
                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
-        fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
-                RATE(ijc_light) / 1e3, RATE(xchained));
+        fprintf(stderr, "  light refills %.0fK/s (L1->L2 %.0fK/s), light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
+                RATE(l1_l2_hits) / 1e3, RATE(ijc_light) / 1e3, RATE(xchained));
         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored, %.0f/s dropped by a TLBI (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits), RATE(stash_stale),
                 s->stash_hits - last.stash_hits ? (double)(s->stash_entries - last.stash_entries) / (s->stash_hits - last.stash_hits) : 0.0);
         if (s->shared_keeps != last.shared_keeps || s->shared_bad != last.shared_bad)

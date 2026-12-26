@@ -24,6 +24,13 @@ typedef struct HvTlbEntry {
     int64_t addend;
 } HvTlbEntry;
 
+/* Compact 16-byte L1 Micro-TLB entry: loaded in one ARM64 LDP (tag + addend),
+   8 entries per 128-byte cache line. 6 tables (EL0/EL1/EL1_PAN x R/W) x 1024 = 96 KB. */
+typedef struct HvL1TlbEntry {
+    uint64_t tag;
+    int64_t addend;
+} HvL1TlbEntry;
+
 /* exec_tag is the page's VA and its addend in one word: a block chained across pages checks
    the mapping is what it was with one comparison. Given the addend it gives the VA back. */
 static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
@@ -35,10 +42,13 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
 #define HV_TLB_INVALID 0x8080808080808080ull /* what memset(0x80) leaves */
 #define HV_TLB_BITS 14 /* 16384 entries per EL: 256 MB of 16 KB pages (xnu's working set overflowed 64 MB) */
 #define HV_TLB_SIZE (1u << HV_TLB_BITS)
+#define HV_L1_TLB_BITS HV_TLB_BITS /* 1-to-1 16-byte LDP data TLB (256 KB/table, 0 L1->L2 alias misses) */
+#define HV_L1_TLB_SIZE (1u << HV_L1_TLB_BITS)
 #define HV_IJC_TABLES 16
 #define HV_RET_BITS 13 /* entries in a return table */
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
-#define HV_CPU_RET_TAB 0x201000 /* just past the TLB */
+#define HV_CPU_L1_TLB  0x201000 /* 6 x 256 KB = 1536 KB (0x180000) */
+#define HV_CPU_RET_TAB 0x381000 /* just past the 16-byte LDP data TLB */
 
 /* Guest CPU state. While a translated block runs, host x28 points here and the
    guest's x0..x17, x19..x27, x29 and x30 live in the same host registers.
@@ -118,10 +128,11 @@ typedef struct HvCpu {
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
     HvTlbEntry tlb[HV_TLB_SIZE * 4] __attribute__((aligned(128))); /* four tables; where an entry is: hv_tlb_code */
+    char l1_pad[HV_CPU_L1_TLB - 0x600 - (HV_TLB_SIZE * 4 * 32)];
+    HvL1TlbEntry l1_tlb[6][HV_L1_TLB_SIZE]; /* [table * 2 + write][slot]: 96 KB total */
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from the HvCpu, as the
        translated code adds it with one ADD. */
-    char ret_pad[HV_CPU_RET_TAB - 0x600 - (HV_TLB_SIZE * 4 * 32)];
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
 
     /* The rest is only touched by C. */
@@ -275,6 +286,8 @@ _Static_assert(offsetof(HvCpu, tcr_el1) == HV_CPU_TCR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, cntvoff) == HV_CPU_CNTVOFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, par_el1) == HV_CPU_PAR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_tab) == HV_CPU_RET_TAB, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, l1_tlb) == HV_CPU_L1_TLB, "HvCpu layout");
+_Static_assert(sizeof(HvL1TlbEntry) == 16, "L1 TLB entries are indexed with lsl #4");
 _Static_assert(offsetof(HvCpu, gaddend) == HV_CPU_GADDEND, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, xjump_thunk) == HV_CPU_XJUMP_THUNK, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tpidr_el0) == HV_CPU_TPIDR_EL0, "HvCpu layout");

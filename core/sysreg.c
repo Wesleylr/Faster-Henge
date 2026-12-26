@@ -167,6 +167,8 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
     return -1;
 }
 
+static void irq_check(HvCpu *cpu);
+
 static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
     HvMachine *m = cpu->m;
     switch (reg) {
@@ -254,6 +256,7 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
        timer must drop its line before the handler's EOI. */
     if (m->timer_tick) cpu->timer_due = m->timer_tick(m, cpu);
     else if (m->tick) cpu->timer_due = m->tick(m, cpu);
+    irq_check(cpu);
     return 0;
 other:
     /* PAuth key registers (CRn 2, CRm 1..3): kept, never used, since signing is a no-op. */
@@ -263,6 +266,7 @@ other:
     if (reg == R(3, 0, 4, 6, 0) ||
         ((reg >> 14) == 3 && ((reg >> 11) & 7) == 0 && ((reg >> 7) & 15) == 12 && ((reg >> 3) & 15) >= 8)) {
         if (m->icc_write) m->icc_write(m, cpu, reg, v);
+        irq_check(cpu);
         return 0;
     }
     /* Debug and PMU registers: ignored. */
