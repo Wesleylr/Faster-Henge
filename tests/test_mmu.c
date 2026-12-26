@@ -861,6 +861,34 @@ int main(void) {
         if (c6.pc_state->req_flags & HV_REQ_IJC_RESET || c6.pc_state->nijc_page != 1)
             printf("  FAIL ijc_page queue dedup: flags=%u n=%u\n", c6.pc_state->req_flags, c6.pc_state->nijc_page), failures++;
         hv_cpu_process_requests(&c6);
+
+        /* Remote all-ASID user IJC drop: hv_tlbi_drop_remote_va and hv_tlbi_drop_remote_range clear
+           cached targets across live ASIDs remotely (returning 1), and report a race (0) when ijc_meta_seq is odd. */
+        ram->code_pages[code_pg] = 1;
+        bu1.gen = bu2.gen = ram->page_gen[code_pg];
+        c6.el = 0;
+        hv_mmu_fetch(&c6, u1, &fpa, &avail);
+        hv_mmu_fetch(&c6, u2, &fpa, &avail);
+        hv_mmu_fetch(&c6, uother, &fpa, &avail);
+        hv_ijc_fill_checked(&c6, &bu1);
+        hv_ijc_fill_checked(&c6, &bu2);
+        hv_ijc_fill_checked(&c6, &buo);
+        uint64_t us = c6.ijc_salt[0];
+        c6.pc_state->ijc_meta_seq = 1; /* simulate mid-switch */
+        int rr_race = hv_tlbi_drop_remote_va(&c6, u1, -1);
+        checks++;
+        if (rr_race != 0) printf("  FAIL remote all-ASID VA drop did not report race when meta_seq odd: %d\n", rr_race), failures++;
+        c6.pc_state->ijc_meta_seq = 2;
+        int rr_va = hv_tlbi_drop_remote_va(&c6, u1, -1);
+        checks++;
+        if (rr_va != 1 || tab0[hv_ijc_index(u1 ^ us) * 2] != 0 || tab0[hv_ijc_index(u2 ^ us) * 2] != (u2 ^ us))
+            printf("  FAIL remote all-ASID VA drop: r=%d u1=%llx u2=%llx\n", rr_va,
+                   (unsigned long long)tab0[hv_ijc_index(u1 ^ us) * 2], (unsigned long long)tab0[hv_ijc_index(u2 ^ us) * 2]), failures++;
+        int rr_rng = hv_tlbi_drop_remote_range(&c6, u2, 2, -1); /* covers u2 and u3, leaves uother */
+        checks++;
+        if (rr_rng != 1 || tab0[hv_ijc_index(u2 ^ us) * 2] != 0 || tab0[hv_ijc_index(uother ^ us) * 2] != (uother ^ us))
+            printf("  FAIL remote all-ASID range drop: r=%d u2=%llx uo=%llx\n", rr_rng,
+                   (unsigned long long)tab0[hv_ijc_index(u2 ^ us) * 2], (unsigned long long)tab0[hv_ijc_index(uother ^ us) * 2]), failures++;
     }
 
     printf("%d checks, %d failures\n", checks, failures);

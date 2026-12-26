@@ -42,6 +42,8 @@ struct SessionView: View {
     @AppStorage("henge.tips.stillWallpaperShown") private var stillWallpaperTipShown = false
     @State private var showWallpaperTip = false
     @State private var confirmStop = false
+    @State private var saving = false
+    @State private var saveError: String?
     @State private var zoomCentre = CGPoint(x: 0.5, y: 0.5) // where the zoomed view is, 0...1 of the Mac's screen
     @State private var map: UIImage?
     @State private var zoomFollowing: Task<Void, Never>?
@@ -141,11 +143,21 @@ struct SessionView: View {
                             .allowsHitTesting(false)
                     }
                 }
-                if state == 2 {
+                if state == 2 && !saving {
                     StoppedMacView(outcome: henge_vm_exit_outcome(), reason: String(cString: henge_vm_exit_reason()),
                                    start: { bootAttempt += 1 }, close: close)
                         .frame(width: min(layout.touch.width - 32, 360))
                         .position(x: layout.touch.midX, y: layout.fillsPhone ? layout.touch.midY : layout.pad.midY)
+                }
+                if saving {
+                    VStack(spacing: 12) {
+                        ProgressView().tint(.white).controlSize(.large)
+                        Text("Saving Mac…").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+                        Text("Writing memory so you can resume here.").font(.system(size: 13)).foregroundStyle(.white.opacity(0.75))
+                    }
+                    .padding(.horizontal, 24).padding(.vertical, 20)
+                    .deskGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .position(x: full.width / 2, y: full.height / 2)
                 }
                 if let error { errorCard(error, layout) }
                 KeyboardCatcher(active: $typing).frame(width: 0, height: 0)
@@ -173,10 +185,18 @@ struct SessionView: View {
         .statusBarHidden(zoomed || Device.isPad)
         .persistentSystemOverlays(.hidden)
         .sheet(isPresented: $showDetails) { details }
-        .confirmationDialog("Shut down \(mac.name)?", isPresented: $confirmStop, titleVisibility: .visible) {
+        .confirmationDialog("Stop \(mac.name)?", isPresented: $confirmStop, titleVisibility: .visible) {
+            if bootRAM > 0 {
+                Button("Save & Close") { saveAndClose() }
+            }
             Button("Shut Down", role: .destructive) { finish() }
         } message: {
-            Text("This turns the Mac off at once. Anything not saved on it is lost.")
+            Text("Save & Close keeps the Mac where it is so you can resume in seconds. Shut Down turns it off at once and loses unsaved work.")
+        }
+        .alert("Could Not Save", isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
+            Button("OK", role: .cancel) { saveError = nil }
+        } message: {
+            Text(saveError ?? "")
         }
         .onChange(of: zoomed) { on in
             zoomFollowing?.cancel()
@@ -238,7 +258,7 @@ struct SessionView: View {
     }
 
     /// When there is something of the app's to point at, iPadOS gets its own pointer back.
-    private var pointerNeeded: Bool { state == 2 || showDetails || confirmStop || error != nil }
+    private var pointerNeeded: Bool { state == 2 || showDetails || confirmStop || saving || saveError != nil || error != nil }
 
     // MARK: Layout
 
@@ -324,6 +344,10 @@ struct SessionView: View {
                 Spacer()
                 tool("info.circle", "Details") { showDetails = true }
                 Spacer()
+                if state == 1 && bootRAM > 0 && !saving {
+                    tool("square.and.arrow.down", "Save & Close", tint: Desk.accentLight) { saveAndClose() }
+                    Spacer()
+                }
                 tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
             }
             .padding(.horizontal, 22)
@@ -416,6 +440,9 @@ struct SessionView: View {
             tool(zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass", zoomed ? "Zoom out" : "Zoom in", tint: zoomed ? Desk.accentLight : .white) { zoomed.toggle() }
             tool("info.circle", "Details", tint: .white) { showDetails = true }
             Rectangle().fill(Color.white.opacity(0.3)).frame(width: 1, height: 22).padding(.horizontal, 4)
+            if state == 1 && bootRAM > 0 && !saving {
+                tool("square.and.arrow.down", "Save & Close", tint: Desk.accentLight) { saveAndClose() }
+            }
             tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
         }
         .padding(.horizontal, 8)
@@ -666,7 +693,7 @@ struct SessionView: View {
             henge_vm_set_identity(nil, nil, nil)
         }
         var rc: Int32 = -1
-        if InstantResume.enabled, let at = InstantResume.saved(for: mac, ramMB: ram, cpus: cpus) {
+        if let at = InstantResume.saved(for: mac, ramMB: ram, cpus: cpus) {
             HengeLog.log("resume", "picking up the Mac saved \(Int(Date().timeIntervalSince(at))) s ago")
             let t0 = Date()
             rc = henge_vm_resume(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(cpus),
@@ -752,7 +779,28 @@ struct SessionView: View {
     }
 
     private func stopTapped() {
+        if saving { return }
         if state == 1 { confirmStop = true } else { close() }
+    }
+
+    private func saveAndClose() {
+        guard !saving, state == 1, bootRAM > 0 else { return }
+        saving = true
+        typing = false
+        showDetails = false
+        confirmStop = false
+        nativeTouch.stop()
+        HardwareKeys.releaseAll()
+        StickyKeys.shared.releaseAll()
+        MacPreview.saveNow(for: mac)
+        InstantResume.saveAndStop(mac, ramMB: bootRAM, cpus: cpus) { err in
+            if let err {
+                saving = false
+                saveError = err
+            } else {
+                close()
+            }
+        }
     }
 
     private func finish() {

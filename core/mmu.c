@@ -238,11 +238,20 @@ static void ucode_clear(HvPerCpu *m) {
     if (m) m->ucode_count = 0;
 }
 
+static inline void meta_begin(HvPerCpu *p) {
+    if (p && p->ijc_meta_depth++ == 0) __atomic_add_fetch(&p->ijc_meta_seq, 1, __ATOMIC_SEQ_CST);
+}
+
+static inline void meta_end(HvPerCpu *p) {
+    if (p && --p->ijc_meta_depth == 0) __atomic_add_fetch(&p->ijc_meta_seq, 1, __ATOMIC_RELEASE);
+}
+
 static int ucode_has(HvPerCpu *m, uint32_t cid, uint64_t va) {
     uint64_t key = ucode_key(cid, va);
     for (uint32_t i = ucode_slot(key);; i = (i + 1) & ((1u << HV_UCODE_BITS) - 1)) {
-        if (m->ucode[i] == key) return 1;
-        if (!m->ucode[i]) return 0;
+        uint64_t v = __atomic_load_n(&m->ucode[i], __ATOMIC_ACQUIRE);
+        if (v == key) return 1;
+        if (!v) return 0;
     }
 }
 
@@ -255,14 +264,16 @@ void hv_ucode_add(HvCpu *cpu, uint64_t va) {
     for (; m->ucode[i]; i = (i + 1) & ((1u << HV_UCODE_BITS) - 1))
         if (m->ucode[i] == key) return;
     if (m->ucode_count >= (1u << HV_UCODE_BITS) / 2) { /* half full: start the user half over */
+        meta_begin(m);
         ucode_clear(m);
         hv_ijc_reset(cpu, 0);
         hv_ijc_switch(cpu);
+        meta_end(m);
         cid = (uint32_t)(hv_ijc_salt_for(cpu, va, 0) >> 48);
         key = ucode_key(cid, va);
         i = ucode_slot(key);
     }
-    m->ucode[i] = key;
+    __atomic_store_n(&m->ucode[i], key, __ATOMIC_RELEASE);
     m->ucode_count++;
 }
 
@@ -465,11 +476,13 @@ static void ijc_update_shared(HvCpu *cpu) {
 }
 
 void hv_ijc_switch(HvCpu *cpu) {
+    meta_begin(cpu->pc_state);
     int asid = current_asid(cpu);
     ret_new(cpu, 0); /* a switch forgets the old process's returns: its frames miss once at worst */
     if (asid < 0) { /* no ASIDs to tell processes apart: a switch forgets the old one */
         cpu->ijc_salt[0] = (uint64_t)fresh_cid(cpu) << 48;
         cpu->ijc_shared_salt = cpu->ijc_salt[0];
+        meta_end(cpu->pc_state);
         return;
     }
     uint64_t base = cpu->ttbr0_el1 & OA_MASK & ~1ull;
@@ -482,13 +495,16 @@ void hv_ijc_switch(HvCpu *cpu) {
     }
     cpu->ijc_salt[0] = (uint64_t)cpu->asid_cid[asid] << 48;
     ijc_update_shared(cpu);
+    meta_end(cpu->pc_state);
 }
 
 void hv_ijc_drop_asid(HvCpu *cpu, uint16_t asid) {
+    meta_begin(cpu->pc_state);
     if (cpu->m) cpu->m->stats.ijc_resets++;
     cpu->asid_cid[asid] = 0;
     int cur = current_asid(cpu);
     if (cur == asid || cur < 0) hv_ijc_switch(cpu); /* without ASIDs, any drop may be about the current process */
+    meta_end(cpu->pc_state);
 }
 
 void hv_ijc_reset(HvCpu *cpu, int kernel) {
@@ -510,6 +526,7 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
         cpu->ijc_salt[1] = (uint64_t)cpu->kernel_gen << 48;
         return;
     }
+    meta_begin(cpu->pc_state);
     /* Every process gets a new user id: clear the ids given since the last time (all, if the log ran over).
        The (id, page) set keeps the dead ids' pages (no live id matches them) until it is half full. */
     if (cpu->nasid_log <= HV_ASID_LOG)
@@ -523,6 +540,7 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
         cpu->pc_state->last_fill[0] = 0;
     }
     hv_ijc_switch(cpu);
+    meta_end(cpu->pc_state);
 }
 
 /* TTBR0 changed or an ASID was dropped: only user-half (TTBR0) translations go;
@@ -679,8 +697,8 @@ static void ijc_clear_page(HvCpu *cpu, uint64_t page, int kernel, uint64_t salt,
 
 /* The page may hold cached branch targets even if its TLB entry is gone: forget
    them, if the filters say it has any. */
-/* remote: another CPU doing it (hv_tlbi_drop_remote_va): returns 0 instead of
-   starting the user half over, which only cpu itself may do. */
+/* remote: another CPU doing it (hv_tlbi_drop_remote_va): returns 1 if done,
+   0 if raced with a metadata switch/reset (caller retries), -1 if only cpu itself can do it. */
 static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
     int kernel = (va >> 55) & 1;
     HvMachine *m = cpu->m;
@@ -694,7 +712,7 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
         int some = kernel ? t1->exec_tag == hv_exec_key(page, t1->addend) || t2->exec_tag == hv_exec_key(page, t2->addend) : asid < 0 || asid == current_asid(cpu) || current_asid(cpu) < 0;
         if (some) {
             if (!remote) ret_new(cpu, kernel);
-            else if (!ret_new_remote(cpu, kernel)) return 0;
+            else if (!ret_new_remote(cpu, kernel)) return -1;
         }
     }
     if (m && p) {
@@ -710,35 +728,53 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
             drop = (salt >> 48) && ucode_has(p, (uint32_t)(salt >> 48), va);
         }
         if (drop) {
-            if (remote && !kernel && asid < 0) return 0;
-            m->stats.reset_why[kernel ? 3 : 2]++;
             uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
-            if (kernel) ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], !remote);
-            else if (asid < 0) {
-                /* Drop just this page from every live user cid (and shared_cid) instead of resetting the whole user half. */
-                if (current_asid(cpu) < 0) {
-                    ijc_clear_page(cpu, page, 0, cpu->ijc_salt[0], 1);
-                } else if (cpu->nasid_log > HV_ASID_LOG) {
-                    m->stats.reset_why[5]++;
-                    hv_ijc_reset(cpu, 0);
+            if (kernel) {
+                m->stats.reset_why[3]++;
+                ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], !remote);
+            } else if (asid < 0) {
+                /* Drop just this page from every live user cid (and shared_cid) instead of resetting the whole user half.
+                   Remotely, bracket with ijc_meta_seq so a concurrent switch/reset is detected and retried cleanly. */
+                uint32_t m1 = 0;
+                if (remote) {
+                    m1 = __atomic_load_n(&p->ijc_meta_seq, __ATOMIC_SEQ_CST);
+                    if (m1 & 1) return 0;
+                }
+                int cur_asid = current_asid(cpu);
+                if (cur_asid < 0) {
+                    m->stats.reset_why[2]++;
+                    ijc_clear_page(cpu, page, 0, __atomic_load_n(&cpu->ijc_salt[0], __ATOMIC_RELAXED), !remote);
                 } else {
-                    for (uint32_t k = 0; k < cpu->nasid_log; k++) {
-                        uint32_t cid = cpu->asid_cid[cpu->asid_log[k]];
-                        if (cid && ucode_has(p, cid, page)) ijc_clear_page(cpu, page, 0, (uint64_t)cid << 48, 1);
-                    }
-                    for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++) {
-                        uint16_t scid = p->shared_ijc[g].cid;
-                        if (scid && ucode_has(p, scid, page))
-                            ijc_clear_page(cpu, page, 0, (uint64_t)scid << 48, 1);
+                    uint32_t nlog = __atomic_load_n(&cpu->nasid_log, __ATOMIC_ACQUIRE);
+                    if (nlog > HV_ASID_LOG) {
+                        if (remote) return -1;
+                        m->stats.reset_why[5]++;
+                        hv_ijc_reset(cpu, 0);
+                    } else {
+                        m->stats.reset_why[2]++;
+                        for (uint32_t k = 0; k < nlog; k++) {
+                            uint16_t a = __atomic_load_n(&cpu->asid_log[k], __ATOMIC_RELAXED);
+                            uint32_t cid = __atomic_load_n(&cpu->asid_cid[a], __ATOMIC_RELAXED);
+                            if (cid && ucode_has(p, cid, page)) ijc_clear_page(cpu, page, 0, (uint64_t)cid << 48, !remote);
+                        }
+                        for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++) {
+                            uint16_t scid = __atomic_load_n(&p->shared_ijc[g].cid, __ATOMIC_RELAXED);
+                            if (scid && ucode_has(p, scid, page))
+                                ijc_clear_page(cpu, page, 0, (uint64_t)scid << 48, !remote);
+                        }
                     }
                 }
-            } else ijc_clear_page(cpu, page, 0, current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48, !remote);
+                if (remote && __atomic_load_n(&p->ijc_meta_seq, __ATOMIC_SEQ_CST) != m1) return 0;
+            } else {
+                m->stats.reset_why[2]++;
+                ijc_clear_page(cpu, page, 0, current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48, !remote);
+            }
         }
         /* A shared-region VA may also live under a shared_ijc group's cid. */
         if (!kernel && asid >= 0 && hv_va_in_shared_ijc(va)) {
             uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
             for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++) {
-                uint16_t scid = p->shared_ijc[g].cid;
+                uint16_t scid = __atomic_load_n(&p->shared_ijc[g].cid, __ATOMIC_RELAXED);
                 if (scid && ucode_has(p, scid, va)) {
                     m->stats.reset_why[2]++;
                     ijc_clear_page(cpu, page, 0, (uint64_t)scid << 48, !remote);
@@ -861,8 +897,10 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
                 }
             }
             if (sn >= 4096) {
+                meta_begin(pcs);
                 pcs->shared_ijc[g].cid = 0;
                 pcs->shared_ijc[g].valid = 0;
+                meta_end(pcs);
                 if (m->stats_interval) m->stats.shared_ijc_range_drops++;
                 need_update = 1;
             } else if (sn > 0) {
@@ -880,7 +918,11 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
                 }
             }
         }
-        if (need_update) ijc_update_shared(cpu);
+        if (need_update) {
+            meta_begin(pcs);
+            ijc_update_shared(cpu);
+            meta_end(pcs);
+        }
     }
     uint64_t salt = current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48;
     uint32_t cid = (uint32_t)(salt >> 48);
@@ -1147,7 +1189,8 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
     /* Its cached branch targets in the page too: a cache fill checks the TLB
        entry first (hv_ijc_fill_checked), so one after this sees it gone, and one
        during it changed ijc_seq. */
-    if (!ijc_drop_va(target, va, asid, 1)) return -1; /* only target can do it: no use trying again */
+    int dr = ijc_drop_va(target, va, asid, 1);
+    if (dr <= 0) return dr; /* 0: raced with switch/reset (retry); -1: only target can do it */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     int ok = walks_elsewhere(target, s1, __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST), va, 1) && /* no fill of it in between */
              ijc_fills_elsewhere(target, c1, __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST), va, 1);
@@ -1203,9 +1246,46 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
         }
     } else if (asid < 0) {
         if (!ret_new_remote(target, 0)) return -1;
-        for (uint64_t pg_idx = first; pg_idx <= last; pg_idx++) {
+        uint32_t hits = 0;
+        for (uint64_t pg_idx = first; pg_idx <= last && hits <= 64; pg_idx++) {
             uint32_t h = (uint32_t)pg_idx & 0xffff;
-            if (p->ijc_pages[0][h >> 6] >> (h & 63) & 1) return -1; /* only target drops all-ASID code pages */
+            if (p->ijc_pages[0][h >> 6] >> (h & 63) & 1) hits++;
+        }
+        if (hits > 64) return -1;
+        if (hits > 0) {
+            uint32_t m1 = __atomic_load_n(&p->ijc_meta_seq, __ATOMIC_SEQ_CST);
+            if (m1 & 1) return 0;
+            int cur_asid = current_asid(target);
+            uint32_t nlog = cur_asid < 0 ? 0 : __atomic_load_n(&target->nasid_log, __ATOMIC_ACQUIRE);
+            if (cur_asid >= 0 && nlog > HV_ASID_LOG) return -1;
+            for (uint64_t pg_idx = first; pg_idx <= last; pg_idx++) {
+                uint32_t h = (uint32_t)pg_idx & 0xffff;
+                if (!(p->ijc_pages[0][h >> 6] >> (h & 63) & 1)) continue;
+                uint64_t pg = pg_idx << HV_TLB_PAGE_BITS;
+                if (cur_asid < 0) {
+                    target->m->stats.reset_why[2]++;
+                    ijc_clear_page(target, pg, 0, __atomic_load_n(&target->ijc_salt[0], __ATOMIC_RELAXED), 0);
+                } else {
+                    for (uint32_t k = 0; k < nlog; k++) {
+                        uint16_t a = __atomic_load_n(&target->asid_log[k], __ATOMIC_RELAXED);
+                        uint32_t cid = __atomic_load_n(&target->asid_cid[a], __ATOMIC_RELAXED);
+                        if (cid && ucode_has(p, cid, pg)) {
+                            target->m->stats.reset_why[2]++;
+                            ijc_clear_page(target, pg, 0, (uint64_t)cid << 48, 0);
+                        }
+                    }
+                    if (hv_va_in_shared_ijc(pg)) {
+                        for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++) {
+                            uint16_t scid = __atomic_load_n(&p->shared_ijc[g].cid, __ATOMIC_RELAXED);
+                            if (scid && ucode_has(p, scid, pg)) {
+                                target->m->stats.reset_why[2]++;
+                                ijc_clear_page(target, pg, 0, (uint64_t)scid << 48, 0);
+                            }
+                        }
+                    }
+                }
+            }
+            if (__atomic_load_n(&p->ijc_meta_seq, __ATOMIC_SEQ_CST) != m1) return 0;
         }
     } else {
         int cur_asid = current_asid(target);

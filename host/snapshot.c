@@ -11,6 +11,7 @@
 
 #include "snapshot.h"
 
+#include <TargetConditionals.h>
 #include <compression.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
@@ -35,7 +36,11 @@
 #define PAGE 0x4000ull
 #define CHUNK_PAGES 256u
 #define CHUNK_BYTES ((uint64_t)CHUNK_PAGES * PAGE)
+#if TARGET_OS_IPHONE
+#define BATCH 2 /* iOS: keep compression working buffers to 32 MB instead of 128 MB to avoid Jetsam pressure */
+#else
 #define BATCH 8 /* chunks compressed at once: 2 x 32 MB of buffers */
+#endif
 
 #define TAG(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
 
@@ -272,17 +277,18 @@ static void slots_free(Slot *s, int n) {
 }
 
 /* One chunk into a slot: which pages have something, and those pages compressed. */
-static void chunk_pack(Slot *s, const uint8_t *base, uint64_t size, uint32_t index, int use_mincore) {
+static void chunk_pack(Slot *s, const uint8_t *base, uint64_t size, uint32_t index, int use_mincore, int reclaim) {
     uint64_t from = (uint64_t)index * CHUNK_BYTES;
     uint32_t pages = (uint32_t)((size - from < CHUNK_BYTES ? size - from : CHUNK_BYTES) / PAGE);
+    size_t chunk_len = (size_t)pages * PAGE;
     memset(&s->h, 0, sizeof s->h);
     s->h.index = index;
     size_t host_page = (size_t)getpagesize();
-    size_t vec_n = (size_t)(pages * PAGE + host_page - 1) / host_page;
+    size_t vec_n = (chunk_len + host_page - 1) / host_page;
     char vec[CHUNK_BYTES / 4096];
     /* Untouched anonymous pages are neither resident nor paged out. A file's page can be written back and dropped, and
        then looks the same while it holds data: file-backed RAM is read whole. */
-    int have_vec = use_mincore && mincore((void *)(base + from), (size_t)pages * PAGE, vec) == 0;
+    int have_vec = use_mincore && mincore((void *)(base + from), chunk_len, vec) == 0;
     for (uint32_t i = 0; i < pages; i++) {
         const uint8_t *pg = base + from + (uint64_t)i * PAGE;
         if (have_vec) {
@@ -296,6 +302,14 @@ static void chunk_pack(Slot *s, const uint8_t *base, uint64_t size, uint32_t ind
         memcpy(s->stage + (uint64_t)s->h.stored * PAGE, pg, PAGE);
         s->h.bitmap[i / 8] |= (uint8_t)(1u << (i % 8));
         s->h.stored++;
+    }
+    /* Release guest RAM pages right after reading them so scanning 4 GB never decompresses the whole guest into
+       physical RAM at once (which triggers iOS Jetsam vm-compressor-space-shortage / vm-pageshortage). */
+    if (reclaim) {
+        madvise((void *)(base + from), chunk_len, MADV_FREE);
+        mmap((void *)(base + from), chunk_len, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    } else if (chunk_len) {
+        madvise((void *)(base + from), chunk_len, use_mincore ? MADV_PAGEOUT : MADV_DONTNEED);
     }
     size_t raw = (size_t)s->h.stored * PAGE;
     if (!raw) return;
@@ -313,7 +327,7 @@ static double mono(void) {
 }
 
 /* Chunks are compressed a batch at a time on every core, the next batch while the last one is written. */
-static int save_ram(W *w, HvRam *ram, uint64_t *stored_pages, int file_backed) {
+static int save_ram(W *w, HvRam *ram, uint64_t *stored_pages, int file_backed, int reclaim) {
     uint32_t nchunks = (uint32_t)((ram->size + CHUNK_BYTES - 1) / CHUNK_BYTES);
     RamHdr rh = {ram->pa, ram->size, CHUNK_PAGES, nchunks};
     w_raw(w, &(SecHdr){TAG('R', 'A', 'M', ' '), 0, sizeof rh}, sizeof(SecHdr));
@@ -332,7 +346,7 @@ static int save_ram(W *w, HvRam *ram, uint64_t *stored_pages, int file_backed) {
     void (^pack)(Slot *, uint32_t, uint32_t) = ^(Slot *sl, uint32_t first, uint32_t n) {
         dispatch_group_async(packing, q, ^{
             double t0 = mono();
-            dispatch_apply(n, q, ^(size_t k) { chunk_pack(&sl[k], base, size, first + (uint32_t)k, !file_backed); });
+            dispatch_apply(n, q, ^(size_t k) { chunk_pack(&sl[k], base, size, first + (uint32_t)k, !file_backed, reclaim); });
             packed += mono() - t0;
         });
     };
@@ -591,7 +605,38 @@ static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_le
 
 /* ---- the file ---- */
 
-int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errlen) {
+/* Free JIT translation tables that snapshot save never reads and hv_machine_free is about to free anyway
+   (~600-750 MB of dirty RAM), giving iOS headroom before scanning guest RAM. */
+static void release_jit_metadata(HvMachine *m) {
+    free(m->blocks); m->blocks = NULL;
+    free(m->slots); m->slots = NULL;
+    free(m->slot_site); m->slot_site = NULL;
+    free(m->slot_stub); m->slot_stub = NULL;
+    free(m->slot_cond); m->slot_cond = NULL;
+    free(m->slot_xa); m->slot_xa = NULL;
+    free(m->slot_xpa); m->slot_xpa = NULL;
+    free(m->slot_xnext); m->slot_xnext = NULL;
+    madvise(m->hash, sizeof m->hash, MADV_FREE);
+    for (int i = 0; i < m->nram; i++) {
+        free(m->ram[i].code_pages); m->ram[i].code_pages = NULL;
+        free(m->ram[i].page_gen); m->ram[i].page_gen = NULL;
+        free(m->ram[i].whint); m->ram[i].whint = NULL;
+        free(m->ram[i].ijc_va); m->ram[i].ijc_va = NULL;
+        free(m->ram[i].ijc_va2); m->ram[i].ijc_va2 = NULL;
+        free(m->ram[i].xhead); m->ram[i].xhead = NULL;
+    }
+    for (int i = 0; i < HV_MAX_CPUS; i++) {
+        free(m->percpu[i].ijc); m->percpu[i].ijc = NULL;
+        free(m->percpu[i].ucode); m->percpu[i].ucode = NULL;
+        free(m->percpu[i].cid_chunks); m->percpu[i].cid_chunks = NULL;
+        for (int k = 0; k < HV_STASHES; k++) {
+            free(m->percpu[i].stash[k].slot); m->percpu[i].stash[k].slot = NULL;
+            free(m->percpu[i].stash[k].ent); m->percpu[i].stash[k].ent = NULL;
+        }
+    }
+}
+
+static int snapshot_save_impl(const char *path, const char *ident, int reclaim, char *err, size_t errlen) {
     HvMachine *m = hv_vm_machine();
     HvVmapple *b = hv_vm_board();
     int ncpus = hv_vm_ncpus();
@@ -632,9 +677,13 @@ int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errl
         if (s.cntp_ctl & 1) fprintf(stderr, "hengevm: snapshot: cpu %d has its physical timer on (host counter based)\n", i);
     }
     save_devices(&w, b);
+    if (reclaim) release_jit_metadata(m);
     uint64_t stored = 0;
     pack_secs = write_secs = wait_secs = 0;
-    for (int i = 0; i < m->nram && !w.err; i++) save_ram(&w, &m->ram[i], &stored, m->ram[i].host == b->ram && b->ram_fd >= 0);
+    for (int i = 0; i < m->nram && !w.err; i++) {
+        int is_main = m->ram[i].host == b->ram;
+        save_ram(&w, &m->ram[i], &stored, is_main && b->ram_fd >= 0, reclaim && is_main);
+    }
     Trailer t = {TAG('E', 'N', 'D', ' '), 0, w.total + sizeof(Trailer)};
     w_raw(&w, &t, sizeof t);
     w_flush(&w);
@@ -650,9 +699,18 @@ int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errl
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
     fprintf(stderr, "hengevm: snapshot: saved %d CPUs and %llu MB of RAM (%llu pages with data) in %llu MB, %.2f s "
-                    "(compressing %.2f s alongside writing %.2f s; %.2f s waiting for compression)\n", ncpus, (unsigned long long)(b->ram_size >> 20),
-            (unsigned long long)stored, (unsigned long long)(t.total >> 20), secs, pack_secs, write_secs, wait_secs);
+                    "(compressing %.2f s alongside writing %.2f s; %.2f s waiting for compression%s)\n", ncpus, (unsigned long long)(b->ram_size >> 20),
+            (unsigned long long)stored, (unsigned long long)(t.total >> 20), secs, pack_secs, write_secs, wait_secs,
+            reclaim ? ", reclaimed" : "");
     return 0;
+}
+
+int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errlen) {
+    return snapshot_save_impl(path, ident, 0, err, errlen);
+}
+
+int hv_snapshot_save_reclaim(const char *path, const char *ident, char *err, size_t errlen) {
+    return snapshot_save_impl(path, ident, 1, err, errlen);
 }
 
 static int read_header(int fd, SnapHeader *h, const char *ident, uint64_t *bytes) {

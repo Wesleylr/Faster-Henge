@@ -90,4 +90,36 @@ enum InstantResume {
             HengeLog.log("resume", henge_vm_continue() == 0 ? "back: the Mac runs on" : "back: the Mac could not run on")
         }
     }
+
+    /// Manual foreground save: pause the Mac (flushing GPU-only memory to guest RAM), write resume.hsnap while
+    /// freeing JIT metadata and reclaiming each RAM chunk as it is packed (avoiding iOS Jetsam OOM on 8 GB devices),
+    /// and stop/release the VM without modifying the disk so Resume picks it up cleanly.
+    static func saveAndStop(_ mac: VirtualMac, ramMB: UInt64, cpus: Int, completion: @escaping (String?) -> Void) {
+        let path = file(for: mac).path, id = ident(for: mac, ramMB: ramMB, cpus: cpus)
+        queue.async {
+            let t0 = Date()
+            var buffer = [CChar](repeating: 0, count: 256)
+            let paused = henge_vm_state() == 4 ? 0 : henge_vm_pause(&buffer, buffer.count)
+            if paused != 0 {
+                let msg = String(cString: buffer)
+                HengeLog.log("resume", "manual save pause failed: \(msg)")
+                DispatchQueue.main.async { completion(msg.isEmpty ? "Could not pause the Mac." : msg) }
+                return
+            }
+            let rc = henge_vm_save_reclaim(path, id, &buffer, buffer.count)
+            let took = String(format: "%.1f", Date().timeIntervalSince(t0))
+            if rc == 0 {
+                let bytes = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
+                HengeLog.log("resume", "saved the Mac manually in \(took) s (\(ByteText.string(UInt64(max(bytes, 0)))))")
+                henge_vm_stop()
+                DispatchQueue.main.async { completion(nil) }
+            } else {
+                let msg = String(cString: buffer)
+                HengeLog.log("resume", "manual save failed after \(took) s: \(msg)")
+                /* Reclaim may have discarded RAM chunks: stop cleanly instead of continuing corrupted memory. */
+                henge_vm_stop()
+                DispatchQueue.main.async { completion(msg.isEmpty ? "Could not save the Mac." : msg) }
+            }
+        }
+    }
 }

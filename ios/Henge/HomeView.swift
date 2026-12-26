@@ -12,6 +12,7 @@ struct HomeView: View {
     @State private var jitReady = JITBootstrap.ready
     @State private var chosen: UUID?
     @State private var showMacApps = false
+    @State private var refreshTick = 0
     @AppStorage(MacAppsFeature.key) private var macApps = false
 
     /// The Mac on show: the one picked, or the one used last.
@@ -26,8 +27,16 @@ struct HomeView: View {
                 VStack(spacing: 14) {
                     notices
                     if let mac {
-                        MacHero(mac: mac, jitReady: jitReady, start: { running = mac }, turnOnJIT: { jit.enable() },
+                        MacHero(mac: mac, jitReady: jitReady, hasSave: InstantResume.hasSave(for: mac),
+                                start: { running = mac },
+                                startFresh: {
+                                    InstantResume.discard(for: mac)
+                                    refreshTick += 1
+                                    running = mac
+                                },
+                                turnOnJIT: { jit.enable() },
                                 jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription))
+                            .id("\(mac.id.uuidString)-\(refreshTick)")
                         HStack(spacing: 10) {
                             FactTile(title: "Disk", value: ByteText.string(UInt64(max(mac.bytesUsed, 0))))
                             FactTile(title: "Last used", value: mac.lastUsedText)
@@ -60,6 +69,9 @@ struct HomeView: View {
                 if case let .success(url) = result { machines.importFolder(url) }
             }
             .sheet(isPresented: $showMacApps) { MacAppsView() }
+            .onChange(of: running) { _, now in
+                if now == nil { refreshTick += 1 }
+            }
             .task {
                 while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
                     jitReady = JITBootstrap.ready
@@ -157,7 +169,9 @@ extension VirtualMac {
 private struct MacHero: View {
     let mac: VirtualMac
     let jitReady: Bool
+    let hasSave: Bool
     let start: () -> Void
+    let startFresh: () -> Void
     let turnOnJIT: () -> Void
     let jitNote: String?
     @AppStorage("henge.cpus") private var cpus = 4
@@ -191,7 +205,7 @@ private struct MacHero: View {
             .buttonStyle(.plain)
             if jitReady {
                 Button(action: start) {
-                    if InstantResume.enabled && InstantResume.hasSave(for: mac) {
+                    if hasSave {
                         Label("Resume", systemImage: "play.fill")
                     } else {
                         Label("Start", systemImage: "play.fill")
@@ -199,6 +213,12 @@ private struct MacHero: View {
                 }
                 .buttonStyle(DeskButtonStyle())
                 .padding(.top, 15)
+                if hasSave {
+                    Button("Discard Saved State & Start Fresh", action: startFresh)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Desk.dim)
+                        .padding(.top, 10)
+                }
             } else {
                 if let jitNote {
                     Text(jitNote).font(.system(size: 13)).foregroundStyle(Desk.dim)

@@ -14,6 +14,9 @@
    The disk is not in the file: it has to be exactly as it was when the file was written, so a file must be resumed at
    most once, and never after the Mac has run on without it. */
 int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errlen);
+/* Same as hv_snapshot_save, but frees JIT metadata up front and reclaims each guest RAM chunk immediately after
+   packing it. For foreground Save & Close (the VM must be destroyed afterwards, never continued). */
+int hv_snapshot_save_reclaim(const char *path, const char *ident, char *err, size_t errlen);
 int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t errlen);
 /* 0 if path holds a complete snapshot made with ident by this build; its size in bytes and when it was made. */
 int hv_snapshot_check(const char *path, const char *ident, uint64_t *bytes, int64_t *saved_at);

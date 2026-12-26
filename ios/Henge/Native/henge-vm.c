@@ -193,6 +193,19 @@ int henge_vm_save(const char *path, const char *ident, char *err, size_t errlen)
     return r;
 }
 
+int henge_vm_save_reclaim(const char *path, const char *ident, char *err, size_t errlen) {
+    pthread_rwlock_wrlock(&api_lock);
+    if (state != 4) {
+        pthread_rwlock_unlock(&api_lock);
+        snprintf(err, errlen, "The Mac is not paused.");
+        return -1;
+    }
+    int r = hv_snapshot_save_reclaim(path, ident, err, errlen);
+    pthread_rwlock_unlock(&api_lock);
+    fprintf(stderr, "henge: %s\n", r ? err : "the paused Mac is saved (reclaimed)");
+    return r;
+}
+
 int henge_vm_suspend(const char *path, const char *ident, char *err, size_t errlen) {
     if (henge_vm_pause(err, errlen) != 0) return -1;
     int r = henge_vm_save(path, ident, err, errlen);
