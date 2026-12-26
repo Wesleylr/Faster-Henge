@@ -217,11 +217,17 @@ typedef struct HvPerCpu {
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
     HvTlbStash stash[HV_STASHES];
     uint64_t stash_clock;
-    uint16_t shared_cid;       /* HV_SHARED_IJC: shared user id for processes with identical shared-region L2 table */
-    int shared_l2_valid;
-    uint64_t shared_l1_attrs;
-    uint64_t shared_private;   /* bit i: chunk i had differing L2 descriptors across processes (e.g. COW __DATA); never cached in shared_cid */
-    uint64_t shared_l2[64];    /* snapshot of 64 x 32 MB L2 descriptors for [0x180000000, 0x200000000) */
+#define HV_SHARED_IJC_GROUPS 2
+    struct {
+        uint16_t cid;       /* shared user id for processes matching this group's L2 table */
+        int valid;
+        uint64_t l1_attrs;
+        uint64_t priv;      /* bit i: chunk i differed across processes in this group; never cached in cid */
+        uint64_t l2[64];    /* snapshot of 64 x 32 MB L2 descriptors for [0x180000000, 0x200000000) */
+        uint64_t used;      /* LRU clock */
+    } shared_ijc[HV_SHARED_IJC_GROUPS];
+    uint64_t shared_ijc_clock;
+    uint32_t shared_ijc_miss_streak;
 } HvPerCpu;
 
 enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };

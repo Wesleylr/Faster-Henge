@@ -673,12 +673,12 @@ int main(void) {
         if (ent[0] != tag || ent[1] != (uint64_t)(uintptr_t)blk.code)
             printf("  FAIL shared ijc survived ASID drop\n"), failures++;
 
-        /* C has a different L2 table in shared region: must fall back to its private salt. */
+        /* C has a different L2 table in shared region: must not share A/B's salt (gets its own group or private salt). */
         c5.ttbr0_el1 = C;
         hv_ijc_switch(&c5);
         checks++;
-        if (c5.ijc_shared_salt != c5.ijc_salt[0] || c5.ijc_shared_salt == sa_sh)
-            printf("  FAIL shared ijc C fallback: sh=%llx priv=%llx\n", (unsigned long long)c5.ijc_shared_salt, (unsigned long long)c5.ijc_salt[0]), failures++;
+        if (c5.ijc_shared_salt == sa_sh || !c5.ijc_shared_salt)
+            printf("  FAIL shared ijc C isolation: sh=%llx sa_sh=%llx\n", (unsigned long long)c5.ijc_shared_salt, (unsigned long long)sa_sh), failures++;
 
         /* VA drop on shared address clears the shared slot even when keyed to ASID 2. */
         hv_ijc_drop_va(&c5, shared, 2);
