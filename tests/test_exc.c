@@ -170,13 +170,17 @@ int main(void) {
     }
 
     static const TestProgram irq = TEST_PROGRAM(p_irq);
-    m.percpu[0].irq_line = 1;
-    if (!run(&irq, &c, 0)) {
-        check("irq", "masked IRQ not taken across WFI", c.x[1], 0);
-        check("irq", "taken after DAIFClr", c.x[2], 1);
-        check("irq", "vector", c.x[3], 0x280);
-        check("irq", "ELR = next instruction", c.x[4], c.x[5]);
-        check("irq", "line acknowledged", m.percpu[0].irq_line, 0);
+    for (int iter = 0; iter < 2; iter++) {
+        /* Second run enters msr daifclr with the post-MSR block already translated:
+           must still exit to deliver the pending IRQ, never chain past it. */
+        m.percpu[0].irq_line = 1;
+        if (!run(&irq, &c, 0)) {
+            check("irq", iter ? "repeat masked IRQ not taken across WFI" : "masked IRQ not taken across WFI", c.x[1], 0);
+            check("irq", iter ? "repeat taken after DAIFClr" : "taken after DAIFClr", c.x[2], 1);
+            check("irq", iter ? "repeat vector" : "vector", c.x[3], 0x280);
+            check("irq", iter ? "repeat ELR = next instruction" : "ELR = next instruction", c.x[4], c.x[5]);
+            check("irq", iter ? "repeat line acknowledged" : "line acknowledged", m.percpu[0].irq_line, 0);
+        }
     }
     m.percpu[0].irq_line = 0;
 

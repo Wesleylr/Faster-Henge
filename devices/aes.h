@@ -1,6 +1,7 @@
 #ifndef HENGEVM_AES_H
 #define HENGEVM_AES_H
 
+#include <pthread.h>
 #include <stdint.h>
 
 #include "gicv3.h"
@@ -23,6 +24,7 @@ typedef struct HvAes {
     HvAesKey key[2];
     uint32_t iv[4][4];
     int encrypt, cbc;
+    pthread_mutex_t mu; /* self_locked: after cbc so snapshot RANGE(status, cbc) is unchanged */
 } HvAes;
 
 HvAes *hv_aes_create(HvMachine *m, HvGic *gic, uint64_t pa1, uint64_t pa2, int intid);

@@ -889,6 +889,25 @@ int main(void) {
         if (rr_rng != 1 || tab0[hv_ijc_index(u2 ^ us) * 2] != 0 || tab0[hv_ijc_index(uother ^ us) * 2] != (uother ^ us))
             printf("  FAIL remote all-ASID range drop: r=%d u2=%llx uo=%llx\n", rr_rng,
                    (unsigned long long)tab0[hv_ijc_index(u2 ^ us) * 2], (unsigned long long)tab0[hv_ijc_index(uother ^ us) * 2]), failures++;
+
+        /* L2 Page Walk Cache (PWC): cached L2 entry is populated by hv_mmu_access and invalidated by remote TLBI. */
+        uint64_t pwc_pa = 0;
+        hv_tlb_flush(&c6);
+        checks++;
+        if (hv_mmu_access(&c6, u1, HV_ACC_READ, 0, &pwc_pa) != 0 || pwc_pa != code_pa)
+            printf("  FAIL PWC initial access: pa=%llx expected=%llx\n", (unsigned long long)pwc_pa, (unsigned long long)code_pa), failures++;
+        uint32_t pwc_slot = (uint32_t)(u1 >> 25) & (HV_PWC_SIZE - 1);
+        checks++;
+        if (c6.pc_state->pwc[pwc_slot].tag_ttbr == 0)
+            printf("  FAIL PWC was not populated on 16KB walk\n"), failures++;
+        /* Second page in same 32 MB chunk hits PWC; remote VA TLBI clears PWC slot cleanly. */
+        checks++;
+        if (hv_mmu_access(&c6, u2, HV_ACC_READ, 0, &pwc_pa) != 0 || pwc_pa != code_pa)
+            printf("  FAIL PWC hit access on sibling page\n"), failures++;
+        hv_tlbi_drop_remote_va(&c6, u1, 7);
+        checks++;
+        if (c6.pc_state->pwc[pwc_slot].tag_ttbr != 0)
+            printf("  FAIL remote VA TLBI did not invalidate PWC slot\n"), failures++;
     }
 
     printf("%d checks, %d failures\n", checks, failures);

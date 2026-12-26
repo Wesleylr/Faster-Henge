@@ -151,7 +151,7 @@ _Static_assert(HV_MAX_CPUS <= UINT16_MAX, "HvBlock.maker width");
    names another address space) and put back when it comes back, as a TLB
    tagged by ASID keeps them. Any TLBI that could touch the address space
    (here or from another CPU) bumps gen; a stash whose gen moved is dropped. */
-#define HV_STASHES 32
+#define HV_STASHES 64
 #define HV_STASH_CAP 1024
 typedef struct HvTlbStash {
     uint64_t ttbr0;      /* the address space (0: empty); read by other CPUs */
@@ -222,6 +222,14 @@ typedef struct HvPerCpu {
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
     HvTlbStash stash[HV_STASHES];
     uint64_t stash_clock;
+#define HV_PWC_SIZE 16
+    /* L2 Page Walk Cache (16 KB granule): skips L0/L1/L2 descriptor reads for consecutive
+       16 KB pages within the same 32 MB region. tag_ttbr == 0 marks an invalid slot. */
+    struct {
+        uint64_t tag_ttbr, tag_va, l3_base;
+        uint8_t pxn_t, uxn_t, ap_t;
+    } pwc[HV_PWC_SIZE];
+    uint32_t pwc_gen; /* bumped by remote TLBIs to prevent a concurrent walk from caching a stale L2 entry */
 #define HV_SHARED_IJC_GROUPS 4
     struct {
         uint16_t cid;          /* shared user id for processes matching this group's L2 table */

@@ -139,22 +139,27 @@ static void fifo_process(HvAes *a) {
 static uint64_t aes1_read(void *opaque, uint64_t off, unsigned size) {
     (void)size;
     HvAes *a = opaque;
+    pthread_mutex_lock(&a->mu);
+    uint64_t v = 0;
     switch (off) {
-    case REG_STATUS: return a->status;
-    case REG_IRQ_STATUS: return a->irq_status;
-    case REG_IRQ_ENABLE: return a->irq_enable;
-    case REG_WATERMARK: return a->watermark;
-    case REG_Q_STATUS: return a->q_status;
-    case REG_FLAG_INFO: return a->flag_info;
+    case REG_STATUS: v = a->status; break;
+    case REG_IRQ_STATUS: v = a->irq_status; break;
+    case REG_IRQ_ENABLE: v = a->irq_enable; break;
+    case REG_WATERMARK: v = a->watermark; break;
+    case REG_Q_STATUS: v = a->q_status; break;
+    case REG_FLAG_INFO: v = a->flag_info; break;
     default:
         if (a->m->log >= 2) fprintf(stderr, "hengevm: aes: read of unknown offset %llx\n", (unsigned long long)off);
-        return 0;
+        break;
     }
+    pthread_mutex_unlock(&a->mu);
+    return v;
 }
 
 static void aes1_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     (void)size;
     HvAes *a = opaque;
+    pthread_mutex_lock(&a->mu);
     switch (off) {
     case REG_IRQ_STATUS: a->irq_status &= ~(uint32_t)v; break;
     case REG_IRQ_ENABLE: a->irq_enable = (uint32_t)v; break;
@@ -164,9 +169,11 @@ static void aes1_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
         break;
     default:
         if (a->m->log >= 2) fprintf(stderr, "hengevm: aes: write of unknown offset %llx\n", (unsigned long long)off);
+        pthread_mutex_unlock(&a->mu);
         return;
     }
     update_irq(a);
+    pthread_mutex_unlock(&a->mu);
 }
 
 static uint64_t aes2_read(void *opaque, uint64_t off, unsigned size) {
@@ -187,7 +194,10 @@ HvAes *hv_aes_create(HvMachine *m, HvGic *gic, uint64_t pa1, uint64_t pa2, int i
     a->intid = intid;
     a->status = 0x3f80; /* QEMU's reset values */
     a->q_status = 2;
+    pthread_mutex_init(&a->mu, NULL);
     hv_machine_add_mmio(m, pa1, 0x4000, a, aes1_read, aes1_write, "aes");
+    m->mmio[m->nmmio - 1].self_locked = 1;
     hv_machine_add_mmio(m, pa2, 0x4000, a, aes2_read, aes2_write, "aes2");
+    m->mmio[m->nmmio - 1].self_locked = 1;
     return a;
 }

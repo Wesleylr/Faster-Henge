@@ -2077,8 +2077,13 @@ static void emit_ool(Emit *e) {
         }
         unspill(e, o->restore, o->nrestore);
         if (o->kind == OOL_EXIT) {
+            if (!o->plain) {
+                /* Interrupt/exit_req check after MSR: must leave for the dispatcher, never chain. */
+                put_exit(e, o->pc);
+                continue;
+            }
             e->cur_pc = o->site;
-            put_branch_exit(e, o->pc, o->plain); /* branches, and exits for interrupts let through */
+            put_branch_exit(e, o->pc, o->plain);
             /* With nothing to do on the way, chaining can take the hot part's own branch there:
                a taken branch that goes where it means to, like the guest's, in place of two. */
             if (e->site_direct && !o->nrestore && !to_cold && (e->flat || (e->hot[site_at] & 0x7e000000) != 0x36000000)) {
@@ -2378,9 +2383,9 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         else {
             uint64_t pa = (b->pa & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | (t & ((1ull << HV_TLB_PAGE_BITS) - 1));
             HvBlock *tb = hv_block_find(m, hv_block_hash(t, pa, b->flags), t, pa, b->flags, b->gen);
-            /* Only to this CPU's own blocks: one another CPU just wrote must be
-               entered through an isb first (the dispatcher, a light lookup). */
-            if (tb && tb->maker == b->maker) code = tb->code;
+            /* Safe across CPUs: tb was published with release after its ic ivau + dsb ish, and our
+               block will execute hv_jit_finish2 (dsb ish + isb) before running or being published. */
+            if (tb) code = tb->code;
         }
         if (!code) continue;
         m->slots[slot] = (uint64_t)(uintptr_t)code;

@@ -620,6 +620,7 @@ static void print_profile(HvMachine *m) {
 }
 
 static void print_stats(HvCpu *cpu, int force) {
+    static HvMachine *last_m;
     static uint64_t last_t, start_t;
     /* This uses floating point, and the host FP registers hold the guest's state. */
     hv_fp_leave(cpu);
@@ -628,7 +629,11 @@ static void print_stats(HvCpu *cpu, int force) {
     static HvStats last;
     HvMachine *m = cpu->m;
     uint64_t now = mach_absolute_time();
-    if (!start_t) start_t = last_t = now;
+    if (!start_t || last_m != m || m->stats.blocks < last.blocks) {
+        last_m = m;
+        memset(&last, 0, sizeof last);
+        start_t = last_t = now;
+    }
     if (!force && now - last_t < (uint64_t)m->stats_interval * 24000000ull) {
         hv_fp_enter(cpu);
         return;

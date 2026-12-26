@@ -277,10 +277,11 @@ _hv_helper_thunk:
     mov x0, x6
     b _hv_helper_entry
 
-// hv_chain_thunk: a chainable exit's slow side. The site did `adr x7, data; ldr x15, ...; br x15`;
+// hv_chain_thunk: a chainable exit's slow side. The site did `adr x7, data; b tramp_chain`;
 // x7 points at {uint32_t slot_index, uint64_t target}. Guest x30 is untouched.
-// Follows the slot when chained beyond the stub's B (out of range), else leaves
-// for the dispatcher, naming the slot (last_stub) unless an exit was asked for.
+// Follows the slot when chained beyond the stub's B (out of range); when unchained,
+// tries lock-free same-page chaining in hv_chain_resolve (no SIMD save/restore) before
+// falling back to the dispatcher.
 _hv_chain_thunk:
     ldr w15, [x28, #CPU_EXIT_REQ]
     cbnz w15, 1f
@@ -290,7 +291,48 @@ _hv_chain_thunk:
     ldr x15, [x6]
     cbz x15, 2f
     br x15
-2:  str x6, [x28, #CPU_LAST_STUB]
+2:  str x7, [x28, #CPU_REFILL_RET]
+    str x30, [x28, #240]
+    stp x0, x1, [x28, #0]
+    stp x2, x3, [x28, #16]
+    stp x4, x5, [x28, #32]
+    stp x8, x9, [x28, #64]
+    stp x10, x11, [x28, #80]
+    stp x12, x13, [x28, #96]
+    str x14, [x28, #112]
+    stp x16, x17, [x28, #128]
+    mrs x15, nzcv
+    str x15, [x28, #CPU_NZCV]
+    mov x15, sp
+    str x15, [x28, #CPU_SP]
+    ldr x15, [x28, #CPU_HOST_SP]
+    mov sp, x15
+    mov x0, x28
+    ldr w1, [x7]
+    ldr x2, [x7, #4]
+    bl _hv_chain_resolve
+    mov x6, x0
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x0, [x28, #CPU_NZCV]
+    msr nzcv, x0
+    ldp x0, x1, [x28, #0]
+    ldp x2, x3, [x28, #16]
+    ldp x4, x5, [x28, #32]
+    ldp x8, x9, [x28, #64]
+    ldp x10, x11, [x28, #80]
+    ldp x12, x13, [x28, #96]
+    ldr x14, [x28, #112]
+    ldp x16, x17, [x28, #128]
+    ldr x30, [x28, #240]
+    ldr x7, [x28, #CPU_REFILL_RET]
+    cbz x6, 3f
+    isb                           // a block found in the hash may be one another CPU just wrote
+    br x6
+3:  ldr w6, [x7]
+    ldr x15, [x28, #CPU_SLOTS]
+    add x6, x15, x6, lsl #3
+    str x6, [x28, #CPU_LAST_STUB]
 1:  stp x0, x1, [x28]
     ldr x0, [x7, #4]
     str x0, [x28, #CPU_PC]
