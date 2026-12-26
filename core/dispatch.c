@@ -753,8 +753,21 @@ static void print_stats(HvCpu *cpu, int force) {
             fprintf(stderr, "  shared tables kept live: %.0f switches/s (%.0f entries each), %.0f checks found one stale\n", RATE(shared_keeps),
                     s->shared_keeps - last.shared_keeps ? (double)(s->shared_kept - last.shared_kept) / (s->shared_keeps - last.shared_keeps) : 0.0,
                     (double)(s->shared_bad - last.shared_bad));
-        if (s->shared_ijc_hits != last.shared_ijc_hits || s->shared_ijc_misses != last.shared_ijc_misses)
-            fprintf(stderr, "  shared IJC switches: %.0f/s shared, %.0f/s private fallback\n", RATE(shared_ijc_hits), RATE(shared_ijc_misses));
+        if (s->shared_ijc_hits != last.shared_ijc_hits || s->shared_ijc_misses != last.shared_ijc_misses) {
+            int priv_chunks = 0, conf_chunks = 0, active_groups = 0;
+            if (m->ncpus && m->cpus[0] && m->cpus[0]->pc_state) {
+                HvPerCpu *p0 = m->cpus[0]->pc_state;
+                for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++)
+                    if (p0->shared_ijc[g].valid) {
+                        active_groups++;
+                        priv_chunks += __builtin_popcountll(p0->shared_ijc[g].priv[0]) + __builtin_popcountll(p0->shared_ijc[g].priv[1]);
+                        conf_chunks += __builtin_popcountll(p0->shared_ijc[g].confirmed[0]) + __builtin_popcountll(p0->shared_ijc[g].confirmed[1]);
+                    }
+            }
+            fprintf(stderr, "  shared IJC switches: %.0f/s shared, %.0f/s private fallback (priv skips %.0f/s, range drops %.0f/s; cpu0: %d groups, %d conf/%d priv chunks)\n",
+                    RATE(shared_ijc_hits), RATE(shared_ijc_misses), RATE(shared_ijc_priv_skips), RATE(shared_ijc_range_drops),
+                    active_groups, conf_chunks, priv_chunks);
+        }
         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",
                 RATE(tlb_miss_kind[0]) / 1e3, RATE(tlb_miss_kind[1]) / 1e3, RATE(tlb_miss_kind[2]) / 1e3, RATE(tlb_miss_kind[3]) / 1e3);
         fprintf(stderr, "  slow mem causes K/s: mmio %.0f code-page write %.0f page end %.0f tlb miss %.0f other %.0f entry-but-tag %.0f\n",

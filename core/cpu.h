@@ -108,7 +108,7 @@ typedef struct HvCpu {
        Bits 63..48, as ijc_salt; a new value empties that half of the tables. */
     uint64_t ret_salt[2] __attribute__((aligned(128)));
     uint64_t helper_came_from; /* 0x510: where hv_helper_entry was called from, to tell if it goes back there */
-    uint64_t ijc_shared_salt;  /* 0x518: HV_SHARED_IJC: shared user IJC salt for [0x180000000, 0x200000000), or ijc_salt[0] */
+    uint64_t ijc_shared_salt;  /* 0x518: HV_SHARED_IJC: shared user IJC salt for [0x180000000, 0x280000000), or ijc_salt[0] */
     /* 0x520..0x578: 12 inline-accessible sysregs fitting in the alignment gap before tlb (0x580). */
     uint64_t ttbr0_el1;      /* 0x520 */
     uint64_t ttbr1_el1;      /* 0x528 */

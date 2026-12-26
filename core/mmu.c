@@ -218,7 +218,7 @@ static int current_asid(HvCpu *cpu) {
 }
 
 #define SHARED_IJC_LO     0x180000000ull
-#define SHARED_IJC_CHUNKS 64u /* 2 GB: [0x180000000, 0x200000000) */
+#define SHARED_IJC_CHUNKS 128u /* 4 GB: [0x180000000, 0x280000000) */
 
 static uint64_t user_l2_table(HvCpu *cpu, uint64_t ttbr0, uint64_t *attrs);
 
@@ -353,8 +353,8 @@ static void ijc_update_shared(HvCpu *cpu) {
         cpu->ijc_shared_salt = cpu->ijc_salt[0];
         return;
     }
-    int best = -1, best_matched = 0;
-    uint64_t best_priv = 0;
+    int best = -1, best_matched = 0, best_mismatched = 0x7fffffff;
+    uint64_t best_priv[2] = {0, 0};
     int empty = -1;
     for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++) {
         if (!pcs->shared_ijc[g].valid) {
@@ -362,38 +362,60 @@ static void ijc_update_shared(HvCpu *cpu) {
             continue;
         }
         if (pcs->shared_ijc[g].l1_attrs != attrs) continue;
-        int matched = 0;
-        uint64_t new_priv = 0;
+        int matched = 0, mismatched = 0, code_conflict = 0;
+        uint16_t scid = pcs->shared_ijc[g].cid;
+        uint64_t new_priv[2] = {0, 0};
         for (uint32_t i = 0; i < SHARED_IJC_CHUNKS; i++) {
-            if (pcs->shared_ijc[g].priv & (1ull << i)) continue;
+            if (pcs->shared_ijc[g].priv[i >> 6] & (1ull << (i & 63))) continue;
             uint64_t a = pcs->shared_ijc[g].l2[i], b = cur[i];
             if ((a & 1) && (b & 1)) {
                 if (a == b) matched++;
-                else new_priv |= 1ull << i;
+                else {
+                    uint64_t c = (SHARED_IJC_LO >> 25) + i;
+                    if (scid && (pcs->cid_chunks[scid][(c & 255) >> 6] >> (c & 63) & 1)) {
+                        code_conflict = 1;
+                        break;
+                    }
+                    mismatched++;
+                    new_priv[i >> 6] |= 1ull << (i & 63);
+                }
             }
         }
-        if (matched > best_matched) {
+        if (code_conflict || !matched || mismatched > matched * 2) continue;
+        if (matched > best_matched || (matched == best_matched && mismatched < best_mismatched)) {
             best = g;
             best_matched = matched;
-            best_priv = new_priv;
+            best_mismatched = mismatched;
+            best_priv[0] = new_priv[0];
+            best_priv[1] = new_priv[1];
         }
     }
     int slot = best;
     if (slot >= 0) {
-        if (best_priv) {
-            pcs->shared_ijc[slot].priv |= best_priv;
+        if (best_priv[0] | best_priv[1]) {
+            pcs->shared_ijc[slot].priv[0] |= best_priv[0];
+            pcs->shared_ijc[slot].priv[1] |= best_priv[1];
+            pcs->shared_ijc[slot].confirmed[0] &= ~best_priv[0];
+            pcs->shared_ijc[slot].confirmed[1] &= ~best_priv[1];
             for (uint32_t i = 0; i < SHARED_IJC_CHUNKS; i++)
-                if (best_priv & (1ull << i)) ijc_drop_shared_chunk(cpu, pcs->shared_ijc[slot].cid, i);
+                if (best_priv[i >> 6] & (1ull << (i & 63))) ijc_drop_shared_chunk(cpu, pcs->shared_ijc[slot].cid, i);
         }
-        for (uint32_t i = 0; i < SHARED_IJC_CHUNKS; i++)
-            if (!(pcs->shared_ijc[slot].priv & (1ull << i)) && !(pcs->shared_ijc[slot].l2[i] & 1) && (cur[i] & 1))
-                pcs->shared_ijc[slot].l2[i] = cur[i];
+        int distinct_l2 = l2 != pcs->shared_ijc[slot].seed_l2;
+        for (uint32_t i = 0; i < SHARED_IJC_CHUNKS; i++) {
+            if (pcs->shared_ijc[slot].priv[i >> 6] & (1ull << (i & 63))) continue;
+            uint64_t a = pcs->shared_ijc[slot].l2[i], b = cur[i];
+            if (!(a & 1) && (b & 1)) pcs->shared_ijc[slot].l2[i] = b;
+            else if (distinct_l2 && (a & 1) && a == b)
+                pcs->shared_ijc[slot].confirmed[i >> 6] |= 1ull << (i & 63);
+        }
         pcs->shared_ijc_miss_streak = 0;
     } else if (empty >= 0) {
         slot = empty;
         memcpy(pcs->shared_ijc[slot].l2, cur, sizeof cur);
         pcs->shared_ijc[slot].l1_attrs = attrs;
-        pcs->shared_ijc[slot].priv = 0;
+        pcs->shared_ijc[slot].seed_l2 = l2;
+        pcs->shared_ijc[slot].priv[0] = pcs->shared_ijc[slot].priv[1] = 0;
+        pcs->shared_ijc[slot].confirmed[0] = pcs->shared_ijc[slot].confirmed[1] = 0;
         pcs->shared_ijc[slot].valid = 1;
         pcs->shared_ijc[slot].cid = 0;
         pcs->shared_ijc_miss_streak = 0;
@@ -403,7 +425,9 @@ static void ijc_update_shared(HvCpu *cpu) {
             if (pcs->shared_ijc[g].used < pcs->shared_ijc[slot].used) slot = g;
         memcpy(pcs->shared_ijc[slot].l2, cur, sizeof cur);
         pcs->shared_ijc[slot].l1_attrs = attrs;
-        pcs->shared_ijc[slot].priv = 0;
+        pcs->shared_ijc[slot].seed_l2 = l2;
+        pcs->shared_ijc[slot].priv[0] = pcs->shared_ijc[slot].priv[1] = 0;
+        pcs->shared_ijc[slot].confirmed[0] = pcs->shared_ijc[slot].confirmed[1] = 0;
         pcs->shared_ijc[slot].valid = 1;
         pcs->shared_ijc[slot].cid = 0;
         pcs->shared_ijc_miss_streak = 0;
@@ -426,7 +450,9 @@ static void ijc_update_shared(HvCpu *cpu) {
             slot = 0;
             memcpy(pcs->shared_ijc[slot].l2, cur, sizeof cur);
             pcs->shared_ijc[slot].l1_attrs = attrs;
-            pcs->shared_ijc[slot].priv = 0;
+            pcs->shared_ijc[slot].seed_l2 = l2;
+            pcs->shared_ijc[slot].priv[0] = pcs->shared_ijc[slot].priv[1] = 0;
+            pcs->shared_ijc[slot].confirmed[0] = pcs->shared_ijc[slot].confirmed[1] = 0;
             pcs->shared_ijc[slot].valid = 1;
         }
         pcs->shared_ijc[slot].cid = scid;
@@ -770,30 +796,39 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
         return;
     }
     if (asid == current_asid(cpu) || current_asid(cpu) < 0) ret_new(cpu, 0);
-    /* Also drop any shared-region entries if the range overlaps [SHARED_IJC_LO, SHARED_IJC_LO + 2 GB). */
+    /* Also drop any unconfirmed shared-region entries if the range overlaps [SHARED_IJC_LO, SHARED_IJC_LO + 4 GB).
+       Confirmed chunks are nested across >= 2 distinct L2 tables: by ARM64 rules, modifying PTEs inside a
+       shared L3 table requires an all-ASID TLBI (asid < 0, handled above), whereas a per-ASID range TLBI
+       only tears down or unnests that single process's own L2 view. */
     if (cpu->pc_state && va < SHARED_IJC_LO + ((uint64_t)SHARED_IJC_CHUNKS << 25) && va + len > SHARED_IJC_LO) {
         HvPerCpu *pcs = cpu->pc_state;
         uint64_t lo = va > SHARED_IJC_LO ? va : SHARED_IJC_LO;
         uint64_t hi = va + len < SHARED_IJC_LO + ((uint64_t)SHARED_IJC_CHUNKS << 25) ? va + len : SHARED_IJC_LO + ((uint64_t)SHARED_IJC_CHUNKS << 25);
         uint64_t sfirst = lo >> HV_TLB_PAGE_BITS, slast = (hi - 1) >> HV_TLB_PAGE_BITS;
         uint64_t sc0 = lo >> 25, sc1 = (hi - 1) >> 25;
-        int need_update = 0;
+        int need_update = (asid == current_asid(cpu));
         for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++) {
             uint32_t scid = pcs->shared_ijc[g].cid;
             if (!scid) continue;
             uint64_t sn = 0;
-            for (uint64_t c = sc0; c <= sc1 && sn < 4096; c++)
+            for (uint64_t c = sc0; c <= sc1 && sn < 4096; c++) {
+                uint32_t ci = (uint32_t)(c - (SHARED_IJC_LO >> 25));
+                if (ci < SHARED_IJC_CHUNKS && (pcs->shared_ijc[g].confirmed[ci >> 6] & (1ull << (ci & 63)))) continue;
                 if (pcs->cid_chunks[scid][(c & 255) >> 6] >> (c & 63) & 1) {
                     uint64_t a = c << 11 > sfirst ? c << 11 : sfirst, b = ((c + 1) << 11) - 1 < slast ? ((c + 1) << 11) - 1 : slast;
                     sn += b - a + 1;
                 }
+            }
             if (sn >= 4096) {
                 pcs->shared_ijc[g].cid = 0;
                 pcs->shared_ijc[g].valid = 0;
+                if (m->stats_interval) m->stats.shared_ijc_range_drops++;
                 need_update = 1;
             } else if (sn > 0) {
                 uint64_t ssalt = (uint64_t)scid << 48;
                 for (uint64_t c = sc0; c <= sc1; c++) {
+                    uint32_t ci = (uint32_t)(c - (SHARED_IJC_LO >> 25));
+                    if (ci < SHARED_IJC_CHUNKS && (pcs->shared_ijc[g].confirmed[ci >> 6] & (1ull << (ci & 63)))) continue;
                     if (!(pcs->cid_chunks[scid][(c & 255) >> 6] >> (c & 63) & 1)) continue;
                     uint64_t a = c << 11 > sfirst ? c << 11 : sfirst, b = ((c + 1) << 11) - 1 < slast ? ((c + 1) << 11) - 1 : slast;
                     for (uint64_t p = a; p <= b; p++)
@@ -1222,7 +1257,10 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
         for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++) {
             if (pcs->shared_ijc[g].cid && pcs->shared_ijc[g].cid == scid) {
                 uint64_t chunk = (b->va - SHARED_IJC_LO) >> 25;
-                if (chunk < SHARED_IJC_CHUNKS && (pcs->shared_ijc[g].priv & (1ull << chunk))) return;
+                if (chunk < SHARED_IJC_CHUNKS && (pcs->shared_ijc[g].priv[chunk >> 6] & (1ull << (chunk & 63)))) {
+                    if (m->stats_interval) m->stats.shared_ijc_priv_skips++;
+                    return;
+                }
                 break;
             }
         }

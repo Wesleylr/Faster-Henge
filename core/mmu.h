@@ -55,7 +55,7 @@ static inline uint32_t hv_ijc_key(uint64_t va, uint64_t salt) {
     return (uint32_t)(((va >> 14) * 0x9e3779b97f4a7c15ull ^ (salt >> 48) * 0xc2b2ae3d27d4eb4full) >> 44);
 }
 static inline int hv_va_in_shared_ijc(uint64_t va) {
-    return (va >> 31) == 3ull; /* [0x180000000, 0x200000000) */
+    return ((va >> 31) - 3ull) < 2ull; /* [0x180000000, 0x280000000): full 4 GB dyld shared cache */
 }
 static inline uint64_t hv_ijc_salt_for(const HvCpu *cpu, uint64_t va, int kernel) {
     if (kernel) return cpu->ijc_salt[1];

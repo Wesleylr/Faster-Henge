@@ -92,6 +92,7 @@ typedef struct HvStats {
     uint64_t tlb_miss_kind[4]; /* TLB misses: EL0 empty, EL0 other page there, EL1 empty, EL1 other page there */
     uint64_t shared_keeps, shared_kept, shared_bad; /* HV_SHARED_KEEP: switches that kept shared-table entries live, entries kept, checks that found one stale */
     uint64_t shared_ijc_hits, shared_ijc_misses;    /* HV_SHARED_IJC: switches that used shared_cid vs fell back to private salt */
+    uint64_t shared_ijc_priv_skips, shared_ijc_range_drops; /* HV_SHARED_IJC: fills skipped due to priv[], groups dropped by range TLBI */
     uint64_t stash_stale;     /* process switches that found the stash dropped by a TLBI meanwhile */
     uint64_t slow_why[6];
     uint64_t small_pages;     /* of the TLB misses above: the guest maps the page with a granule under 16 KB (4 KB), which the TLB cannot hold */
@@ -217,14 +218,16 @@ typedef struct HvPerCpu {
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
     HvTlbStash stash[HV_STASHES];
     uint64_t stash_clock;
-#define HV_SHARED_IJC_GROUPS 2
+#define HV_SHARED_IJC_GROUPS 4
     struct {
-        uint16_t cid;       /* shared user id for processes matching this group's L2 table */
+        uint16_t cid;          /* shared user id for processes matching this group's L2 table */
         int valid;
         uint64_t l1_attrs;
-        uint64_t priv;      /* bit i: chunk i differed across processes in this group; never cached in cid */
-        uint64_t l2[64];    /* snapshot of 64 x 32 MB L2 descriptors for [0x180000000, 0x200000000) */
-        uint64_t used;      /* LRU clock */
+        uint64_t seed_l2;      /* L2 table PA of the process that seeded this group */
+        uint64_t priv[2];      /* 128 bits: chunk i differed across processes in this group; never cached in cid */
+        uint64_t confirmed[2]; /* 128 bits: chunk i matched across >= 2 distinct L2 tables (nested/shared) */
+        uint64_t l2[128];      /* snapshot of 128 x 32 MB L2 descriptors for [0x180000000, 0x280000000) */
+        uint64_t used;         /* LRU clock */
     } shared_ijc[HV_SHARED_IJC_GROUPS];
     uint64_t shared_ijc_clock;
     uint32_t shared_ijc_miss_streak;

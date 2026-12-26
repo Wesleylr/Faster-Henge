@@ -700,6 +700,47 @@ int main(void) {
         checks++;
         if (ent2[0] != tag2) printf("  FAIL all-ASID VA drop cleared unrelated shared page\n"), failures++;
 
+        /* Confirmed shared chunk (matched across A and B's distinct L2 tables) survives a per-ASID range TLBI
+           from another ASID, while an all-ASID range TLBI (asid < 0) clears it. */
+        hv_ijc_fill(&c5, &blk);
+        hv_ijc_drop_range(&c5, 0x180000000ull, 0x100000000ull, 99);
+        checks++;
+        if (ent[0] != tag || c5.ijc_shared_salt != sa_sh)
+            printf("  FAIL confirmed shared chunk dropped by other ASID range TLBI\n"), failures++;
+
+        /* Code-chunk conflict protection: D shares chunk 1 (other) with A/B, but has a different L2 for
+           chunk 0 (shared) which already has cached code under sa_sh; D must not merge into A/B's group or
+           poison priv[0]. */
+        uint64_t rd = alloc_table();
+        map(rd, 14, 47, shared, 3, leaf | PAGE | AF | AP(1), 0);
+        uint64_t l2d = host(rd)[0] & 0x0000ffffffffc000ull;
+        host(l2d)[other >> 25] = host(l2b)[other >> 25];
+        const uint64_t D = 4ull << 48 | rd;
+        c5.ttbr0_el1 = D;
+        hv_ijc_switch(&c5);
+        checks++;
+        if (c5.ijc_shared_salt == sa_sh || (c5.pc_state->shared_ijc[0].priv[0] & 1ull))
+            printf("  FAIL code-chunk conflict poisoned group 0 priv\n"), failures++;
+
+        /* Upper half of 4 GB dyld shared cache [0x200000000, 0x280000000) shares salt too; >= 0x280000000 does not. */
+        c5.ttbr0_el1 = B;
+        hv_ijc_switch(&c5);
+        const uint64_t upper = 0x240004000ull, beyond = 0x280004000ull;
+        checks++;
+        if (!hv_va_in_shared_ijc(upper) || hv_va_in_shared_ijc(beyond))
+            printf("  FAIL shared ijc 4 GB bounds check\n"), failures++;
+        HvBlock blk_up = blk;
+        blk_up.va = upper;
+        hv_ijc_fill(&c5, &blk_up);
+        uint64_t tag_up = upper ^ c5.ijc_shared_salt;
+        uint64_t *ent_up = tab0 + (size_t)hv_ijc_index(tag_up) * 2;
+        checks++;
+        if (ent_up[0] != tag_up || ent_up[1] != (uint64_t)(uintptr_t)blk.code)
+            printf("  FAIL shared ijc upper 2 GB fill\n"), failures++;
+        hv_ijc_drop_va(&c5, upper, -1);
+        checks++;
+        if (ent_up[0] != 0) printf("  FAIL shared ijc upper 2 GB VA drop\n"), failures++;
+
         hv_knob[HV_K_SHAREDIJC] = 0;
     }
 

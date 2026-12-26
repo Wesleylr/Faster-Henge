@@ -314,6 +314,7 @@ _hv_ijc_thunk:
     eor x6, x6, x7
     lsr x15, x6, #31
     sub x15, x15, #3
+    lsr x15, x15, #1
     cbnz x15, 2f
     mov x7, x6
     b 3f
@@ -386,6 +387,7 @@ _hv_xjump_thunk:
     ldr x7, [x7, #4]
     lsr x7, x7, #31
     sub x7, x7, #3
+    lsr x7, x7, #1
     cbnz x7, 5f
     ldr x6, [x28, #CPU_IJC_SHARED_SALT]
 5:  ldr x7, [x28, #CPU_REFILL_RET]
