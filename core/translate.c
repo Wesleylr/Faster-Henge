@@ -1088,11 +1088,14 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put(e, UBFM_X(T, T, HV_TLB_PAGE_BITS, 63));
     }
     put(e, CBNZ_X(T));
-    /* Writeback forms change their base, and the retry recomputes it: those
-       (and RMW, exclusive and vector forms) go straight to the helper. */
-    int can_refill = !vec_kind && !rmw && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem;
-    /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
-    uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+    /* Pre/post-index writeback happens after the access, and RMW/ordered forms
+       have not touched guest state at retry: all non-vector accesses <= 64 B
+       can use the light TLB refill instead of hv_mem_emulate. */
+    int can_refill = !vec_kind && op.bytes <= 64 && !e->slow_mem;
+    /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 10 align, bit 0 write, bits 2..1 table, 8..3 bytes - 1 */
+    uint32_t rflags = can_refill
+        ? (1u << 9) | (uint32_t)(op.align && op.bytes > 1 ? 1u << 10 : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3
+        : 0;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
                      /* Only narrower accesses need an exact recheck: the fast tag already checks all 16 bytes. */
                      .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ, .addr = (uint8_t)addr,

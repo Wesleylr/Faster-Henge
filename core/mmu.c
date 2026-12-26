@@ -1131,14 +1131,16 @@ const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *av
    so nothing here may use them (see read_desc). flags: bit 0 write, bits 2..1
    the TLB table (0 EL0 or unprivileged, 1 EL1, 2 EL1 with PAN), bits 8..3 bytes - 1. */
 int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
-    int write = flags & 1, table = (flags >> 1) & 3;
+    int write = flags & 1, table = (flags >> 1) & 3, align = (flags >> 10) & 1;
     uint32_t bytes = ((flags >> 3) & 63) + 1;
     int el = table ? 1 : 0;
     uint64_t off = va & PAGE_MASK;
+    if (align && (va & (bytes - 1))) return 1; /* misaligned aligned-access: the helper raises alignment fault */
     if (off + bytes > PAGE_MASK + 1) return 1; /* crosses into the next page: the helper */
-    /* In the page, but where the fast check cannot pass (it allows HV_TLB_ADJ bytes of every access, so a small one in a
-       page's last HV_TLB_ADJ bytes misses): a refill would come straight back here. */
-    if (bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return 1;
+    /* In the page, but where the unaligned fast check cannot pass (it allows HV_TLB_ADJ bytes of every access, so a small
+       one in a page's last HV_TLB_ADJ bytes misses): a refill would come straight back here. Aligned accesses use an
+       exact mask check and pass up to the page end. */
+    if (!align && bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return 1;
     uint32_t l2_slot = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     uint64_t page_va = va & ~(uint64_t)PAGE_MASK;
     HvTlbEntry *e = hv_tlb_ent(cpu, l2_slot, table);
