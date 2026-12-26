@@ -224,10 +224,60 @@ _hv_helper_entry:
 // x30 points at HvHelperInfo; we move it to x6 and advance x30 past the 16 bytes
 // so returning goes straight to the instruction after HvHelperInfo.
 _hv_helper_thunk:
+    // Shared page-end recheck for OOL_SLOW (<16B accesses in a page's last 15 bytes):
+    // fast check left x6 == 1 iff TLB hit in [page + 0x3ff1 .. page + 0x3fff] and x7 = addr.
+    // Preserves NZCV and all guest registers; reloads U (x15 = addend) from L1 TLB.
+    sub x15, x6, #1
+    cbnz x15, Lhelper_slow
+    ldr w15, [x30, #12]
+    ubfx w6, w15, #4, #4            // recheck_delta = (at + 1) - retry (0 unless thunk-recheck)
+    cbz w6, Lhelper_slow
+    ubfx x15, x15, #11, #6          // bytes - 1 (from rflags bits 8..3)
+    add x15, x7, x15                // addr + (bytes - 1)
+    tbz x15, #4, Lhelper_slow       // bit 4 == 0 => crosses 16 KB page => try no-SIMD cross-page fast path in hv_tlb_refill
+    str x30, [x28, #CPU_SPILL3]     // save &HvHelperInfo (free scratch slot)
+    ldr w15, [x30, #12]
+    lsr w15, w15, #19               // back (words from resume = x30+16 to retry veneer / hot_retry)
+    add x30, x30, #16               // resume
+    sub x15, x30, x15, lsl #2       // retry veneer (split) or hot_retry (flat)
+    ldr w30, [x15]
+    lsr w30, w30, #26
+    sub w30, w30, #5                // unconditional B has top 6 bits == 0b000101 (5)
+    cbnz w30, 1f
+    ldr w30, [x15]
+    sbfx x30, x30, #0, #26
+    add x15, x15, x30, lsl #2       // follow veneer to hot_retry
+1:  add x6, x15, x6, lsl #2         // x6 = hot_at + 1 (resume right after CBNZ)
+    ldr x30, [x28, #CPU_SPILL3]     // &HvHelperInfo
+    ldr w15, [x30, #12]
+    ubfx x15, x15, #8, #3           // l1_table = el_idx * 2 + store (0..5)
+    add x30, x28, #0x201, lsl #12   // &cpu->l1_tlb[0][0] (HV_CPU_L1_TLB)
+    add x30, x30, x15, lsl #18      // &cpu->l1_tlb[l1_table][0] (256 KB per table)
+    ubfx x15, x7, #14, #14          // slot = (addr >> 14) & 0x3fff
+    add x30, x30, x15, lsl #4       // &cpu->l1_tlb[l1_table][slot] (16 B per entry)
+    ldr x15, [x30, #8]              // restore U (x15 = addend)
+    ldr x30, [x28, #240]            // restore guest x30
+    ret x6
+Lhelper_direct:
     mov x6, x30
     add x30, x30, #16
-    // A memory access whose op word names refill flags (bits 18..8): try the
-    // light TLB refill (hv_tlb_refill) with x7 = the address before the helper.
+    b 3f
+Lhelper_slow:
+    mov x6, x30
+    add x30, x30, #16
+    // op_word bits 18..8 (w15) select a no-SIMD fast path:
+    //   0      -> full helper (3:)
+    //   1      -> hv_cntv_tval_fast(cpu, val=x7)               (0: resume, 1: full helper)
+    //   2      -> hv_svc_fast(cpu, info=x6)                    (non-NULL: jump to target block, NULL: full helper)
+    //   3      -> hv_eret_fast(cpu)                            (non-NULL: jump to target block, NULL: full helper)
+    //   4..7   -> hv_at_fast(cpu, va=x7, op2=w2-4)             (0: resume, 1: full helper)
+    //   8      -> hv_tlbi_vae1is_fast(cpu, xt=x7, info=x6)     (0: resume, 1: full helper)
+    //   9      -> hv_ttbr0_fast(cpu, val=x7)                   (0: resume, 1: full helper)
+    //   10     -> hv_tlbi_rvale1is_fast(cpu, xt=x7, info=x6)   (0: resume, 1: full helper)
+    //   11..12 -> hv_gic_eoir_fast(cpu, val=x7, grp=12-w2)     (0: resume, 1: full helper)
+    //   13     -> hv_gic_sgi_fast(cpu, val=x7)                 (0: resume, 1: full helper)
+    //   14..15 -> hv_gic_iar_fast(cpu, grp=15-w2)              (val in x7 & resume, or ~0ull -> skip 1 word & full helper)
+    //   >= 512 -> hv_tlb_refill(cpu, va=x7, rflags=w2, info=x6)(0: retry, 2: resume at x30, 1: resume if group else full helper)
     ldr w15, [x6, #12]
     ubfx w15, w15, #8, #11
     cbz w15, 3f
@@ -250,7 +300,55 @@ _hv_helper_thunk:
     mov sp, x15
     mov x0, x28
     mov x1, x7
-    bl _hv_tlb_refill
+    tbnz w2, #9, Lcall_refill
+    cmp w2, #2
+    b.eq Lcall_svc
+    cmp w2, #3
+    b.eq Lcall_eret
+    cmp w2, #8
+    b.eq Lcall_tlbi
+    cmp w2, #9
+    b.eq Lcall_ttbr0
+    cmp w2, #10
+    b.eq Lcall_rtlbi
+    cmp w2, #11
+    b.eq Lcall_eoir
+    cmp w2, #12
+    b.eq Lcall_eoir
+    cmp w2, #13
+    b.eq Lcall_sgi
+    cmp w2, #14
+    b.ge Lcall_iar
+    cmp w2, #1
+    b.eq Lcall_tval
+    sub w2, w2, #4
+    bl _hv_at_fast
+    b Lfast_ret_status
+Lcall_tval:
+    bl _hv_cntv_tval_fast
+    b Lfast_ret_status
+Lcall_tlbi:
+    mov x2, x6
+    bl _hv_tlbi_vae1is_fast
+    b Lfast_ret_status
+Lcall_rtlbi:
+    mov x2, x6
+    bl _hv_tlbi_rvale1is_fast
+    b Lfast_ret_status
+Lcall_ttbr0:
+    bl _hv_ttbr0_fast
+    b Lfast_ret_status
+Lcall_eoir:
+    mov w3, #12
+    sub w2, w3, w2
+    bl _hv_gic_eoir_fast
+    b Lfast_ret_status
+Lcall_sgi:
+    bl _hv_gic_sgi_fast
+    b Lfast_ret_status
+Lcall_iar:
+    eor w1, w2, #15
+    bl _hv_gic_iar_fast
     mov x7, x0
     ldr x0, [x28, #CPU_SP]
     mov sp, x0
@@ -266,13 +364,73 @@ _hv_helper_thunk:
     ldp x16, x17, [x28, #128]
     ldr x30, [x28, #CPU_REFILL_RET]
     ldr x6, [x28, #0x130]
-    cbnz x7, 3f
-    // Filled: back to the start of the access, (op >> 19) words before where the helper would resume.
+    add x15, x7, #1               // 0 iff x7 == ~0ull (fallback); preserves NZCV
+    cbnz x15, Lfast_resume_here   // fast path: x7 = INTID, resume at `mov Xt, x7`
+    add x30, x30, #4              // fallback: skip 1-word `mov Xt, x7`, full helper writes Xt
+    b 3f
+Lcall_refill:
+    mov x3, x6
+    bl _hv_tlb_refill
+Lfast_ret_status:
+    mov x7, x0
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x0, [x28, #CPU_NZCV]
+    msr nzcv, x0
+    ldp x0, x1, [x28, #0]
+    ldp x2, x3, [x28, #16]
+    ldp x4, x5, [x28, #32]
+    ldp x8, x9, [x28, #64]
+    ldp x10, x11, [x28, #80]
+    ldp x12, x13, [x28, #96]
+    ldr x14, [x28, #112]
+    ldp x16, x17, [x28, #128]
+    ldr x30, [x28, #CPU_REFILL_RET]
+    ldr x6, [x28, #0x130]
+    cbz x7, Lfast_ok
+    sub x15, x7, #2               // status == 2: page-end/cross-page memop completed in place (preserves NZCV)
+    cbz x15, Lfast_resume_here
+    // status == 1: OOL_GROUP (op & 0x0f == 0) resumes at x30 (B copy_at), else full helper.
+    ldr w15, [x6, #12]
+    and w15, w15, #0x0f
+    cbnz w15, 3f
+Lfast_resume_here:
+    mov x6, x30
+    ldr x30, [x28, #240]
+    ret x6
+Lfast_ok:
+    // Filled/handled: back to the start of the access, (op >> 19) words before resume (0 for tval/at/tlbi/ttbr0).
     ldr w15, [x6, #12]
     lsr w15, w15, #19
     sub x6, x30, x15, lsl #2
     ldr x30, [x28, #240]
     ret x6
+Lcall_svc:
+    mov x1, x6
+    bl _hv_svc_fast
+    b Lfast_ret_target
+Lcall_eret:
+    bl _hv_eret_fast
+Lfast_ret_target:
+    mov x7, x0
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x0, [x28, #CPU_NZCV]
+    msr nzcv, x0
+    ldp x0, x1, [x28, #0]
+    ldp x2, x3, [x28, #16]
+    ldp x4, x5, [x28, #32]
+    ldp x8, x9, [x28, #64]
+    ldp x10, x11, [x28, #80]
+    ldp x12, x13, [x28, #96]
+    ldr x14, [x28, #112]
+    ldp x16, x17, [x28, #128]
+    ldr x30, [x28, #CPU_REFILL_RET]
+    ldr x6, [x28, #0x130]
+    cbz x7, 3f
+    ldr x30, [x28, #240]
+    isb
+    ret x7
 3:  stp x0, x1, [x28]
     mov x0, x6
     b _hv_helper_entry

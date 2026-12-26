@@ -329,6 +329,11 @@ PROGRAM pageend
     stp x4, x5, [x1, #56]
     ldr x12, [x1, #56]
     ldr x13, [x1, #64]
+    // Cross-page SIMD/FP loads & stores must NOT corrupt integer registers or memory
+    ldr d0, [x1, #60]
+    str d0, [x1, #61]
+    ldr q1, [x1, #56]
+    str q1, [x1, #56]
 END pageend
 
 PROGRAM groups

@@ -16,6 +16,7 @@ DECLARE_PROGRAM(p_fptrap);
 DECLARE_PROGRAM(p_psci);
 DECLARE_PROGRAM(p_smc);
 DECLARE_PROGRAM(p_smc_nomaint);
+DECLARE_PROGRAM(p_fast_paths);
 extern const char exc_programs_begin[], exc_programs_finish[];
 
 #define ACK_PA 0x20000000ull
@@ -217,6 +218,33 @@ int main(void) {
         TestProgram copy = {p->name, NULL, code, code + ((const char *)p->end - (const char *)p->start)};
         if (!run(&copy, &c, 0)) check(p->name, "1 then 2 after patching", c.x[1], 3);
     }
+
+    static const TestProgram fp_fast = TEST_PROGRAM(p_fast_paths);
+    m.stats_interval = 1;
+    m.chain = 1;
+    uint64_t fr0 = m.stats.fast_resumes;
+    if (!run(&fp_fast, &c, 0)) {
+        check("fast_paths", "CNTV_CTL disabled", c.x[1], 0);
+        check("fast_paths", "CNTV_CTL future", c.x[2], 1);
+        check("fast_paths", "CNTV_CTL past", c.x[3], 5);
+        check("fast_paths", "CNTV_CTL masked+past", c.x[4], 7);
+        check("fast_paths", "CNTV_CTL preserves NZCV", c.x[5], 0x90000000);
+        check("fast_paths", "AT S1E1R succeeded", c.x[7] & 1, 0);
+        check("fast_paths", "AT S1E1R PA matches", c.x[7] & 0x0000fffffffff000ull, c.x[6] & 0x0000fffffffff000ull);
+        check("fast_paths", "SVC count", c.x[24], 9);
+        check("fast_paths", "ERET preserves NZCV", c.x[10], 0x50000000);
+        check("fast_paths", "ERET preserves SP_EL0", c.x[11], c.x[9]);
+        check("fast_paths", "fast_resumes active (ERET fast path)", m.stats.fast_resumes - fr0 >= 6, 1);
+        for (int v = 0; v < 32; v++) {
+            if (c.v[v] != seeded.v[v]) {
+                fprintf(stderr, "FAIL fast_paths v%d corrupted across no-SIMD SVC/ERET/AT\n", v);
+                failures++;
+            }
+            checks++;
+        }
+    }
+    m.chain = 0;
+    m.stats_interval = 0;
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;

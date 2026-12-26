@@ -93,6 +93,7 @@ typedef struct HvStats {
     uint64_t code_protects;   /* pages that became code (every CPU's TLB scanned for writable entries) */
     uint64_t tlb_miss_kind[4]; /* TLB misses: EL0 empty, EL0 other page there, EL1 empty, EL1 other page there */
     uint64_t shared_keeps, shared_kept, shared_bad; /* HV_SHARED_KEEP: switches that kept shared-table entries live, entries kept, checks that found one stale */
+    uint64_t shared_stash_restores, shared_stash_entries; /* Shared TLB stash: switches restored across kernel/idle, entries restored */
     uint64_t shared_ijc_hits, shared_ijc_misses;    /* HV_SHARED_IJC: switches that used shared_cid vs fell back to private salt */
     uint64_t shared_ijc_priv_skips, shared_ijc_range_drops; /* HV_SHARED_IJC: fills skipped due to priv[], groups dropped by range TLBI */
     uint64_t stash_stale;     /* process switches that found the stash dropped by a TLBI meanwhile */
@@ -222,6 +223,20 @@ typedef struct HvPerCpu {
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
     HvTlbStash stash[HV_STASHES];
     uint64_t stash_clock;
+#define HV_SHARED_TLB_SLOTS 2
+#define HV_SHARED_TLB_CAP 1024
+    struct {
+        int valid;             /* 1 while readable by remote TLBIs / next switch */
+        uint32_t gen;          /* bumped on all-ASID / full TLB flush (atomic) */
+        uint32_t saved_gen;
+        uint32_t n;
+        uint64_t l1_attrs;
+        uint64_t used;
+        uint64_t l2[256];      /* snapshot of 256 x 32 MB L2 descriptors for [0x180000000, 0x380000000) */
+        uint16_t *slot;        /* HV_SHARED_TLB_CAP entries */
+        HvTlbEntry *ent;       /* HV_SHARED_TLB_CAP entries */
+    } shared_tlb[HV_SHARED_TLB_SLOTS];
+    uint64_t shared_tlb_clock;
 #define HV_PWC_SIZE 16
     /* L2 Page Walk Cache (16 KB granule): skips L0/L1/L2 descriptor reads for consecutive
        16 KB pages within the same 32 MB region. tag_ttbr == 0 marks an invalid slot. */
@@ -230,7 +245,7 @@ typedef struct HvPerCpu {
         uint8_t pxn_t, uxn_t, ap_t;
     } pwc[HV_PWC_SIZE];
     uint32_t pwc_gen; /* bumped by remote TLBIs to prevent a concurrent walk from caching a stale L2 entry */
-#define HV_SHARED_IJC_GROUPS 4
+#define HV_SHARED_IJC_GROUPS 8
     struct {
         uint16_t cid;          /* shared user id for processes matching this group's L2 table */
         int valid;
@@ -244,6 +259,7 @@ typedef struct HvPerCpu {
     uint64_t shared_ijc_clock;
     uint32_t shared_ijc_miss_streak;
     uint64_t shared_code_chunks[2]; /* 128 bits: chunks in [0x180000000, 0x280000000) known to hold executable code */
+    const uint8_t *vtimer_level; /* points to gic->cpu[c].level[HV_PPI_VTIMER] for lock-free CNTV_TVAL fast path */
 } HvPerCpu;
 
 enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
@@ -276,6 +292,10 @@ typedef struct HvMachine {
     /* GIC CPU interface system registers (ICC_*_EL1), reg = op0:op1:CRn:CRm:op2. */
     uint64_t (*icc_read)(struct HvMachine *m, HvCpu *cpu, uint32_t reg);
     void (*icc_write)(struct HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v);
+    /* No-SIMD fast paths for ICC_IAR*, ICC_EOIR*, ICC_SGI1R (compiled with -mgeneral-regs-only, no libc). */
+    uint64_t (*gic_iar_fast)(HvCpu *cpu, uint32_t grp);
+    int (*gic_eoir_fast)(HvCpu *cpu, uint64_t v, uint32_t grp);
+    int (*gic_sgi_fast)(HvCpu *cpu, uint64_t v);
 
     /* Account compatibility (host/legacy_vmm.c): the one instruction in XNU's
        vmm-present sysctl handler whose answer account/activation/cloud processes
@@ -370,7 +390,7 @@ int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_FLUSHALL, HV_K_SHAREDKEEP, HV_K_SHAREDIJC, HV_K_COUNT };
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_FLUSHALL, HV_K_SHAREDKEEP, HV_K_SHAREDIJC, HV_K_VTDEC, HV_K_COUNT };
 extern int hv_knob[HV_K_COUNT];
 int hv_knob_set(HvMachine *m, const char *name, int value);
 /* Debugging (HV_WATCH): which pages keep losing their translations. */

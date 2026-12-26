@@ -3276,6 +3276,15 @@ void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping) {
     });
 }
 
+void hv_pvg_metal_surface_written(HvPvgMetal *m, uint32_t mapping) {
+    if (!m) return;
+    HvReplay *r = (__bridge HvReplay *)m;
+    dispatch_async(r->worker, ^{
+        HvObject *s = r->surfaces[@(mapping)];
+        if (s && s->iosurface) sync_iosurface(s);
+    });
+}
+
 void hv_pvg_metal_after_gpu(HvPvgMetal *m, HvPvgLite *lite, uint64_t index) {
     HvReplay *r = (__bridge HvReplay *)m;
     dispatch_group_enter(r->completions); /* so a quiesce waits for it too */

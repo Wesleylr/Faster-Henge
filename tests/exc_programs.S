@@ -334,5 +334,49 @@ PROGRAM p_smc_nomaint
 5:
 END p_smc_nomaint
 
+// Verify inline MRS CNTV_CTL_EL0 (including NZCV preservation), no-SIMD AT S1E1R,
+// and no-SIMD SVC/ERET fast paths (preserving Q0..Q31, SP, NZCV across IJC-hit transitions).
+PROGRAM p_fast_paths
+    SETUP
+    // 1. Inline MRS CNTV_CTL_EL0: disabled -> 0, future -> 1, past -> 5, masked+past -> 7
+    mov x0, #0x90000000
+    msr nzcv, x0
+    msr cntv_ctl_el0, xzr
+    mrs x1, cntv_ctl_el0            // expect 0
+    mov x0, #1
+    msr cntv_ctl_el0, x0
+    movz x0, #0x1000, lsl #16
+    msr cntv_tval_el0, x0
+    mrs x2, cntv_ctl_el0            // expect 1 (ENABLE, ISTATUS=0)
+    movn x0, #99
+    msr cntv_tval_el0, x0
+    mrs x3, cntv_ctl_el0            // expect 5 (ENABLE | ISTATUS)
+    mov x0, #3
+    msr cntv_ctl_el0, x0
+    mrs x4, cntv_ctl_el0            // expect 7 (ENABLE | IMASK | ISTATUS)
+    mrs x5, nzcv                    // must still be 0x90000000
+    msr cntv_ctl_el0, xzr
+
+    // 2. AT S1E1R no-SIMD fast path (MMU off => flat PA, bit 0 == 0)
+    adr x6, 1f
+    at s1e1r, x6
+    mrs x7, par_el1
+
+    // 3. No-SIMD SVC + ERET fast path loop (iterations 2..4 hit IJC in hv_svc_fast/hv_eret_fast)
+    msr sp_el0, x9
+    adr x0, 1f
+    msr elr_el1, x0
+    mov x0, #0x50000000             // EL0t with Z=1, V=1
+    msr spsr_el1, x0
+    mov x8, #8
+    eret
+1:  svc #0x21
+    sub x8, x8, #1
+    cbnz x8, 1b
+    mrs x10, nzcv                   // must still be 0x50000000
+    mov x11, sp                     // must still be x9
+    svc #0x22                       // leave via vector -> back to EL0, then halt
+END p_fast_paths
+
     .p2align 14
 _exc_programs_finish:

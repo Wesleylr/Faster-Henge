@@ -1,8 +1,9 @@
 #include "gicv3.h"
 
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "translate.h"
 
 /* Register layout follows the GICv3 architecture specification (IHI 0069);
    behaviour is checked against QEMU's hw/intc/arm_gicv3*. */
@@ -74,80 +75,99 @@ static int hppi(HvGic *g, int c, int masked) {
     return best;
 }
 
-static void update_cpu(HvGic *g, int c) {
+static inline void gic_lock(HvGic *g) {
+    while (__atomic_exchange_n(&g->lock, 1u, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&g->lock, __ATOMIC_RELAXED))
+            __asm__ volatile("yield");
+}
+
+static inline void gic_unlock(HvGic *g) {
+    __atomic_store_n(&g->lock, 0u, __ATOMIC_RELEASE);
+}
+
+static void wake_cpus(HvGic *g, uint32_t mask) {
+    if (!mask || g->m->ncpus <= 1) return;
+    for (int c = 0; c < ncpus(g); c++)
+        if ((mask & (1u << c)) && g->m->cpus[c]) hv_cpu_wake(g->m->cpus[c]);
+}
+
+static uint32_t update_cpu_mask(HvGic *g, int c) {
     int i = hppi(g, c, 1);
     HvPerCpu *p = &g->m->percpu[c];
     int irq = i != SPURIOUS && F(g, c, group, i) == 1, fiq = i != SPURIOUS && F(g, c, group, i) == 0;
     int raised = (irq && !p->irq_line) || (fiq && !p->fiq_line);
-    p->irq_line = irq;
-    p->fiq_line = fiq;
-    if (raised && g->m->cpus[c] && g->m->ncpus > 1) hv_cpu_wake(g->m->cpus[c]); /* it may be asleep in WFI, or running */
+    __atomic_store_n(&p->irq_line, irq, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&p->fiq_line, fiq, __ATOMIC_SEQ_CST);
+    int parked = (irq || fiq) && !__atomic_load_n(&p->active, __ATOMIC_SEQ_CST);
+    return (raised || parked) ? (1u << c) : 0u;
 }
 
-static void hv_gicv3_update_body(HvGic *g) {
-    for (int c = 0; c < ncpus(g); c++) update_cpu(g, c);
+static uint32_t hv_gicv3_update_body(HvGic *g) {
+    uint32_t mask = 0;
+    for (int c = 0; c < ncpus(g); c++) mask |= update_cpu_mask(g, c);
+    return mask;
 }
 
-static void update_intid(HvGic *g, int c, int intid) {
-    if (intid >= 32) hv_gicv3_update_body(g);
-    else if (c < ncpus(g)) update_cpu(g, c);
+static uint32_t update_intid(HvGic *g, int c, int intid) {
+    if (intid >= 32) return hv_gicv3_update_body(g);
+    return c < ncpus(g) ? update_cpu_mask(g, c) : 0u;
 }
 
-static void hv_gicv3_set_irq_body(HvGic *g, int intid, int level) {
-    if (intid < 32 || intid >= HV_GIC_NUM_IRQS) return;
+static uint32_t hv_gicv3_set_irq_body(HvGic *g, int intid, int level) {
+    if (intid < 32 || intid >= HV_GIC_NUM_IRQS) return 0;
     level = level != 0;
-    if (g->level[intid] == level) return; /* nothing changed: skip the rescan */
+    if (g->level[intid] == level) return 0; /* nothing changed: skip the rescan */
     if (g->edge[intid] && level) g->latch[intid] = 1;
     g->level[intid] = (uint8_t)level;
-    hv_gicv3_update(g);
+    return hv_gicv3_update_body(g);
 }
 
-static void hv_gicv3_set_ppi_body(HvGic *g, int c, int intid, int level) {
-    if (intid < 16 || intid >= 32 || c >= HV_MAX_CPUS) return;
+static uint32_t hv_gicv3_set_ppi_body(HvGic *g, int c, int intid, int level) {
+    if (intid < 16 || intid >= 32 || c >= HV_MAX_CPUS) return 0;
     HvGicCpu *k = &g->cpu[c];
     level = level != 0;
-    if (k->level[intid] == level) return; /* the timer re-asserts every tick */
+    if (k->level[intid] == level) return 0; /* the timer re-asserts every tick */
     if (k->edge[intid] && level) k->latch[intid] = 1;
     k->level[intid] = (uint8_t)level;
-    update_intid(g, c, intid);
+    return update_intid(g, c, intid);
 }
 
-static void hv_gicv3_pend_body(HvGic *g, int intid) {
-    if (intid < 32 || intid >= HV_GIC_NUM_IRQS) return;
+static uint32_t hv_gicv3_pend_body(HvGic *g, int intid) {
+    if (intid < 32 || intid >= HV_GIC_NUM_IRQS) return 0;
     g->latch[intid] = 1;
-    hv_gicv3_update(g);
+    return hv_gicv3_update_body(g);
 }
 
 /* ---- the CPU interface ---- */
 
-static uint64_t acknowledge(HvGic *g, int c, int grp) {
+static uint64_t acknowledge(HvGic *g, int c, int grp, uint32_t *wake_out) {
     int i = hppi(g, c, 1);
     if (i == SPURIOUS || F(g, c, group, i) != grp) return SPURIOUS;
     F(g, c, active, i) = 1;
     F(g, c, latch, i) = 0;
     HvGicCpu *k = &g->cpu[c];
     if (k->depth < 32) k->stack[k->depth++] = (HvGicActive){(uint16_t)i, F(g, c, priority, i), (uint8_t)grp};
-    update_intid(g, c, i);
+    *wake_out |= update_intid(g, c, i);
     return (uint64_t)i;
 }
 
-static void end_of_interrupt(HvGic *g, int c, int intid) {
-    if (intid >= HV_GIC_NUM_IRQS) return;
+static uint32_t end_of_interrupt(HvGic *g, int c, int intid) {
+    if (intid >= HV_GIC_NUM_IRQS) return 0;
     HvGicCpu *k = &g->cpu[c];
     if (k->depth) k->depth--; /* priority drop: the most recent acknowledge */
     if (!(k->icc_ctlr & 2)) F(g, c, active, intid) = 0; /* EOImode 0 also deactivates */
-    update_intid(g, c, intid);
+    return update_intid(g, c, intid);
 }
 
-static uint64_t icc_read_body(HvMachine *m, HvCpu *cpu, uint32_t reg) {
+static uint64_t icc_read_body(HvMachine *m, HvCpu *cpu, uint32_t reg, uint32_t *wake_out) {
     HvGic *g = m->gic;
     int c = (int)cpu->index;
     HvGicCpu *k = &g->cpu[c];
     int h;
     switch (reg) {
     case R(3, 0, 4, 6, 0): return k->pmr;
-    case R(3, 0, 12, 12, 0): return acknowledge(g, c, 1);              /* IAR1 */
-    case R(3, 0, 12, 8, 0): return acknowledge(g, c, 0);               /* IAR0 */
+    case R(3, 0, 12, 12, 0): return acknowledge(g, c, 1, wake_out);     /* IAR1 */
+    case R(3, 0, 12, 8, 0): return acknowledge(g, c, 0, wake_out);      /* IAR0 */
     case R(3, 0, 12, 12, 2):                                           /* HPPIR1 */
         h = hppi(g, c, 0);
         return h != SPURIOUS && F(g, c, group, h) == 1 ? (uint64_t)h : SPURIOUS;
@@ -167,13 +187,13 @@ static uint64_t icc_read_body(HvMachine *m, HvCpu *cpu, uint32_t reg) {
     }
 }
 
-static void icc_write_body(HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v) {
+static uint32_t icc_write_body(HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v) {
     HvGic *g = m->gic;
     int c = (int)cpu->index;
     HvGicCpu *k = &g->cpu[c];
     switch (reg) {
     case R(3, 0, 4, 6, 0): k->pmr = v & 0xff; break;
-    case R(3, 0, 12, 12, 1): case R(3, 0, 12, 8, 1): end_of_interrupt(g, c, (int)(v & 0xffffff)); return; /* EOIR1/0 */
+    case R(3, 0, 12, 12, 1): case R(3, 0, 12, 8, 1): return end_of_interrupt(g, c, (int)(v & 0xffffff)); /* EOIR1/0 */
     case R(3, 0, 12, 11, 1):                                           /* DIR */
         if ((v & 0xffffff) < HV_GIC_NUM_IRQS) F(g, c, active, (int)(v & 0xffffff)) = 0;
         break;
@@ -189,16 +209,20 @@ static void icc_write_body(HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v) {
         int irm = (v >> 40) & 1;
         uint64_t aff = (v >> 16 & 0xff) | (v >> 32 & 0xff) << 8 | (v >> 48 & 0xff) << 16; /* Aff1, Aff2, Aff3 */
         uint32_t rs = (v >> 44) & 0xf;
+        uint32_t mask = 0;
         for (int t = 0; t < ncpus(g); t++) {
             uint64_t mp = m->cpus[t] ? m->cpus[t]->mpidr & 0xffffff : (uint64_t)t;
             int hit = irm ? t != c : aff == (mp >> 8) && rs == (mp & 0xff) >> 4 && ((v >> (mp & 0xf)) & 1);
-            if (hit) g->cpu[t].latch[intid] = 1;
+            if (hit) {
+                g->cpu[t].latch[intid] = 1;
+                mask |= update_cpu_mask(g, t);
+            }
         }
-        break;
+        return mask;
     }
     default: break;
     }
-    hv_gicv3_update(g);
+    return hv_gicv3_update_body(g);
 }
 
 /* ---- MMIO: bitmap, byte and route registers shared by GICD and GICR ---- */
@@ -320,7 +344,7 @@ static uint64_t dist_read_body(void *opaque, uint64_t off, unsigned size) {
     return (word >> ((off & 3) * 8)) & (size >= 4 ? 0xffffffffu : (1u << (size * 8)) - 1);
 }
 
-static void dist_write_body(void *opaque, uint64_t off, uint64_t v, unsigned size) {
+static uint32_t dist_write_body(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvGic *g = opaque;
     if (off >= 0x6100 && off < 0x6000 + 8 * HV_GIC_NUM_IRQS) {
         uint64_t *r = &g->route[(off - 0x6000) / 8];
@@ -328,8 +352,7 @@ static void dist_write_body(void *opaque, uint64_t off, uint64_t v, unsigned siz
         if (size == 8) *r = v;
         else if (off & 4) *r = (*r & 0xffffffffull) | v << 32;
         else *r = (*r & ~0xffffffffull) | (uint32_t)v;
-        if (*r != old) hv_gicv3_update_body(g);
-        return;
+        return *r != old ? hv_gicv3_update_body(g) : 0;
     }
     uint32_t a = (uint32_t)off & ~3u, mask = size_mask(off, size);
     uint32_t word = (uint32_t)(v << ((off & 3) * 8));
@@ -338,7 +361,7 @@ static void dist_write_body(void *opaque, uint64_t off, uint64_t v, unsigned siz
     } else if (a >= 0x80 && a < 0x1000) {
         if (!bank0(a)) bank_write(g, 0, a, word, mask, 0, HV_GIC_NUM_IRQS, 0);
     }
-    hv_gicv3_update(g);
+    return hv_gicv3_update_body(g);
 }
 
 /* One redistributor per CPU, 128 KB apart: RD_base at 0, SGI_base at 0x10000. */
@@ -368,37 +391,127 @@ static uint64_t redist_read_body(void *opaque, uint64_t off, unsigned size) {
     return size == 8 ? v : v & ((1ull << (size * 8)) - 1);
 }
 
-static void redist_write_body(void *opaque, uint64_t off, uint64_t v, unsigned size) {
+static uint32_t redist_write_body(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvGic *g = opaque;
     int c = (int)(off >> 17);
     off &= 0x1ffff;
-    if (c >= ncpus(g)) return;
+    if (c >= ncpus(g)) return 0;
     if (off < 0x10000) {
         if ((off & ~3ull) == 0x14) {
             /* WAKER: clearing ProcessorSleep wakes it; ChildrenAsleep follows at once. */
             uint32_t sleep = (v >> (8 * (off & 3))) & 2;
             g->cpu[c].waker = sleep ? 6 : 0;
         }
-        return;
+        return 0;
     }
     uint32_t a = (uint32_t)(off - 0x10000) & ~3u, mask = size_mask(off, size);
     uint32_t word = (uint32_t)(v << ((off & 3) * 8));
     if (a >= 0x80 && a < 0x1000 && bank0(a)) bank_write(g, c, a, word, mask, 0, 32, 1);
-    hv_gicv3_update(g);
+    return hv_gicv3_update_body(g);
 }
 
-/* Every way in takes the GIC's own lock (recursive: the bodies call hv_gicv3_update).
-   Devices call in holding the device lock; the CPUs' ICC registers and timers do not need it. */
+/* No-SIMD fast paths called from hv_helper_thunk via HvMachine pointers (zero libc, zero SIMD). */
+static uint64_t gic_iar_fast(HvCpu *cpu, uint32_t grp) {
+    HvMachine *m = cpu->m;
+    HvGic *g = m ? (HvGic *)m->gic : NULL;
+    if (!g || cpu->el == 0 || grp > 1) return ~0ull;
+    int c = (int)cpu->index;
+    gic_lock(g);
+    uint32_t wmask = 0;
+    uint64_t id = acknowledge(g, c, (int)grp, &wmask);
+    gic_unlock(g);
+    if (m->stats_interval) m->stats.helper[HV_OP_MRS]++;
+    return id;
+}
+
+static int gic_eoir_fast(HvCpu *cpu, uint64_t v, uint32_t grp) {
+    (void)grp;
+    HvMachine *m = cpu->m;
+    HvGic *g = m ? (HvGic *)m->gic : NULL;
+    HvPerCpu *p = cpu->pc_state;
+    if (!g || !p || cpu->el == 0) return 1;
+    int c = (int)cpu->index;
+    int intid = (int)(v & 0xffffff);
+    if (intid >= HV_GIC_NUM_IRQS) return 0;
+    gic_lock(g);
+    if (intid >= 32 && target_of(g, intid) != c) {
+        gic_unlock(g);
+        return 1; /* rare SPI routed to another CPU: full helper handles cross-CPU wake */
+    }
+    HvGicCpu *k = &g->cpu[c];
+    if (k->depth) k->depth--;
+    if (!(k->icc_ctlr & 2)) F(g, c, active, intid) = 0;
+    (void)update_cpu_mask(g, c);
+    gic_unlock(g);
+    if ((p->irq_line && !(cpu->daif & HV_PSTATE_I)) || (p->fiq_line && !(cpu->daif & HV_PSTATE_F)))
+        __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_RELEASE);
+    if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+    return 0;
+}
+
+static int gic_sgi_fast(HvCpu *cpu, uint64_t v) {
+    HvMachine *m = cpu->m;
+    HvGic *g = m ? (HvGic *)m->gic : NULL;
+    HvPerCpu *self_p = cpu->pc_state;
+    if (!g || !self_p || cpu->el == 0) return 1;
+    int c = (int)cpu->index;
+    int intid = (int)((v >> 24) & 0xf);
+    int irm = (int)((v >> 40) & 1);
+    uint64_t aff = (v >> 16 & 0xff) | (v >> 32 & 0xff) << 8 | (v >> 48 & 0xff) << 16;
+    uint32_t rs = (uint32_t)((v >> 44) & 0xf);
+    uint32_t tmask = 0;
+    int nc = ncpus(g);
+    for (int t = 0; t < nc; t++) {
+        uint64_t mp = m->cpus[t] ? m->cpus[t]->mpidr & 0xffffff : (uint64_t)t;
+        int hit = irm ? t != c : aff == (mp >> 8) && rs == (mp & 0xff) >> 4 && ((v >> (mp & 0xf)) & 1);
+        if (hit) {
+            if (t != c && m->cpus[t] && !__atomic_load_n(&m->percpu[t].active, __ATOMIC_SEQ_CST))
+                return 1; /* target parked in WFI: fall back to full helper for pthread_cond_signal */
+            tmask |= 1u << t;
+        }
+    }
+    if (!tmask) {
+        if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+        return 0;
+    }
+    gic_lock(g);
+    uint32_t wmask = 0;
+    for (int t = 0; t < nc; t++) {
+        if (!(tmask & (1u << t))) continue;
+        g->cpu[t].latch[intid] = 1;
+        wmask |= update_cpu_mask(g, t);
+    }
+    gic_unlock(g);
+    int raced_park = 0;
+    for (int t = 0; t < nc; t++) {
+        if (!(tmask & (1u << t)) || t == c || !m->cpus[t]) continue;
+        if (wmask & (1u << t)) {
+            __atomic_store_n(&m->cpus[t]->exit_req, 1, __ATOMIC_SEQ_CST);
+            __asm__ volatile("sev" ::: "memory");
+            /* Dekker recheck: if target parked concurrently, retry via full helper (idempotent) to wake it. */
+            if (!__atomic_load_n(&m->percpu[t].active, __ATOMIC_SEQ_CST)) raced_park = 1;
+        }
+    }
+    if (raced_park) return 1;
+    if ((self_p->irq_line && !(cpu->daif & HV_PSTATE_I)) || (self_p->fiq_line && !(cpu->daif & HV_PSTATE_F)))
+        __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_RELEASE);
+    if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+    return 0;
+}
+
+/* Every way in takes the GIC's spinlock and wakes any parked targets after releasing it. */
 void hv_gicv3_update(HvGic *g) {
-    pthread_mutex_lock(&g->mu);
-    hv_gicv3_update_body(g);
-    pthread_mutex_unlock(&g->mu);
+    gic_lock(g);
+    uint32_t w = hv_gicv3_update_body(g);
+    gic_unlock(g);
+    wake_cpus(g, w);
 }
 
 void hv_gicv3_set_irq(HvGic *g, int intid, int level) {
-    pthread_mutex_lock(&g->mu);
-    hv_gicv3_set_irq_body(g, intid, level);
-    pthread_mutex_unlock(&g->mu);
+    gic_lock(g);
+    uint32_t w = hv_gicv3_set_irq_body(g, intid, level);
+    gic_unlock(g);
+    wake_cpus(g, w);
 }
 
 void hv_gicv3_set_ppi(HvGic *g, int c, int intid, int level) {
@@ -407,70 +520,83 @@ void hv_gicv3_set_ppi(HvGic *g, int c, int intid, int level) {
     if (intid >= 16 && intid < 32 && c < HV_MAX_CPUS &&
         __atomic_load_n(&g->cpu[c].level[intid], __ATOMIC_RELAXED) == (level != 0))
         return;
-    pthread_mutex_lock(&g->mu);
-    hv_gicv3_set_ppi_body(g, c, intid, level);
-    pthread_mutex_unlock(&g->mu);
+    gic_lock(g);
+    uint32_t w = hv_gicv3_set_ppi_body(g, c, intid, level);
+    gic_unlock(g);
+    wake_cpus(g, w);
 }
 
 void hv_gicv3_pend(HvGic *g, int intid) {
-    pthread_mutex_lock(&g->mu);
-    hv_gicv3_pend_body(g, intid);
-    pthread_mutex_unlock(&g->mu);
+    gic_lock(g);
+    uint32_t w = hv_gicv3_pend_body(g, intid);
+    gic_unlock(g);
+    wake_cpus(g, w);
 }
 
 static uint64_t icc_read(HvMachine *m, HvCpu *cpu, uint32_t reg) {
-    pthread_mutex_lock(&((HvGic *)m->gic)->mu);
-    uint64_t v_ = icc_read_body(m, cpu, reg);
-    pthread_mutex_unlock(&((HvGic *)m->gic)->mu);
+    HvGic *g = m->gic;
+    uint32_t w = 0;
+    gic_lock(g);
+    uint64_t v_ = icc_read_body(m, cpu, reg, &w);
+    gic_unlock(g);
+    wake_cpus(g, w);
     return v_;
 }
 
 static void icc_write(HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v) {
-    pthread_mutex_lock(&((HvGic *)m->gic)->mu);
-    icc_write_body(m, cpu, reg, v);
-    pthread_mutex_unlock(&((HvGic *)m->gic)->mu);
+    HvGic *g = m->gic;
+    gic_lock(g);
+    uint32_t w = icc_write_body(m, cpu, reg, v);
+    gic_unlock(g);
+    wake_cpus(g, w);
 }
 
 static uint64_t dist_read(void *opaque, uint64_t off, unsigned size) {
-    pthread_mutex_lock(&((HvGic *)opaque)->mu);
+    HvGic *g = opaque;
+    gic_lock(g);
     uint64_t v_ = dist_read_body(opaque, off, size);
-    pthread_mutex_unlock(&((HvGic *)opaque)->mu);
+    gic_unlock(g);
     return v_;
 }
 
 static void dist_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
-    pthread_mutex_lock(&((HvGic *)opaque)->mu);
-    dist_write_body(opaque, off, v, size);
-    pthread_mutex_unlock(&((HvGic *)opaque)->mu);
+    HvGic *g = opaque;
+    gic_lock(g);
+    uint32_t w = dist_write_body(opaque, off, v, size);
+    gic_unlock(g);
+    wake_cpus(g, w);
 }
 
 static uint64_t redist_read(void *opaque, uint64_t off, unsigned size) {
-    pthread_mutex_lock(&((HvGic *)opaque)->mu);
+    HvGic *g = opaque;
+    gic_lock(g);
     uint64_t v_ = redist_read_body(opaque, off, size);
-    pthread_mutex_unlock(&((HvGic *)opaque)->mu);
+    gic_unlock(g);
     return v_;
 }
 
 static void redist_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
-    pthread_mutex_lock(&((HvGic *)opaque)->mu);
-    redist_write_body(opaque, off, v, size);
-    pthread_mutex_unlock(&((HvGic *)opaque)->mu);
+    HvGic *g = opaque;
+    gic_lock(g);
+    uint32_t w = redist_write_body(opaque, off, v, size);
+    gic_unlock(g);
+    wake_cpus(g, w);
 }
 
 HvGic *hv_gicv3_create(HvMachine *m, uint64_t dist_pa, uint64_t redist_pa) {
     HvGic *g = calloc(1, sizeof *g);
-    pthread_mutexattr_t ra;
-    pthread_mutexattr_init(&ra);
-    pthread_mutexattr_settype(&ra, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init(&g->mu, &ra);
     g->m = m;
     for (int c = 0; c < HV_MAX_CPUS; c++) {
         g->cpu[c].waker = 6; /* ProcessorSleep and ChildrenAsleep until the guest wakes it */
         for (int i = 0; i < 16; i++) g->cpu[c].edge[i] = 1;
+        m->percpu[c].vtimer_level = &g->cpu[c].level[27]; /* HV_PPI_VTIMER */
     }
     m->gic = g;
     m->icc_read = icc_read;
     m->icc_write = icc_write;
+    m->gic_iar_fast = gic_iar_fast;
+    m->gic_eoir_fast = gic_eoir_fast;
+    m->gic_sgi_fast = gic_sgi_fast;
     hv_machine_add_mmio(m, dist_pa, 0x10000, g, dist_read, dist_write, "gicv3-dist");
     m->mmio[m->nmmio - 1].self_locked = 1;
     hv_machine_add_mmio(m, redist_pa, 0x400000, g, redist_read, redist_write, "gicv3-redist");

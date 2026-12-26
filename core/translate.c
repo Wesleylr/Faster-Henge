@@ -1041,7 +1041,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         if (len > HV_TLB_ADJ + 1) put_add_imm(e, T, T, len - 1 - HV_TLB_ADJ);
         put(e, UBFM_X(T, T, HV_TLB_PAGE_BITS, 63));
         put(e, CBNZ_X(T));
-        put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .nrestore = 3, .restore = {A, T, U}});
+        /* Group light refill: bit 9 set, exact span in o->insn (info->insn). On TLB miss,
+           hv_tlb_refill fills TLB and retries the hot group check; only page crossings/faults
+           fall into the compact emit_group_copies fallback. */
+        uint32_t grflags = (len >= 1 && len <= 16384) ? ((1u << 9) | (grp->store ? 1u : 0u) | ((uint32_t)g_el << 1)) : 0u;
+        put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .insn = (uint32_t)len,
+                         .nrestore = 3, .restore = {A, T, U}, .addr = (uint8_t)ch, .retry = retry, .rflags = grflags});
         put(e, STR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
         put(e, ADD_LSL(A, ch, U, 0)); /* host address of base + lo */
     } else if (role == 2) {
@@ -1613,6 +1618,34 @@ static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) 
     return 1;
 }
 
+/* Inline EL1 MRS CNTV_CTL_EL0 (3K-7K/s): returns (cntv_ctl & 3) | (ISTATUS << 2)
+   where ISTATUS = (cntv_ctl & 1) && (virtual_now >= cntv_cval). Preserves guest NZCV. */
+static int translate_cntv_ctl_read(Emit *e, int rt) {
+    static int type = -1;
+    if (type < 0) type = *(volatile uint8_t *)(uintptr_t)COMMPAGE_TIMEBASE_TYPE;
+    if (type == 0) return 0;
+    if (rt == 31) return 1;
+    int r = is_stolen(rt) ? 15 : rt;
+    if (type == 1) put(e, 0xd5033fdfu); /* isb */
+    put(e, (type == 1 ? 0xd53be040u : type == 2 ? 0xd53be0c0u : 0xd53cfac0u) | 15u); /* mrs x15, cntvct */
+    put_lit(e, 6, COMMPAGE_TIMEBASE_OFFSET);
+    put(e, LDR_X(6, 6, 0));
+    put(e, ADD_LSL(15, 15, 6, 0));
+    put(e, LDR_X(6, 28, HV_CPU_CNTVOFF));
+    put(e, SUB_X(15, 15, 6));               /* x15 = virtual_now */
+    put(e, LDR_X(7, 28, HV_CPU_CNTV_CVAL)); /* x7 = cntv_cval */
+    put(e, 0xd53b4206u);                    /* mrs x6, nzcv */
+    put(e, 0xeb0701ffu);                    /* cmp x15, x7 */
+    put(e, 0x9a9f37e7u);                    /* cset x7, hs (virtual_now >= cntv_cval) */
+    put(e, 0xd51b4206u);                    /* msr nzcv, x6 */
+    put(e, LDR_X(6, 28, HV_CPU_CNTV_CTL));  /* x6 = cntv_ctl */
+    put(e, 0x924004c6u);                    /* and x6, x6, #3 */
+    put(e, 0x8a0600e7u);                    /* and x7, x7, x6 (bit 0 = enabled && fired) */
+    put(e, 0xaa0708c0u | (uint32_t)r);      /* orr xr, x6, x7, lsl #2 */
+    if (r != rt) put(e, STR_X(r, 28, slot_of(rt)));
+    return 1;
+}
+
 static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
     if (((insn >> 19) & 3) == 0 || e->m->log >= 3) return 0; /* MSR (immediate) or sysreg trace */
     int read = (insn >> 21) & 1, rt = insn & 0x1f;
@@ -1626,6 +1659,9 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
     case SR(3, 3, 14, 0, 5): /* CNTPCTSS_EL0 */
         if (!read) return 0;
         return translate_counter(e, insn, pc, reg == SR(3, 3, 14, 0, 1) || reg == SR(3, 3, 14, 0, 5));
+    case SR(3, 3, 14, 3, 1): /* CNTV_CTL_EL0 */
+        if (!read || !el1) return 0;
+        return translate_cntv_ctl_read(e, rt);
     case SR(3, 3, 4, 2, 0): /* NZCV */
         put_native_sysreg(e, insn, read);
         return 1;
@@ -1856,6 +1892,19 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
     case HV_INSN_SYSREG:
         if (translate_sysreg_inline(e, insn, pc)) return 0;
         if (((insn >> 21) & 1) && ((insn >> 19) & 3)) { /* MRS */
+            uint32_t sreg = (insn >> 5) & 0xffff;
+            if ((e->flags & HV_BLOCK_EL1) && e->m->log < 3 &&
+                (sreg == (3u << 14 | 0u << 11 | 12u << 7 | 12u << 3 | 0u) || /* ICC_IAR1_EL1 */
+                 sreg == (3u << 14 | 0u << 11 | 12u << 7 | 8u << 3 | 0u))) { /* ICC_IAR0_EL1 */
+                uint32_t tag = sreg == (3u << 14 | 0u << 11 | 12u << 7 | 12u << 3 | 0u) ? 14u : 15u;
+                int rt = insn & 0x1f;
+                put_helper(e, pc, insn, HV_OP_MRS | (tag << 8));
+                /* Fast path returns INTID in x7 and resumes here; fallback skips this 1 word. */
+                if (rt == 31) put(e, 0xd503201fu); /* nop */
+                else if (is_stolen(rt)) put(e, STR_X(7, 28, slot_of(rt)));
+                else put(e, MOV_X(rt, 7));
+                return 0;
+            }
             put_helper(e, pc, insn, HV_OP_MRS);
             return 0;
         }
@@ -1863,7 +1912,26 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
             int r = translate_msr_inline(e, insn, pc);
             if (r) return r - 1; /* 1: carries on, 2: the block ended */
         }
-        put_helper(e, pc, insn, HV_OP_MSR); /* state blocks depend on may change */
+        uint32_t msr_op = HV_OP_MSR;
+        if (((insn >> 19) & 3) != 0 && (e->flags & HV_BLOCK_EL1) && e->m->log < 3) {
+            uint32_t sreg = (insn >> 5) & 0xffff;
+            static int no_stash = -1;
+            if (no_stash < 0) no_stash = getenv("HV_NO_STASH") != NULL;
+            uint32_t fast_tag = 0;
+            if (sreg == (3u << 14 | 3u << 11 | 14u << 7 | 3u << 3 | 0u)) fast_tag = 1; /* CNTV_TVAL_EL0 */
+            else if (sreg == (3u << 14 | 0u << 11 | 2u << 7 | 0u << 3 | 0u) && !no_stash) fast_tag = 9; /* TTBR0_EL1 */
+            else if (sreg == (3u << 14 | 0u << 11 | 12u << 7 | 12u << 3 | 1u)) fast_tag = 11; /* ICC_EOIR1_EL1 */
+            else if (sreg == (3u << 14 | 0u << 11 | 12u << 7 | 8u << 3 | 1u)) fast_tag = 12; /* ICC_EOIR0_EL1 */
+            else if (sreg == (3u << 14 | 0u << 11 | 12u << 7 | 11u << 3 | 5u)) fast_tag = 13; /* ICC_SGI1R_EL1 */
+            if (fast_tag) {
+                int rt = insn & 0x1f;
+                if (rt == 31) put(e, 0xd2800007u); /* movz x7, #0 */
+                else if (is_stolen(rt)) put(e, LDR_X(7, 28, slot_of(rt)));
+                else put(e, MOV_X(7, rt));
+                msr_op = HV_OP_MSR | (fast_tag << 8);
+            }
+        }
+        put_helper(e, pc, insn, msr_op); /* state blocks depend on may change */
         if (((insn >> 19) & 3) == 0 && (e->flags & HV_BLOCK_EL1)) {
             /* MSR SPSel/PAN, #imm at EL1: the flags of the next block are known, so
                go to it through that flags' indirect-branch cache instead of the dispatcher. */
@@ -1897,6 +1965,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
                                reg == SR(3, 3, 14, 2, 1) || /* CNTP_CTL_EL0 */
                                reg == SR(3, 3, 14, 2, 2) || /* CNTP_CVAL_EL0 */
                                reg == SR(3, 0, 12, 12, 1) || /* ICC_EOIR1_EL1 */
+                               reg == SR(3, 0, 12, 8, 1) ||  /* ICC_EOIR0_EL1 */
                                reg == SR(3, 0, 12, 11, 5) || /* ICC_SGI1R_EL1 */
                                reg == SR(3, 0, 4, 6, 0)))) { /* ICC_PMR_EL1 */
                 /* An interrupt this let through or raised is taken before the next instruction. */
@@ -1956,7 +2025,21 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
             translate_ic_ivau(e, insn, pc);
             return 0;
         }
-        put_helper(e, pc, insn, HV_OP_SYS);
+        uint32_t sys_op = HV_OP_SYS;
+        if ((e->flags & HV_BLOCK_EL1) && e->m->log < 3) {
+            uint32_t fast_tag = 0;
+            if (crn == 7 && crm == 8 && op1 == 0 && op2 <= 3) fast_tag = 4u + op2; /* AT S1E1R/W, S1E0R/W */
+            else if (crn == 8 && op1 == 0 && crm == 3 && (op2 == 1 || op2 == 5)) fast_tag = 8; /* TLBI VAE1IS / VALE1IS */
+            else if (crn == 8 && op1 == 0 && crm == 2 && (op2 == 1 || op2 == 5)) fast_tag = 10; /* TLBI RVAE1IS / RVALE1IS */
+            if (fast_tag) {
+                int rt = insn & 0x1f;
+                if (rt == 31) put(e, 0xd2800007u); /* movz x7, #0 */
+                else if (is_stolen(rt)) put(e, LDR_X(7, 28, slot_of(rt)));
+                else put(e, MOV_X(7, rt));
+                sys_op = HV_OP_SYS | (fast_tag << 8);
+            }
+        }
+        put_helper(e, pc, insn, sys_op);
         /* DC and AT continue, and so does IC IVAU: invalidating code sets exit_req,
            so the block leaves at its next exit if it mattered. So do TLBIs: the
            helper leaves itself when one may cover the page this block runs from
@@ -1995,15 +2078,28 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         }
         put_exit(e, pc + 4);
         return 1;
-    case HV_INSN_EXCEPTION:
-        put_helper(e, pc, insn, HV_OP_EXCEPTION);
+    case HV_INSN_EXCEPTION: {
+        static int no_fast_resume = -1;
+        if (no_fast_resume < 0) no_fast_resume = getenv("HV_NO_FAST_RESUME") != NULL;
+        uint32_t exc_op = HV_OP_EXCEPTION;
+        if ((insn & 0xffe0001f) == 0xd4000001 && !(e->flags & HV_BLOCK_EL1) && !e->no_ijc &&
+            !no_fast_resume && e->m->log < 2 && !e->m->trace)
+            exc_op = HV_OP_EXCEPTION | (2u << 8);
+        put_helper(e, pc, insn, exc_op);
         if ((insn & 0xffe0001f) == 0xd4000002 && (e->flags & HV_BLOCK_EL1)) return 0; /* HVC returns like a call */
         put_exit(e, pc + 4);
         return 1;
-    case HV_INSN_ERET:
-        put_helper(e, pc, insn, HV_OP_ERET);
+    }
+    case HV_INSN_ERET: {
+        static int no_fast_resume = -1;
+        if (no_fast_resume < 0) no_fast_resume = getenv("HV_NO_FAST_RESUME") != NULL;
+        uint32_t eret_op = HV_OP_ERET;
+        if ((e->flags & HV_BLOCK_EL1) && !e->no_ijc && !no_fast_resume && e->m->log < 2 && !e->m->trace)
+            eret_op = HV_OP_ERET | (3u << 8);
+        put_helper(e, pc, insn, eret_op);
         put_exit(e, pc + 4);
         return 1;
+    }
     case HV_INSN_UNDEFINED:
         put_helper(e, pc, insn, HV_OP_UNDEF);
         put_exit(e, pc + 4);
@@ -2037,7 +2133,7 @@ static void emit_ool(Emit *e) {
     for (uint32_t i = 0; i < e->nool; i++) {
         Ool *o = &e->ool[i];
         int to_cold = o->in_cold;
-        int refill = (o->kind == OOL_SLOW || o->kind == OOL_SYS) && o->rflags;
+        int refill = (o->kind == OOL_SLOW || o->kind == OOL_SYS || o->kind == OOL_GROUP) && o->rflags;
         uint32_t retry = o->retry;
         if (refill && !e->flat && !to_cold) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
@@ -2045,7 +2141,11 @@ static void emit_ool(Emit *e) {
             plink(e, retry, 1, o->retry, 0);
         }
         uint32_t site_at = to_cold ? (link_here(e, o->at, 1), o->at) : link_site(e, o->at);
-        if (o->recheck) { /* fast check refused a page's last 15 bytes iff T == 1 (preserving U and NZCV) */
+        uint32_t recheck_delta = (o->at + 1) - o->retry;
+        int thunk_recheck = o->recheck && refill && !to_cold && o->t == 6 && o->u == 15 &&
+                            o->addr != 6 && o->addr != 15 && recheck_delta >= 1 && recheck_delta <= 15 &&
+                            e->n + 8 <= MAX_WORDS && (e->n + 8 - retry) < (1u << 13);
+        if (o->recheck && !thunk_recheck) { /* fallback inline recheck when thunk encoding does not apply */
             put(e, 0xd1000400u | (uint32_t)o->t << 5 | (uint32_t)o->t); /* sub T, T, #1 */
             if (o->bytes == 1) {
                 put(e, CBZ_X(o->t));
@@ -2059,7 +2159,15 @@ static void emit_ool(Emit *e) {
             }
         }
         if (o->kind == OOL_GROUP) {
-            unspill(e, o->restore, o->nrestore);
+            if (refill && e->n + 8 <= MAX_WORDS && (e->n + 8 - retry) < (1u << 13)) {
+                /* Try light TLB refill first (98% of group misses); on success retry hot group
+                   check; on page crossing/fault hv_helper_thunk returns here to run compact copy. */
+                if (o->addr != 7) put(e, MOV_X(7, o->addr));
+                unspill(e, o->restore, o->nrestore);
+                put_helper_refill(e, 0, o->insn, 0, o->rflags, retry);
+            } else {
+                unspill(e, o->restore, o->nrestore);
+            }
             put(e, B_OP);
             plink(e, e->n - 1, 1, e->grp[o->pc].copy_at, 1);
             continue;
@@ -2070,7 +2178,8 @@ static void emit_ool(Emit *e) {
                comes back to run the access again; else it is the usual helper. */
             if (o->addr != 7) put(e, MOV_X(7, o->addr));
             unspill(e, o->restore, o->nrestore);
-            put_helper_refill(e, o->pc, o->insn, o->kind == OOL_SYS ? HV_OP_SYS : HV_OP_MEM, o->rflags, retry);
+            uint32_t hop = (o->kind == OOL_SYS ? HV_OP_SYS : HV_OP_MEM) | (thunk_recheck ? recheck_delta << 4 : 0);
+            put_helper_refill(e, o->pc, o->insn, hop, o->rflags, retry);
             put(e, B_OP);
             plink(e, e->n - 1, 1, o->join, to_cold);
             continue;
@@ -2204,7 +2313,10 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
     }
 }
 
-/* After the block: each live group's plain copy. Returns -1 if they do not fit. */
+/* After the block: each live group's plain fallback copy (reached when OOL_GROUP's
+   light TLB refill refuses a cross-page group: keeping inline L1 TLB checks here
+   avoids blowing up slow_mem on the in-page members of a cross-page group, while
+   the actually cross-page member completes via try_fast_page_end_mem). */
 static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_t ntrans) {
     e->nogroup = 1;
     for (uint32_t k = 0; k < e->ngrp; k++) {
@@ -2213,7 +2325,8 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
         uint32_t end = g->end < ntrans ? g->end : ntrans - 1;
         g->copy_at = e->n;
         for (uint32_t i = g->first; i <= end; i++) {
-            if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->ntrel + 64 > MAX_RELS) return -1;
+            if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->ntrel + 64 > MAX_RELS)
+                return -1;
             e->cur_pc = va + 4ull * i;
             e->cur_i = i;
             e->u_prev = e->u_live = 0;

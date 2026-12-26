@@ -24,6 +24,8 @@ enum EngineTuning {
         "HV_SHARED_KEEP": "1",
         // Share EL0 indirect-branch cache slots across processes with identical shared-region L2 tables.
         "HV_SHARED_IJC": "1",
+        // Paravirtualized VideoToolbox hardware video decoder (PCI 106b:1a03).
+        "HV_VTDEC": "1",
         "HV_STATS": "10",      // seconds between engine stats lines in the log; 0 = off
     ]
 

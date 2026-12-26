@@ -124,6 +124,7 @@ typedef struct HvCpu {
     uint64_t cntv_cval;      /* 0x578 */
     uint64_t slots_base;     /* 0x580: m->slots, for 32-bit slot_index in hv_chain_thunk */
     uint64_t exit_x15_thunk; /* 0x588: hv_exit_x15, shared exit_req tail for put_ijc_jump */
+    uint64_t cntv_ctl;       /* 0x590: inline-accessible for EL1 MRS CNTV_CTL_EL0 */
     /* 0x600: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
@@ -184,8 +185,7 @@ typedef struct HvCpu {
     uint32_t next_cid, kernel_gen;
     uint64_t ttbr0_changed_at; /* --stats: host time of the last TTBR0 change */
 
-    /* Generic timer: physical and virtual. The counter is host time scaled to 24 MHz. */
-    uint64_t cntv_ctl;
+    /* Generic timer: physical (virtual ctl/cval live above for inline access). */
     uint64_t cntp_ctl, cntp_cval;
 
     uint32_t index;          /* which CPU: m->percpu[index] holds its caches and interrupt lines */
@@ -259,6 +259,7 @@ typedef struct HvCpu {
 #define HV_CPU_AMAIR_EL1   0x568
 #define HV_CPU_MPIDR       0x570
 #define HV_CPU_CNTV_CVAL   0x578
+#define HV_CPU_CNTV_CTL    0x590
 
 /* Indirect-branch cache: one table per block-flags value, 64K entries of 16 bytes,
    indexed by ((va ^ va >> 16) >> 2) so code at the same offset in different pages spreads out. */
@@ -287,6 +288,9 @@ _Static_assert(offsetof(HvCpu, cntvoff) == HV_CPU_CNTVOFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, par_el1) == HV_CPU_PAR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_tab) == HV_CPU_RET_TAB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, l1_tlb) == HV_CPU_L1_TLB, "HvCpu layout");
+_Static_assert(HV_CPU_L1_TLB == 0x201000 && HV_L1_TLB_BITS == 14 && HV_TLB_PAGE_BITS == 14, "enter.S L1 TLB constants");
+_Static_assert(sizeof(((HvCpu *)0)->l1_tlb[0]) == (1u << 18), "enter.S L1 TLB table stride");
+_Static_assert(offsetof(HvL1TlbEntry, addend) == 8, "enter.S L1 TLB addend offset");
 _Static_assert(sizeof(HvL1TlbEntry) == 16, "L1 TLB entries are indexed with lsl #4");
 _Static_assert(offsetof(HvCpu, gaddend) == HV_CPU_GADDEND, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, xjump_thunk) == HV_CPU_XJUMP_THUNK, "HvCpu layout");
@@ -309,6 +313,7 @@ _Static_assert(offsetof(HvCpu, mdscr_el1) == HV_CPU_MDSCR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, amair_el1) == HV_CPU_AMAIR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, mpidr) == HV_CPU_MPIDR, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, cntv_cval) == HV_CPU_CNTV_CVAL, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, cntv_ctl) == HV_CPU_CNTV_CTL, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, excl_addr) == HV_CPU_EXCL_ADDR, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, el0_cnt) == HV_CPU_EL0_CNT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, excl_size) == HV_CPU_EXCL_SIZE, "HvCpu layout");

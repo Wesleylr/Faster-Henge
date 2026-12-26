@@ -119,6 +119,7 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
         uint64_t r = 0;
         uint32_t o = (uint32_t)(off - DEVICE);
         if (o < v->config_len) memcpy(&r, v->config + o, size > v->config_len - o ? v->config_len - o : size);
+        if (v->config_read) v->config_read(v, o, size, r);
         static int cfg_log = -1;
         if (cfg_log < 0) cfg_log = getenv("HV_VIRTIO_CFG_LOG") != NULL;
         if (cfg_log) /* debugging: which device config fields the driver reads */
@@ -290,5 +291,12 @@ uint32_t hv_virtq_writable(const HvVirtqElem *e) {
     uint32_t n = 0;
     for (int s = 0; s < e->nseg; s++)
         if (e->seg[s].write) n += e->seg[s].len;
+    return n;
+}
+
+uint32_t hv_virtq_readable(const HvVirtqElem *e) {
+    uint32_t n = 0;
+    for (int s = 0; s < e->nseg; s++)
+        if (!e->seg[s].write) n += e->seg[s].len;
     return n;
 }

@@ -70,7 +70,8 @@ void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid);
 int hv_tlb_check_all(HvCpu *cpu); /* one page: stashes lose only its entries */
 void hv_ijc_drop_va(HvCpu *cpu, uint64_t va, int asid);
 /* Translated code's TLB miss: walk and fill without the full helper (see mmu.c). */
-int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags);
+struct HvHelperInfo;
+int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags, const struct HvHelperInfo *info);
 struct HvBlock;
 void hv_ijc_fill(HvCpu *cpu, struct HvBlock *b);
 int hv_ijc_fill_checked(HvCpu *cpu, struct HvBlock *b); /* only if the TLB still maps it (0: not cached) */
@@ -98,5 +99,22 @@ uint32_t hv_mmu_access(HvCpu *cpu, uint64_t va, HvAccess acc, int el, uint64_t *
    can be read before the page ends. On a fault, the instruction abort is taken
    and NULL is returned. */
 const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *avail);
+
+struct HvHelperInfo;
+
+/* No-SIMD fast paths called from hv_helper_thunk (must not use SIMD/libc):
+   - hv_cntv_tval_fast / hv_at_fast / hv_tlbi_vae1is_fast / hv_ttbr0_fast:
+     return 0 if handled in place, 1 for full helper.
+   - hv_svc_fast / hv_eret_fast: return target block host PC on IJC hit, NULL for full helper. */
+int hv_cntv_tval_fast(HvCpu *cpu, uint64_t val);
+int hv_at_fast(HvCpu *cpu, uint64_t va, uint32_t op2);
+int hv_tlbi_vae1is_fast(HvCpu *cpu, uint64_t xt, const struct HvHelperInfo *info);
+int hv_tlbi_rvale1is_fast(HvCpu *cpu, uint64_t xt, const struct HvHelperInfo *info);
+int hv_ttbr0_fast(HvCpu *cpu, uint64_t val);
+uint64_t hv_gic_iar_fast(HvCpu *cpu, uint32_t grp);
+int hv_gic_eoir_fast(HvCpu *cpu, uint64_t val, uint32_t grp);
+int hv_gic_sgi_fast(HvCpu *cpu, uint64_t val);
+void *hv_svc_fast(HvCpu *cpu, const struct HvHelperInfo *info);
+void *hv_eret_fast(HvCpu *cpu);
 
 #endif

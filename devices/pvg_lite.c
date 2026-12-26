@@ -31,6 +31,7 @@
    Ring entries are {op (1 map, 2 unmap, 3 test), mapping id, result, 0}. */
 
 #include <unistd.h>
+#include <pthread.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <os/lock.h>
 #include <stdatomic.h>
@@ -77,6 +78,7 @@ struct HvPvgLite {
     uint64_t barriers, barrier_drains, barrier_retries, barrier_timeouts;
     CFTypeRef layer; /* retained until replaced; layer_lock serializes lazy replay handoff */
     os_unfair_lock layer_lock;
+    pthread_mutex_t mu; /* self_locked: decouples gfx/iosurface MMIO & poll from global dev_mu */
     int layer_set; /* an explicit NULL also overrides the renderer's Mac test layer */
     uint32_t task_root[512]; /* page of each task's root, by the id in commands */
     uint64_t task_objects[512], task_placement[512]; /* task offsets of its object lists */
@@ -408,6 +410,11 @@ void hv_pvg_lite_barrier_stats(HvPvgLite *p, uint64_t out[4]) {
 
 uint64_t hv_pvg_lite_gpu_frames(HvPvgLite *p) {
     return p && p->metal ? hv_pvg_metal_gpu_frames(p->metal) : 0;
+}
+
+void hv_pvg_lite_surface_written(HvPvgLite *p, uint32_t mapping) {
+    HvPvgMetal *metal = p ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
+    if (metal) hv_pvg_metal_surface_written(metal, mapping);
 }
 
 int hv_pvg_lite_snapshot(HvPvgLite *p, uint8_t *bgra, uint32_t width, uint32_t height) {
@@ -761,6 +768,7 @@ static void vblank(HvPvgLite *p) {
 
 void hv_pvg_lite_poll(HvPvgLite *p) {
     if (!p) return;
+    pthread_mutex_lock(&p->mu);
     vblank(p);
     uint32_t chans = p->chan_pending;
     if (chans) {
@@ -769,10 +777,12 @@ void hv_pvg_lite_poll(HvPvgLite *p) {
             if (chans & (1u << ch)) do_channel(p, ch);
         if (__atomic_load_n(&p->status, __ATOMIC_ACQUIRE)) hv_gicv3_pend(p->gic, p->gfx_irq);
     }
+    pthread_mutex_unlock(&p->mu);
 }
 
 static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
     HvPvgLite *p = opaque;
+    pthread_mutex_lock(&p->mu);
     uint64_t v = 0;
     switch (off) {
     case 0x100c:
@@ -787,6 +797,7 @@ static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
         if (off >= 0x1000 && off < 0x2000) v = p->regs[(off - 0x1000) / 4];
         break;
     }
+    pthread_mutex_unlock(&p->mu);
     (void)size;
     return v;
 }
@@ -794,6 +805,7 @@ static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
 static void gfx_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvPvgLite *p = opaque;
     (void)size;
+    pthread_mutex_lock(&p->mu);
     if (off >= 0x1000 && off < 0x2000) p->regs[(off - 0x1000) / 4] = (uint32_t)v;
     /* Doorbells are answered here, on the CPU that rang: no waiting for CPU 0 to come by. */
     if (off == 0x1008) {
@@ -805,26 +817,34 @@ static void gfx_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     } else if (p->log && off != 0x1020) {
         fprintf(stderr, "hengevm: pvg-lite: write +%llx = %llx\n", (unsigned long long)off, (unsigned long long)v);
     }
-    if (off == 0x1220 && p->metal) hv_pvg_metal_cursor_moved(p->metal); /* the display's doorbell: the pointer moved */
+    HvPvgMetal *metal = (off == 0x1220) ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
+    pthread_mutex_unlock(&p->mu);
+    if (metal) hv_pvg_metal_cursor_moved(metal); /* the display's doorbell: the pointer moved */
 }
 
 static uint64_t iosfc_read(void *opaque, uint64_t off, unsigned size) {
     HvPvgLite *p = opaque;
     (void)size;
     if (off == 0x1028) return 1;
-    return off >= 0x1000 && off < 0x1040 ? p->io_regs[(off - 0x1000) / 8] : 0;
+    pthread_mutex_lock(&p->mu);
+    uint64_t v = off >= 0x1000 && off < 0x1040 ? p->io_regs[(off - 0x1000) / 8] : 0;
+    pthread_mutex_unlock(&p->mu);
+    return v;
 }
 
 static void iosfc_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvPvgLite *p = opaque;
     (void)size;
+    pthread_mutex_lock(&p->mu);
     if (off >= 0x1000 && off < 0x1040) p->io_regs[(off - 0x1000) / 8] = v;
     if (off == 0x1018) do_mapper(p);
+    pthread_mutex_unlock(&p->mu);
 }
 
 HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq) {
     HvPvgLite *p = calloc(1, sizeof *p);
     p->layer_lock = OS_UNFAIR_LOCK_INIT;
+    pthread_mutex_init(&p->mu, NULL);
     atomic_init(&p->metal, NULL);
     p->m = m;
     p->gic = gic;
@@ -833,7 +853,9 @@ HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_
     p->log = getenv("HV_PVG_LITE_LOG") != NULL;
     p->tally = getenv("HV_PVG_TALLY") != NULL;
     hv_machine_add_mmio(m, gfx_pa, 0x10000, p, gfx_read, gfx_write, "gfx");
+    m->mmio[m->nmmio - 1].self_locked = 1;
     hv_machine_add_mmio(m, iosfc_pa, 0x10000, p, iosfc_read, iosfc_write, "iosurface");
+    m->mmio[m->nmmio - 1].self_locked = 1;
     return p;
 }
 
@@ -841,6 +863,7 @@ void hv_pvg_lite_destroy(HvPvgLite *p) {
     if (!p) return;
     hv_pvg_metal_destroy(atomic_exchange(&p->metal, NULL));
     if (p->layer) CFRelease(p->layer);
+    pthread_mutex_destroy(&p->mu);
     free(p);
 }
 

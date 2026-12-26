@@ -31,17 +31,42 @@ static void pvpanic_write(void *opaque, uint64_t off, uint64_t v, unsigned size)
     (void)off, (void)size;
     HvVmapple *b = opaque;
     b->panic_events = v;
-    fprintf(stderr, "hengevm: guest reported a panic (pvpanic event %llx)\n", (unsigned long long)v);
-    /* The panic text, wherever the kernel formatted it (pram is not always
-       where the log ends up, e.g. in the restore OS). */
+    uint64_t vbar = b->cpu ? b->cpu[0].vbar_el1 : 0;
+    fprintf(stderr, "hengevm: guest reported a panic (pvpanic event %llx, vbar %llx)\n",
+            (unsigned long long)v, (unsigned long long)vbar);
+    /* Scan guest RAM for panic logs. Disk page cache can hold stale panic logs from
+       earlier boots (with a different KASLR slide), so don't stop at the first match:
+       print any match whose caller is near vbar first, and up to 4 matches overall. */
     const char key[] = "panic(cpu ";
-    for (uint8_t *p = b->ram, *end = b->ram + b->ram_size; p && p < end;) {
+    uint8_t *hits[8];
+    int nhits = 0;
+    for (uint8_t *p = b->ram, *end = b->ram + b->ram_size; p && p < end && nhits < 8;) {
         p = memmem(p, (size_t)(end - p), key, sizeof key - 1);
         if (!p) break;
         size_t n = 0;
         while (p + n < end && n < 3000 && (p[n] == '\n' || p[n] == '\t' || (p[n] >= 32 && p[n] < 127))) n++;
         if (n > 80) {
-            /* The log goes on past NULs (backtrace, kexts): print what reads as text. */
+            hits[nhits++] = p;
+            p += n;
+            continue;
+        }
+        p += sizeof key - 1;
+    }
+    int printed = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int h = 0; h < nhits && printed < 4; h++) {
+            uint8_t *p = hits[h], *end = b->ram + b->ram_size;
+            /* Check if "caller 0x..." is within +/- 512 MB of the live kernel's vbar. */
+            int live = 0;
+            if (vbar) {
+                const uint8_t *cp = memmem(p, (size_t)(end - p) < 80 ? (size_t)(end - p) : 80, "caller 0x", 9);
+                if (cp) {
+                    uint64_t caller = strtoull((const char *)cp + 9, NULL, 16);
+                    int64_t diff = (int64_t)(caller - vbar);
+                    if (diff > -(1ll << 29) && diff < (1ll << 29)) live = 1;
+                }
+            }
+            if ((pass == 0) != (live != 0)) continue;
             char out[6001];
             size_t k = 0;
             for (size_t i = 0; i < 6000 && p + i < end && k < 6000; i++) {
@@ -50,10 +75,11 @@ static void pvpanic_write(void *opaque, uint64_t off, uint64_t v, unsigned size)
                 else if (c == 0 && k && out[k - 1] != '\n') out[k++] = '\n';
             }
             out[k] = 0;
-            fprintf(stderr, "hengevm: panic text at PA %llx:\n%s\n", (unsigned long long)(VMAPPLE_MEM + (uint64_t)(p - b->ram)), out);
-            break;
+            fprintf(stderr, "hengevm: panic text at PA %llx (%s):\n%s\n",
+                    (unsigned long long)(VMAPPLE_MEM + (uint64_t)(p - b->ram)),
+                    live ? "live kernel" : "other/cached", out);
+            printed++;
         }
-        p += sizeof key - 1;
     }
     if (v & 1) hv_machine_halt(b->m, HV_HALT_PANIC);
 }
@@ -225,7 +251,6 @@ static uint64_t tick_locked(HvMachine *m, HvCpu *cpu) {
     if (cpu->index != 0) return deadline; /* the others only have their own timers to look after */
     hv_pl031_tick(b->rtc);
     if (b->poll) b->poll();
-    hv_pvg_lite_poll(b->pvg);
     hv_virtio_blk_poll(b->root_blk);
     hv_virtio_blk_poll(b->aux_blk);
     hv_xhci_poll(b->usb);
@@ -240,7 +265,9 @@ static uint64_t tick_locked(HvMachine *m, HvCpu *cpu) {
 
 /* Devices and the GIC are shared by the CPUs: one at a time. */
 static uint64_t tick(HvMachine *m, HvCpu *cpu) {
-    if (cpu->index != 0) return hv_timer_update(((HvVmapple *)m->tick_opaque)->gic, cpu); /* its own timer: the GIC's lock only */
+    HvVmapple *b = m->tick_opaque;
+    if (cpu->index != 0) return hv_timer_update(b->gic, cpu); /* its own timer: the GIC's lock only */
+    hv_pvg_lite_poll(b->pvg); /* self-locked: never nested with dev_mu */
     hv_dev_lock(m);
     uint64_t deadline = tick_locked(m, cpu);
     hv_dev_unlock(m);
@@ -336,6 +363,11 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
         b->vusb = hv_virtio_usb_create(m, b->pcie);
         b->bdif->usb = b->vusb;
     }
+    /* HV_VTDEC: paravirtualized VideoToolbox hardware video decoder (106b:1a03). */
+    if (hv_knob[HV_K_VTDEC]) {
+        b->vtdec = hv_vtdec_create(m, b->pcie);
+        if (b->vtdec) hv_vtdec_set_pvg(b->vtdec, b->pvg);
+    }
 
     m->tick = tick;
     m->timer_tick = timer_tick;
@@ -369,6 +401,7 @@ void hv_vmapple_destroy(HvVmapple *b) {
     /* Device workers and GPU completions can still touch RAM and the GIC. */
     hv_virtio_blk_destroy(b->root_blk);
     hv_virtio_blk_destroy(b->aux_blk);
+    hv_vtdec_destroy(b->vtdec);
     hv_pvg_lite_destroy(b->pvg);
     if (b->vusb) {
         hv_vusb_set_online(b->vusb, 0);
@@ -381,7 +414,7 @@ void hv_vmapple_destroy(HvVmapple *b) {
     if (b->keyboard) { pthread_mutex_destroy(&b->keyboard->mu); free(b->keyboard); }
     if (b->mouse) { pthread_mutex_destroy(&b->mouse->mu); free(b->mouse); }
     if (b->usb) { pthread_mutex_destroy(&b->usb->mu); free(b->usb); }
-    if (b->gic) { pthread_mutex_destroy(&b->gic->mu); free(b->gic); }
+    free(b->gic);
     free(b->net);
     free(b->pcie);
     free(b->uart);

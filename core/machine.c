@@ -22,7 +22,7 @@ extern void hv_exit_x15(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_SHARED_KEEP", "HV_SHARED_IJC"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_SHARED_KEEP", "HV_SHARED_IJC", "HV_VTDEC"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -36,6 +36,7 @@ static void knobs_init(void) {
     if (!getenv("HV_DNS_PROXY")) hv_knob[HV_K_DNSPROXY] = 1;
     if (!getenv("HV_RANGE_DROP")) hv_knob[HV_K_RANGEDROP] = 256;
     if (!getenv("HV_SYNC_WAIT")) hv_knob[HV_K_SYNCWAIT] = 1;
+    if (!getenv("HV_VTDEC")) hv_knob[HV_K_VTDEC] = 1;
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
@@ -147,6 +148,11 @@ static int init_rest(HvMachine *m) {
             p->stash[k].slot = calloc(HV_STASH_CAP, sizeof *p->stash[k].slot);
             p->stash[k].ent = calloc(HV_STASH_CAP, sizeof *p->stash[k].ent);
             if (!p->stash[k].slot || !p->stash[k].ent) return -1;
+        }
+        for (int g = 0; g < HV_SHARED_TLB_SLOTS; g++) {
+            p->shared_tlb[g].slot = calloc(HV_SHARED_TLB_CAP, sizeof *p->shared_tlb[g].slot);
+            p->shared_tlb[g].ent = calloc(HV_SHARED_TLB_CAP, sizeof *p->shared_tlb[g].ent);
+            if (!p->shared_tlb[g].slot || !p->shared_tlb[g].ent) return -1;
         }
     }
     return 0;
@@ -426,6 +432,10 @@ void hv_machine_free(HvMachine *m) {
             free(m->percpu[i].stash[k].slot);
             free(m->percpu[i].stash[k].ent);
         }
+        for (int g = 0; g < HV_SHARED_TLB_SLOTS; g++) {
+            free(m->percpu[i].shared_tlb[g].slot);
+            free(m->percpu[i].shared_tlb[g].ent);
+        }
         if (m->locks_initialized) {
             pthread_mutex_destroy(&m->percpu[i].wake_mu);
             pthread_cond_destroy(&m->percpu[i].wake_cv);
@@ -515,6 +525,8 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
        (whose next chain finds the new translation). Under the translation lock,
        as chaining them is: one that saw the old generation is done by now. */
     pthread_mutex_lock(&m->tr_mu);
+    uint32_t *flush_sites[64];
+    size_t nflush = 0;
     for (uint32_t k = r->xhead[pg]; k;) {
         uint32_t idx = k - 1;
         k = m->slot_xnext[idx];
@@ -525,12 +537,17 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
         if (site) {
             uint32_t insn = 0x14000000u | (uint32_t)((m->slot_stub[idx] - site) & 0x3ffffff); /* back to its stub */
             hv_jit_write(&m->jit, site, &insn, 4);
-            hv_jit_finish(&m->jit, site, 1);
+            flush_sites[nflush++] = site;
+            if (nflush == sizeof flush_sites / sizeof flush_sites[0]) {
+                hv_jit_finish_sites(&m->jit, flush_sites, nflush);
+                nflush = 0;
+            }
         }
         m->nxchained--;
     }
     r->xhead[pg] = 0;
     pthread_mutex_unlock(&m->tr_mu);
+    if (nflush) hv_jit_finish_sites(&m->jit, flush_sites, nflush);
     /* The indirect-branch cache may lead into the stale blocks: drop those entries (or, without HV_IJC_PAGES, the
        whole cache), here at once and on the other CPUs before they next leave a block (their cache lookups and
        chained exits check exit_req first). Which entries: the page's blocks were cached under one VA page (ijc_va,

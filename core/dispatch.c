@@ -391,7 +391,7 @@ uint32_t hv_helper(HvCpu *cpu, const HvHelperInfo *info_in) {
 
 static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     HvHelperInfo info_copy = *info_in;
-    info_copy.op &= 0xff; /* the rest: hv_helper_thunk's refill flags */
+    info_copy.op &= 0x0f; /* bits 7..4: thunk recheck delta; bits 31..8: refill flags + back */
     const HvHelperInfo *info = &info_copy;
     if (info->op < 12 && cpu->m->stats_interval) cpu->m->stats.helper[info->op]++;
     if (cpu->m->stats_interval && (info->op == HV_OP_MRS || info->op == HV_OP_MSR || info->op == HV_OP_SYS))
@@ -500,6 +500,13 @@ static int wait_for_interrupt(HvCpu *cpu) {
     /* Sleep until the next timer event or until a device thread has work for us. */
     hv_big_unlock(m); /* let the other CPUs run while this one sleeps */
     park(cpu);
+    /* Dekker check: a lock-free SGI fast path sets irq_line/fiq_line with SEQ_CST before checking active. */
+    if (__atomic_load_n(&p->irq_line, __ATOMIC_SEQ_CST) || __atomic_load_n(&p->fiq_line, __ATOMIC_SEQ_CST)) {
+        unpark(cpu);
+        hv_big_lock(m);
+        m->tick(m, cpu);
+        return 0;
+    }
     /* A thread on another CPU often has something for this one microseconds later
        (a pipe, a Mach message: macOS is made of these), and waking a sleeping host
        thread takes far longer than that: watch for it a little first. HV_WFI_SPIN: microseconds. */
@@ -765,9 +772,11 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(l1_l2_hits) / 1e3, RATE(ijc_light) / 1e3, RATE(xchained));
         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored, %.0f/s dropped by a TLBI (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits), RATE(stash_stale),
                 s->stash_hits - last.stash_hits ? (double)(s->stash_entries - last.stash_entries) / (s->stash_hits - last.stash_hits) : 0.0);
-        if (s->shared_keeps != last.shared_keeps || s->shared_bad != last.shared_bad)
-            fprintf(stderr, "  shared tables kept live: %.0f switches/s (%.0f entries each), %.0f checks found one stale\n", RATE(shared_keeps),
+        if (s->shared_keeps != last.shared_keeps || s->shared_bad != last.shared_bad || s->shared_stash_restores != last.shared_stash_restores)
+            fprintf(stderr, "  shared tables kept live: %.0f switches/s (%.0f entries each), stash restored %.0f/s (%.0f entries each), %.0f checks found one stale\n", RATE(shared_keeps),
                     s->shared_keeps - last.shared_keeps ? (double)(s->shared_kept - last.shared_kept) / (s->shared_keeps - last.shared_keeps) : 0.0,
+                    RATE(shared_stash_restores),
+                    s->shared_stash_restores - last.shared_stash_restores ? (double)(s->shared_stash_entries - last.shared_stash_entries) / (s->shared_stash_restores - last.shared_stash_restores) : 0.0,
                     (double)(s->shared_bad - last.shared_bad));
         if (s->shared_ijc_hits != last.shared_ijc_hits || s->shared_ijc_misses != last.shared_ijc_misses) {
             int priv_chunks = 0, conf_chunks = 0, active_groups = 0;
