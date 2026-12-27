@@ -471,7 +471,8 @@ static void check_lent(void) {
         HvVtdec *d = calloc(1, sizeof *d);
         CHECK(d != NULL);
         if (d) {
-            d->lent = (HvVtdecLent){&f, fake_lent_open, fake_lent_write, fake_lent_close, fake_lent_wrote};
+            d->lent = (HvVtdecLent){.ctx = &f, .open = fake_lent_open, .write = fake_lent_write,
+                                   .close = fake_lent_close, .wrote = fake_lent_wrote};
             CHECK(hv_vtdec_write_lent(d, 12, &pic, NULL, 0) == 1);
             CHECK(f.opens == 1 && f.closes == 1);
             CHECK(f.told == 1 && f.wrote_id == 12); /* the host copy hears of it, once the picture is in */
@@ -1404,6 +1405,22 @@ static void roundtrip(int codec, CMVideoCodecType type, const char *name) {
         r = hv_vtdec_decode_frame(d, 0, codec, au, n, pixels, W, H, &pic, 0, 0, err, sizeof err);
         if (r) fprintf(stderr, "%s: second decode: %s\n", name, err);
         CHECK(r == 0);
+        /* A separate hardware session can lend the native planes without staging if it supports the requested format. */
+        uint32_t format = pic.fourcc;
+        CVPixelBufferRef native = NULL;
+        r = hv_vtdec_decode_frame_native(d, 1, codec, au, n, pixels, W, H, &pic, format, 0, &native, err, sizeof err);
+        CHECK(r == 0);
+        if (native) {
+            CHECK(pic.luma == CVPixelBufferGetBaseAddressOfPlane(native, 0));
+            CHECK(pic.chroma == CVPixelBufferGetBaseAddressOfPlane(native, 1));
+            CHECK(pic.fourcc == CVPixelBufferGetPixelFormatType(native));
+            CHECK(pic.luma_pitch == CVPixelBufferGetBytesPerRowOfPlane(native, 0));
+            check_picture(name, &pic);
+            CVPixelBufferUnlockBaseAddress(native, kCVPixelBufferLock_ReadOnly);
+            CVPixelBufferRelease(native);
+            printf("vtdec: %s: borrowed native decoder planes verified\n", name);
+        } else if (r == 0) CHECK(pic.luma == pixels);
+        hv_vtdec_decode_forget(d, 1);
         /* garbage is refused, with a reason */
         const uint8_t junk[] = {0, 0, 0, 1, 0x67, 0x42};
         err[0] = 0;

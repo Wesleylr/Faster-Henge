@@ -58,6 +58,7 @@ it. Nothing here comes from Virtualization.framework.
 macOS draws through Apple's paravirtual GPU. iOS has no ParavirtualizedGraphics
 framework, so `devices/pvg_lite.c` takes the guest's command streams and
 `devices/pvg_metal.m` replays them with Metal.
+See [native Metal video sampling](video-metal.md) for the optional decoder path.
 
 ## The trackpad
 

@@ -30,6 +30,8 @@ typedef struct HvVirtioSndBackend {
     int (*start)(void *opaque, unsigned channels, unsigned format, unsigned rate_hz);
     void (*stop)(void *opaque);
     void *opaque;
+    /* Optional: non-zero once an asynchronous start() has failed on its own thread. */
+    int (*failed)(void *opaque);
 } HvVirtioSndBackend;
 
 typedef struct HvVirtioSnd {

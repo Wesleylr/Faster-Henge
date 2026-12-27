@@ -26,6 +26,9 @@ enum EngineTuning {
         "HV_SHARED_IJC": "1",
         // Paravirtualized VideoToolbox hardware video decoder (PCI 106b:1a03).
         "HV_VTDEC": "1",
+        "HV_VTDEC_METAL": "0",  // opt-in native video texture sampling
+        // High-level emulation of signature-matched EL0 libc leaf routines (memmove/bzero/memset/memcmp/strlen/strcmp/strncmp/strnlen/memchr).
+        "HV_HLE": "1",
         "HV_STATS": "10",      // seconds between engine stats lines in the log; 0 = off
     ]
 

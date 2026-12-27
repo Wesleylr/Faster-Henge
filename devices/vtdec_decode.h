@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <CoreVideo/CVPixelBuffer.h>
 
 /* VideoToolbox's paravirtual path: the host's hardware decoder (docs/architecture.md, "Video").
    A Mac in a VM decodes H.264 and HEVC in software unless the guest's VideoToolbox finds the
@@ -87,6 +88,13 @@ size_t hv_vtdec_picture_bytes(uint32_t width, uint32_t height);
 int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *au, size_t len,
                           uint8_t *picture, uint32_t width, uint32_t height, HvVtdecPicture *out,
                           uint32_t surface_fourcc, int tile, char *err, size_t errlen);
+
+/* For a matching planar output, `out` can point straight at `native`'s visible planes. Use them before
+   unlocking (kCVPixelBufferLock_ReadOnly); then the caller can hand the buffer to Metal and release it.
+   Otherwise `native` is NULL and `out` points into the regular staging allocation. */
+int hv_vtdec_decode_frame_native(HvVtdecDecode *d, int slot, int codec, const uint8_t *au, size_t len,
+                                 uint8_t *picture, uint32_t width, uint32_t height, HvVtdecPicture *out,
+                                 uint32_t surface_fourcc, int tile, CVPixelBufferRef *native, char *err, size_t errlen);
 
 /* Lets the guest session `slot`'s decoder go (the guest closed the session, a new format
    description replaced its stream, or the session went away): a tile session's decoder that

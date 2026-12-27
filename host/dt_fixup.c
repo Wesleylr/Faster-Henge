@@ -44,7 +44,8 @@ static _Atomic int active; /* the scan thread reads it; stop() clears it from th
    detached and only told to stop when the GPU drew, so a Mac stopped before its first frame left a
    thread reading freed guest RAM. */
 static pthread_t scan_tid;
-static int scan_running;
+static _Atomic int scan_running;
+static _Atomic int stop_log;
 static int total_changed, diag, identity_logged;
 static double started, last_pass;
 static uint64_t tracked[8];
@@ -512,6 +513,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     want_name[0] = want_model[0] = 0;
     patch_real = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = identity_logged = 0;
+    atomic_store(&stop_log, 0);
     /* The identity set for this machine, or none. One shot: a later start does not inherit it. */
     memset(&identity, 0, sizeof identity);
     if (id_ready) {
@@ -860,8 +862,15 @@ static void find_by_property(void) {
        (Sonoma's garbled serial; macOS 27's VirtualMac2,1 model identifier). Copies
        already tracked or held need no search, so their hits are skipped. */
     while (pos + sizeof marker <= ram_size && hits < 64) {
-        const uint8_t *hit = memmem(ram + pos, ram_size - pos, marker, sizeof marker);
-        if (!hit) break;
+        if (!atomic_load(&active)) return;
+        uint64_t chunk = ram_size - pos;
+        if (chunk > (64ull << 20)) chunk = 64ull << 20;
+        const uint8_t *hit = memmem(ram + pos, chunk, marker, sizeof marker);
+        if (!hit) {
+            if (pos + chunk >= ram_size) break;
+            pos += chunk - (sizeof marker - 1);
+            continue;
+        }
         uint64_t hoff = (uint64_t)(hit - ram);
         pos = hoff + sizeof marker;
         hits++;
@@ -888,8 +897,15 @@ static void find_by_string(void) {
     uint64_t pos = 0;
     int hits = 0;
     while (pos + nlen <= ram_size) {
-        const uint8_t *hit = memmem(ram + pos, ram_size - pos, STOCK_NAME, nlen);
-        if (!hit) break;
+        if (!atomic_load(&active)) return;
+        uint64_t chunk = ram_size - pos;
+        if (chunk > (64ull << 20)) chunk = 64ull << 20;
+        const uint8_t *hit = memmem(ram + pos, chunk, STOCK_NAME, nlen);
+        if (!hit) {
+            if (pos + chunk >= ram_size) break;
+            pos += chunk - (nlen - 1);
+            continue;
+        }
         uint64_t hoff = (uint64_t)(hit - ram);
         string_hits++;
         if (hits < 3)
@@ -950,6 +966,7 @@ static void scan_pass(void) {
     }
     /* Page-aligned trees anywhere in RAM: iBoot may load the tree high. */
     for (uint64_t off = 0; off + 40 <= ram_size; off += 0x1000) {
+        if (!(off & 0xffffffull) && !atomic_load(&active)) return;
         const uint8_t *b = ram + off;
         if (b[0] != 0xd0 || b[1] != 0x0d || b[2] != 0xfe || b[3] != 0xed) continue;
         magic_seen++;
@@ -967,11 +984,22 @@ static void scan_pass(void) {
     /* Finer: iBoot's heap allocations are 16-byte aligned, not always page-aligned. */
     uint64_t limit = ram_size < SCAN_WINDOW ? ram_size : SCAN_WINDOW;
     for (uint64_t off = 0; off + 40 <= limit; off += 16) {
+        if (!(off & 0xfffffull) && !atomic_load(&active)) return;
         const uint8_t *b = ram + off;
         if (b[0] == 0xd0 && b[1] == 0x0d && b[2] == 0xfe && b[3] == 0xed) consider(off, limit - off);
     }
+    if (!atomic_load(&active)) return;
     find_boot_args_tree();
+    if (!atomic_load(&active)) return;
     find_by_string();
+}
+
+static void log_stopped(void) {
+    if (!atomic_exchange(&stop_log, 0)) return;
+    fprintf(stderr, "hengevm: device tree: scan stopped after %llu passes (%llu tree magic seen, %llu valid, %llu name strings); %d string%s rewritten%s\n",
+            (unsigned long long)passes, (unsigned long long)magic_seen, (unsigned long long)magic_valid,
+            (unsigned long long)string_hits, total_changed, total_changed == 1 ? "" : "s",
+            total_changed ? "" : ", the guest keeps its own name");
 }
 
 void hv_dt_fixup_poll(void) {
@@ -979,7 +1007,7 @@ void hv_dt_fixup_poll(void) {
     double t = now();
     if (t - started > GIVE_UP) {
         fprintf(stderr, "hengevm: device tree: giving up after %.0f s (%d rewritten)\n", GIVE_UP, total_changed);
-        active = 0;
+        atomic_store(&active, 0);
         return;
     }
     /* The final tree, once boot_args has named it: re-patch at once, no throttle. */
@@ -1000,30 +1028,36 @@ static void *scan_thread(void *arg) {
     (void)arg;
     while (atomic_load(&active)) {
         hv_dt_fixup_poll();
+        if (!atomic_load(&active)) break;
         usleep(1000);
     }
+    log_stopped();
     return NULL;
 }
 
 void hv_dt_fixup_run(void) {
-    if (scan_running || !atomic_load(&active)) return;
-    if (pthread_create(&scan_tid, NULL, scan_thread, NULL) == 0) scan_running = 1;
+    if (atomic_load(&scan_running) || !atomic_load(&active)) return;
+    if (pthread_create(&scan_tid, NULL, scan_thread, NULL) == 0) atomic_store(&scan_running, 1);
 }
 
 /* Stop and wait: the RAM the thread reads is about to go. */
 void hv_dt_fixup_join(void) {
     atomic_store(&active, 0); /* quietly: the thread checks it between steps, so it leaves within one */
-    if (!scan_running) return;
+    if (!atomic_load(&scan_running)) return;
     if (!pthread_equal(scan_tid, pthread_self())) pthread_join(scan_tid, NULL);
-    scan_running = 0;
+    atomic_store(&scan_running, 0);
+    log_stopped();
 }
 
+/* Non-blocking: called on CPU 0 under dev_mu once the GPU draws. The scan thread
+   notices active == 0, exits its pass, and prints the summary; teardown calls
+   hv_dt_fixup_join() before guest RAM is freed. */
 void hv_dt_fixup_stop(void) {
-    int was_active = atomic_exchange(&active, 0);
-    hv_dt_fixup_join();
-    if (!was_active) return;
-    fprintf(stderr, "hengevm: device tree: scan stopped after %llu passes (%llu tree magic seen, %llu valid, %llu name strings); %d string%s rewritten%s\n",
-            (unsigned long long)passes, (unsigned long long)magic_seen, (unsigned long long)magic_valid,
-            (unsigned long long)string_hits, total_changed, total_changed == 1 ? "" : "s",
-            total_changed ? "" : ", the guest keeps its own name");
+    if (!atomic_load(&active)) return;
+    atomic_store(&stop_log, 1);
+    if (!atomic_exchange(&active, 0)) {
+        atomic_store(&stop_log, 0);
+        return;
+    }
+    if (!atomic_load(&scan_running)) log_stopped();
 }

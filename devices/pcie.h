@@ -31,6 +31,7 @@ typedef struct HvPcie {
     int intx_base;            /* INTID of INTx line 0 */
     int line_count[HV_PCI_SLOTS];
     HvPciDev *dev[HV_PCI_SLOTS];
+    char slot_name[HV_PCI_SLOTS][24];
     HvPciDev bridge;
     uint64_t mmio_base, mmio_size;
 } HvPcie;

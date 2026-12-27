@@ -2,6 +2,7 @@
 #define HENGEVM_PVG_LITE_H
 
 #include <stdint.h>
+#include <CoreVideo/CVPixelBuffer.h>
 
 #include "gicv3.h"
 
@@ -37,9 +38,9 @@ int hv_pvg_lite_old_driver(HvPvgLite *p);
 const uint8_t *hv_pvg_lite_surface(HvPvgLite *p, uint32_t mapping);
 void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping);
 /* The host wrote the guest's pages of surface `mapping` itself (the video decoder's picture): its host copy of
-   those planes is stale, and the copy is made now rather than at a draw that might come too late. */
-void hv_pvg_metal_surface_written(HvPvgMetal *m, uint32_t mapping);
-void hv_pvg_lite_surface_written(HvPvgLite *p, uint32_t mapping);
+   those planes is stale. `buffer`, when present, is the decoded image the guest's pages received. */
+void hv_pvg_metal_surface_written(HvPvgMetal *m, uint32_t mapping, CVPixelBufferRef buffer);
+void hv_pvg_lite_surface_written(HvPvgLite *p, uint32_t mapping, CVPixelBufferRef buffer);
 /* Once everything handed to Metal so far has run and the GPU has finished it: hv_pvg_lite_mapper_done(lite, index). */
 void hv_pvg_metal_after_gpu(HvPvgMetal *m, HvPvgLite *lite, uint64_t index);
 void hv_pvg_lite_mapper_done(HvPvgLite *p, uint64_t index);
@@ -51,6 +52,7 @@ void hv_pvg_lite_task_pages(HvPvgLite *p, uint32_t task, uint64_t first, uint64_
 void hv_pvg_lite_set_layer(HvPvgLite *p, void *layer);
 uint64_t hv_pvg_lite_gpu_frames(HvPvgLite *p);
 void hv_pvg_lite_barrier_stats(HvPvgLite *p, uint64_t out[4]);
+void hv_pvg_lite_stats_periodic(HvPvgLite *p, int interval_s);
 /* The display's shared state page, or NULL before the guest named it. */
 uint8_t *hv_pvg_lite_display_page(HvPvgLite *p);
 void hv_pvg_lite_command(HvPvgLite *p, const uint32_t *command, uint32_t length);

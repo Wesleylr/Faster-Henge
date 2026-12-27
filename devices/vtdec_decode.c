@@ -263,8 +263,26 @@ static int make_session_format(VtStream *s, int codec, const PsSet *ps, const Vt
     }
     CFDictionarySetValue(spec, kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder, kCFBooleanTrue);
     CFDictionarySetValue(attrs, kCVPixelBufferPixelFormatTypeKey, format_number);
+    /* Hardware output is usually already IOSurface-backed. Request it explicitly when testing
+       native playback so CoreVideo can expose its planes to Metal without staging them. */
+    const char *metal = getenv("HV_VTDEC_METAL");
+    if (metal && !strcmp(metal, "1")) {
+        CFDictionaryRef props = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
+                                                    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (props) {
+            CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, props);
+            CFRelease(props);
+        }
+        CFDictionarySetValue(attrs, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
+    }
     VTDecompressionOutputCallbackRecord record = {decoded, NULL};
     st = VTDecompressionSessionCreate(kCFAllocatorDefault, s->fd, spec, attrs, &record, &s->session);
+    if (st != noErr && metal && !strcmp(metal, "1")) {
+        if (s->session) CFRelease(s->session), s->session = NULL;
+        CFDictionaryRemoveValue(attrs, kCVPixelBufferIOSurfacePropertiesKey);
+        CFDictionaryRemoveValue(attrs, kCVPixelBufferMetalCompatibilityKey);
+        st = VTDecompressionSessionCreate(kCFAllocatorDefault, s->fd, spec, attrs, &record, &s->session);
+    }
     CFRelease(attrs);
     CFRelease(format_number);
     CFRelease(spec);
@@ -384,35 +402,37 @@ size_t hv_vtdec_picture_bytes(uint32_t width, uint32_t height) {
     return luma + chroma;
 }
 
-/* Copies the picture from the hardware decoder's pixel buffer `pb` into `out`'s planes, in its own
-   format `f`, each at its tight pitch: luma rows of `width` samples, chroma rows of ceil(width /
-   across) CbCr pairs, 1 byte a sample at 8 bits and 2 at 10. */
-static int copy_planar(CVPixelBufferRef pb, HvVtdecPicture *out, uint32_t width,
-                        uint32_t height, const VtDecodeFormat *f, char *err, size_t errlen) {
-    if (!CVPixelBufferIsPlanar(pb)) return fail(err, errlen, "a picture that is not planar");
-    if (CVPixelBufferGetPlaneCount(pb) < 2) return fail(err, errlen, "a picture of fewer than two planes");
+/* The decoder's visible planes, with the real strides. The caller holds the pixel buffer's read lock. */
+static int planar_view(CVPixelBufferRef pb, HvVtdecPicture *out, const VtDecodeFormat *f, char *err, size_t errlen) {
+    if (!CVPixelBufferIsPlanar(pb) || CVPixelBufferGetPlaneCount(pb) < 2)
+        return fail(err, errlen, "a picture of fewer than two planes");
     size_t unit = f->bits == 10 ? 2 : 1;
-    uint32_t cw = (width + f->across - 1) / f->across;
-    uint32_t ch = (height + f->down - 1) / f->down;
-    size_t pw = CVPixelBufferGetWidthOfPlane(pb, 0), ph = CVPixelBufferGetHeightOfPlane(pb, 0);
-    if (pw < width || ph < height)
-        return fail(err, errlen, "the luma plane is %zux%zu, not %ux%u", pw, ph, width, height);
-    const uint8_t *src = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
-    size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
-    size_t lp = (size_t)width * unit;
-    if (!src || stride < lp) return fail(err, errlen, "the luma plane has no rows of %zu bytes", lp);
-    uint8_t *luma = out->luma;
-    for (uint32_t y = 0; y < height; y++) memcpy(luma + (size_t)y * lp, src + (size_t)y * stride, lp);
-    size_t cpw = CVPixelBufferGetWidthOfPlane(pb, 1), cph = CVPixelBufferGetHeightOfPlane(pb, 1);
-    if (cpw < cw || cph < ch)
-        return fail(err, errlen, "the chroma plane is %zux%zu, not %ux%u", cpw, cph, cw, ch);
-    src = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
-    stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-    size_t cp = (size_t)cw * 2 * unit;
-    if (!src || stride < cp) return fail(err, errlen, "the chroma plane has no rows of %zu bytes", cp);
-    uint8_t *chroma = luma + lp * height;
-    for (uint32_t y = 0; y < ch; y++) memcpy(chroma + (size_t)y * cp, src + (size_t)y * stride, cp);
+    uint32_t w = out->width, h = out->height;
+    uint32_t cw = (w + f->across - 1) / f->across, ch = (h + f->down - 1) / f->down;
+    if (CVPixelBufferGetWidthOfPlane(pb, 0) < w || CVPixelBufferGetHeightOfPlane(pb, 0) < h ||
+        CVPixelBufferGetWidthOfPlane(pb, 1) < cw || CVPixelBufferGetHeightOfPlane(pb, 1) < ch)
+        return fail(err, errlen, "the decoder's planes are smaller than %ux%u", w, h);
+    uint8_t *luma = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *chroma = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    size_t lp = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), cp = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    if (!luma || !chroma || lp < (size_t)w * unit || cp < (size_t)cw * 2 * unit)
+        return fail(err, errlen, "the decoder's planar rows are too short");
     out->luma = luma;
+    out->luma_pitch = lp;
+    out->chroma = chroma;
+    out->chroma_pitch = cp;
+    out->fourcc = f->fourcc;
+    return 0;
+}
+
+static int copy_planar(CVPixelBufferRef pb, HvVtdecPicture *out, const VtDecodeFormat *f, char *err, size_t errlen) {
+    HvVtdecPicture view = *out;
+    if (planar_view(pb, &view, f, err, errlen)) return -1;
+    size_t unit = f->bits == 10 ? 2 : 1;
+    size_t lp = (size_t)out->width * unit, cp = ((out->width + f->across - 1) / f->across) * 2 * unit;
+    uint32_t ch = (out->height + f->down - 1) / f->down;
+    uint8_t *chroma = out->luma + lp * out->height;
+    for (uint32_t y = 0; y < out->height; y++) memcpy(out->luma + y * lp, view.luma + y * view.luma_pitch, lp);
+    for (uint32_t y = 0; y < ch; y++) memcpy(chroma + y * cp, view.chroma + y * view.chroma_pitch, cp);
     out->luma_pitch = lp;
     out->chroma = chroma;
     out->chroma_pitch = cp;
@@ -484,9 +504,10 @@ static int convert_bgra(CVPixelBufferRef pb, const HvVtdecPicture *out, uint32_t
     return 0;
 }
 
-int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *au, size_t len,
-                          uint8_t *picture, uint32_t width, uint32_t height, HvVtdecPicture *out,
-                          uint32_t surface_fourcc, int tile, char *err, size_t errlen) {
+int hv_vtdec_decode_frame_native(HvVtdecDecode *d, int slot, int codec, const uint8_t *au, size_t len,
+                                 uint8_t *picture, uint32_t width, uint32_t height, HvVtdecPicture *out,
+                                 uint32_t surface_fourcc, int tile, CVPixelBufferRef *native, char *err, size_t errlen) {
+    if (native) *native = NULL;
     if (err && errlen) err[0] = 0;
     if (!d) return fail(err, errlen, "no decoder engine");
     if (slot < 0 || slot >= HV_VTDEC_DECODE_SLOTS) return fail(err, errlen, "no decoder session at slot %d", slot);
@@ -704,11 +725,18 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *
             fail(err, errlen, "locking the picture failed (%d)", (int)kr);
             goto retry_or_return;
         }
+        if (native && !tile && f->fourcc == surface_fourcc && f->fourcc != VTDEC_FOURCC('B', 'G', 'R', 'A') &&
+            CVPixelBufferGetIOSurface(pb) && planar_view(pb, out, f, NULL, 0) == 0) {
+            *native = pb; /* transfer the retain and the read lock while the guest write reads these planes */
+            s->broken = 0;
+            free(avcc);
+            return 0;
+        }
         int r;
         if (f->fourcc == VTDEC_FOURCC('B', 'G', 'R', 'A')) {
             r = convert_bgra(pb, out, width, height, err, errlen);
         } else {
-            r = copy_planar(pb, out, width, height, f, err, errlen);
+            r = copy_planar(pb, out, f, err, errlen);
         }
         CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
         CVPixelBufferRelease(pb);
@@ -745,4 +773,11 @@ int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *
         free(avcc);
         return -1;
     }
+}
+
+int hv_vtdec_decode_frame(HvVtdecDecode *d, int slot, int codec, const uint8_t *au, size_t len,
+                          uint8_t *picture, uint32_t width, uint32_t height, HvVtdecPicture *out,
+                          uint32_t surface_fourcc, int tile, char *err, size_t errlen) {
+    return hv_vtdec_decode_frame_native(d, slot, codec, au, len, picture, width, height, out,
+                                        surface_fourcc, tile, NULL, err, errlen);
 }

@@ -213,8 +213,9 @@ static void take_tx(HvVirtioSnd *d) {
 void hv_virtio_snd_poll(HvVirtioSnd *d) {
     if (!d) return;
     HvVirtio *v = &d->vio;
-    /* No backend: the stream plays at its rate by the wall clock. */
-    if (d->running && !d->backend.start && d->frame_bytes) {
+    /* No backend (or async start failed): the stream plays at its rate by the wall clock. */
+    int clock_drain = !d->backend.start || (d->backend.failed && d->backend.failed(d->backend.opaque));
+    if (d->running && clock_drain && d->frame_bytes) {
         uint64_t now = now_ns();
         uint64_t target = d->clock_start_consumed +
                           (now - d->clock_start_ns) * d->rate_hz / 1000000000ull * d->frame_bytes;

@@ -277,6 +277,7 @@ Lhelper_slow:
     //   11..12 -> hv_gic_eoir_fast(cpu, val=x7, grp=12-w2)     (0: resume, 1: full helper)
     //   13     -> hv_gic_sgi_fast(cpu, val=x7)                 (0: resume, 1: full helper)
     //   14..15 -> hv_gic_iar_fast(cpu, grp=15-w2)              (val in x7 & resume, or ~0ull -> skip 1 word & full helper)
+    //   16..20 -> hv_hle_fast(cpu, id=w2-16)                   (0: skip `b bail` into put_return, 1: resume at `b bail`)
     //   >= 512 -> hv_tlb_refill(cpu, va=x7, rflags=w2, info=x6)(0: retry, 2: resume at x30, 1: resume if group else full helper)
     ldr w15, [x6, #12]
     ubfx w15, w15, #8, #11
@@ -317,6 +318,8 @@ Lhelper_slow:
     b.eq Lcall_eoir
     cmp w2, #13
     b.eq Lcall_sgi
+    cmp w2, #16
+    b.ge Lcall_hle
     cmp w2, #14
     b.ge Lcall_iar
     cmp w2, #1
@@ -346,6 +349,27 @@ Lcall_eoir:
 Lcall_sgi:
     bl _hv_gic_sgi_fast
     b Lfast_ret_status
+Lcall_hle:
+    sub w1, w2, #16
+    bl _hv_hle_fast
+    mov x7, x0
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x0, [x28, #CPU_NZCV]
+    msr nzcv, x0
+    ldp x0, x1, [x28, #0]
+    ldp x2, x3, [x28, #16]
+    ldp x4, x5, [x28, #32]
+    ldp x8, x9, [x28, #64]
+    ldp x10, x11, [x28, #80]
+    ldp x12, x13, [x28, #96]
+    ldr x14, [x28, #112]
+    ldp x16, x17, [x28, #128]
+    ldr x30, [x28, #CPU_REFILL_RET]
+    ldr x6, [x28, #0x130]
+    cbnz x7, Lfast_resume_here  // bail: resume at `b bail` with guest state untouched
+    add x30, x30, #4            // handled: skip `b bail` straight into put_return
+    b Lfast_resume_here
 Lcall_iar:
     eor w1, w2, #15
     bl _hv_gic_iar_fast

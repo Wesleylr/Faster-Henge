@@ -1,5 +1,6 @@
 #include "vtdec.h"
 
+#include <mach/mach_time.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,7 +72,11 @@ static void lent_close(void *ctx, HvVtdecSurface *s) {
 }
 
 static void lent_wrote(void *ctx, uint64_t id) {
-    hv_pvg_lite_surface_written((HvPvgLite *)ctx, (uint32_t)id);
+    hv_pvg_lite_surface_written((HvPvgLite *)ctx, (uint32_t)id, NULL);
+}
+
+static void lent_wrote_frame(void *ctx, uint64_t id, CVPixelBufferRef buffer) {
+    hv_pvg_lite_surface_written((HvPvgLite *)ctx, (uint32_t)id, buffer);
 }
 
 void hv_vtdec_set_pvg(HvVtdec *d, void *pvg) {
@@ -83,6 +88,8 @@ void hv_vtdec_set_pvg(HvVtdec *d, void *pvg) {
     d->lent.write = lent_write;
     d->lent.close = lent_close;
     d->lent.wrote = lent_wrote;
+    const char *metal = getenv("HV_VTDEC_METAL");
+    if (metal && !strcmp(metal, "1")) d->lent.wrote_frame = lent_wrote_frame;
 }
 
 /* A fragmented message's ceiling: past it the fragments are dropped, not accumulated. */
@@ -559,6 +566,9 @@ static void log_queue(HvVtdec *d, int q) {
 
 static void vtdec_notify(HvVirtio *v, int q) {
     HvVtdec *d = v->dev;
+    uint64_t stall = v->m ? v->m->stall_ticks : 0;
+    uint64_t t0 = stall ? mach_absolute_time() : 0;
+    uint64_t dec0 = d->decoded, fail0 = d->decode_failed;
     d->notifies++;
     int log = say(d);
     if (log) fprintf(stderr, "vtdec: queue %d notified, outbox %u\n", q, d->out_n);
@@ -571,6 +581,10 @@ static void vtdec_notify(HvVirtio *v, int q) {
         if (out_flush(d, log)) raised = 1;
         if (log && d->out_n) fprintf(stderr, "vtdec: %u replies still wait for a receive buffer\n", d->out_n);
         if (raised) hv_virtio_interrupt(v);
+        if (stall) {
+            uint64_t dt = mach_absolute_time() - t0;
+            if (dt >= stall) hv_stall_log("vtdec-notify %.1f ms q%d", hv_ticks_to_ms(dt), q);
+        }
         return;
     }
     /* a reply waiting may go now: a guest that posts buffers without kicking is the case to see */
@@ -593,6 +607,12 @@ static void vtdec_notify(HvVirtio *v, int q) {
     hv_vtdec_wire_timeout(d);
     if (out_flush(d, log)) raised = 1;
     if (done || raised) hv_virtio_interrupt(v);
+    if (stall) {
+        uint64_t dt = mach_absolute_time() - t0;
+        if (dt >= stall)
+            hv_stall_log("vtdec-notify %.1f ms q%d (decoded +%llu, failed +%llu)", hv_ticks_to_ms(dt), q,
+                         (unsigned long long)(d->decoded - dec0), (unsigned long long)(d->decode_failed - fail0));
+    }
 }
 
 /* Whether a switch of the engine settings is on: set and not "0" (the settings write every

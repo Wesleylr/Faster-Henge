@@ -3,11 +3,14 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <sched.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
+#include "hle.h"
 #include "mmu.h"
 #include "sysreg.h"
 
@@ -22,7 +25,7 @@ extern void hv_exit_x15(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_SHARED_KEEP", "HV_SHARED_IJC", "HV_VTDEC"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_SHARED_KEEP", "HV_SHARED_IJC", "HV_VTDEC", "HV_HLE"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -37,6 +40,8 @@ static void knobs_init(void) {
     if (!getenv("HV_RANGE_DROP")) hv_knob[HV_K_RANGEDROP] = 256;
     if (!getenv("HV_SYNC_WAIT")) hv_knob[HV_K_SYNCWAIT] = 1;
     if (!getenv("HV_VTDEC")) hv_knob[HV_K_VTDEC] = 1;
+    if (!getenv("HV_HLE")) hv_knob[HV_K_HLE] = 1;
+    hv_hle_init();
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
@@ -63,7 +68,46 @@ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes) {
     return init_rest(m);
 }
 
+static mach_timebase_info_data_t stall_tb;
+static uint64_t stall_start_ns;
+
+static void stall_time_init(void) {
+    if (!stall_tb.denom) mach_timebase_info(&stall_tb);
+    if (!stall_start_ns) stall_start_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+}
+
+double hv_ticks_to_ms(uint64_t ticks) {
+    if (!stall_tb.denom) stall_time_init();
+    return (double)ticks * (double)stall_tb.numer / (double)stall_tb.denom / 1e6;
+}
+
+void hv_stall_log(const char *fmt, ...) {
+    static _Atomic int lines;
+    static int all = -1;
+    if (all < 0) all = getenv("HV_STALL_ALL") != NULL;
+    int n = atomic_fetch_add_explicit(&lines, 1, memory_order_relaxed);
+    if (!all && n >= 400) {
+        if (n == 400) fprintf(stderr, "[stall] engine: quiet after 400 lines (HV_STALL_ALL=1 logs all)\n");
+        return;
+    }
+    if (!stall_start_ns) stall_time_init();
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    double s = (double)(clock_gettime_nsec_np(CLOCK_MONOTONIC) - stall_start_ns) * 1e-9;
+    fprintf(stderr, "[stall %7.2fs] %s\n", s, buf);
+}
+
+static uint64_t ms_to_ticks(uint64_t ms) {
+    if (!ms) return 0;
+    if (!stall_tb.denom) stall_time_init();
+    return (uint64_t)((__uint128_t)ms * 1000000ull * stall_tb.denom / stall_tb.numer);
+}
+
 static int init_rest(HvMachine *m) {
+    stall_time_init();
     pthread_mutex_init(&m->big_mu, NULL);
     pthread_cond_init(&m->big_cv, NULL);
     pthread_mutexattr_t ra;
@@ -80,6 +124,9 @@ static int init_rest(HvMachine *m) {
         pthread_mutex_init(&m->percpu[i].req_mu, NULL);
     }
     m->locks_initialized = 1;
+    const char *stall_env = getenv("HV_STALL_MS");
+    int stall_ms = stall_env ? atoi(stall_env) : 0;
+    m->stall_ticks = stall_ms > 0 ? ms_to_ticks((uint64_t)stall_ms) : 0;
     /* HV_JIT_CAP (testing): MB of the region to use from the start, not only after the first full flush, so a
        device reaches its full flushes in minutes (henge-env.txt on iOS). */
     if (getenv("HV_JIT_CAP")) hv_knob[HV_K_JITCAP] = atoi(getenv("HV_JIT_CAP"));
@@ -114,6 +161,8 @@ static int init_rest(HvMachine *m) {
     if (getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = atoi(getenv("HV_GROUPS"));
     if (getenv("HV_SHARED_KEEP")) hv_knob[HV_K_SHAREDKEEP] = atoi(getenv("HV_SHARED_KEEP"));
     if (getenv("HV_SHARED_IJC")) hv_knob[HV_K_SHAREDIJC] = atoi(getenv("HV_SHARED_IJC"));
+    hv_knob[HV_K_HLE] = getenv("HV_HLE") ? atoi(getenv("HV_HLE")) : 1;
+    hv_hle_init();
     /* The exact check for an access in a page's last 15 bytes, in the access's out-of-line path (code size only):
        on the phone, Golden Gate's boot and login send 80-240K such accesses a second to the helper without it. It
        costs ~13% of the code (Mac 2026-11-09: 296-300 against 259-261 bytes a block), and the phone's code cache
@@ -160,18 +209,59 @@ static int init_rest(HvMachine *m) {
 
 __thread HvCpu *hv_self;
 
-void hv_dev_lock(HvMachine *m) {
-    if (pthread_mutex_trylock(&m->dev_mu) == 0) return;
-    uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
-    pthread_mutex_lock(&m->dev_mu);
-    if (m->stats_interval) {
-        m->stats.dev_waits++;
-        m->stats.dev_wait_ticks += mach_absolute_time() - t0;
+void hv_dev_lock_named(HvMachine *m, const char *name) {
+    uint64_t stall = m->stall_ticks;
+    const char *who = name ? name : "dev";
+    if (pthread_mutex_trylock(&m->dev_mu) != 0) {
+        uint64_t t0 = (m->stats_interval || stall) ? mach_absolute_time() : 0;
+        const char *prev = stall ? __atomic_load_n(&m->dev_last_holder, __ATOMIC_RELAXED) : NULL;
+        pthread_mutex_lock(&m->dev_mu);
+        if (t0) {
+            uint64_t dt = mach_absolute_time() - t0;
+            if (m->stats_interval) {
+                m->stats.dev_waits++;
+                m->stats.dev_wait_ticks += dt;
+            }
+            if (stall && dt >= stall)
+                hv_stall_log("dev_mu wait %.1f ms for %s (cpu %d; held by %s)", hv_ticks_to_ms(dt),
+                             who, hv_self ? (int)hv_self->index : -1, prev ? prev : "?");
+        }
+    }
+    if (m->dev_hold_depth++ == 0) {
+        m->dev_hold_name = who;
+        m->dev_hold_cpu = hv_self ? (int)hv_self->index : -1;
+        m->dev_hold_t0 = stall ? mach_absolute_time() : 0;
+        if (stall) __atomic_store_n(&m->dev_last_holder, who, __ATOMIC_RELAXED);
     }
 }
 
+void hv_dev_lock(HvMachine *m) {
+    hv_dev_lock_named(m, "dev");
+}
+
+void hv_dev_note_holder(HvMachine *m, const char *name) {
+    if (!m || !m->stall_ticks || !name) return;
+    m->dev_hold_name = name;
+    __atomic_store_n(&m->dev_last_holder, name, __ATOMIC_RELAXED);
+}
+
 void hv_dev_unlock(HvMachine *m) {
+    uint64_t stall = m->stall_ticks, hold_dt = 0;
+    const char *who = NULL;
+    int cpu = -1;
+    if (--m->dev_hold_depth == 0) {
+        if (stall && m->dev_hold_t0) {
+            hold_dt = mach_absolute_time() - m->dev_hold_t0;
+            who = m->dev_hold_name;
+            cpu = m->dev_hold_cpu;
+        }
+        m->dev_hold_t0 = 0;
+        if (stall) __atomic_store_n(&m->dev_last_holder, NULL, __ATOMIC_RELAXED);
+    }
     pthread_mutex_unlock(&m->dev_mu);
+    if (stall && hold_dt >= stall)
+        hv_stall_log("dev_mu hold %.1f ms by %s (cpu %d)", hv_ticks_to_ms(hold_dt),
+                     who ? who : "dev", cpu);
 }
 
 static uint64_t post_locked_done(HvCpu *target, HvPerCpu *p) {
@@ -280,14 +370,16 @@ void hv_cpu_process_requests(HvCpu *cpu) {
 void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
     HvPerCpu *t = target->pc_state, *s = self ? self->pc_state : NULL;
     HvMachine *mm = target->m;
-    uint64_t t0 = mm->stats_interval ? mach_absolute_time() : 0;
+    uint64_t stall = mm->stall_ticks;
+    uint64_t t0 = (mm->stats_interval || stall) ? mach_absolute_time() : 0;
     if (s) {
         __atomic_store_n(&s->tlb_live, 0, __ATOMIC_SEQ_CST); /* others need not wait for this one meanwhile */
         ack_wake(s);
     }
-    int sleep = hv_knob[HV_K_SYNCWAIT], probed = !t0, probed_long = !t0;
+    int sleep = hv_knob[HV_K_SYNCWAIT], probed = !mm->stats_interval, probed_long = !mm->stats_interval;
     if (s) __atomic_store_n(&s->phase, HV_PHASE_SYNC, __ATOMIC_RELAXED);
-    for (uint32_t spins = 0;; spins++) {
+    uint32_t spins = 0;
+    for (;; spins++) {
         uint64_t ack = __atomic_load_n(&t->ack_seq, __ATOMIC_ACQUIRE);
         if (ack >= seq) break;
         if (!probed && !(spins & 63) && mach_absolute_time() - t0 >= 2400) { /* 100 us: what is it doing? */
@@ -323,13 +415,24 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
         hv_cpu_process_requests(self); /* anything that came in while we were not live */
         __atomic_store_n(&s->phase, HV_PHASE_HELPER, __ATOMIC_RELAXED); /* TLBIs are waited for from a helper */
     }
-    if (mm->stats_interval) {
+    if (t0) {
         uint64_t dt = mach_absolute_time() - t0;
-        int b = dt < 240 ? 0 : dt < 2400 ? 1 : dt < 24000 ? 2 : 3; /* 24 MHz ticks */
-        mm->stats.syncs++;
-        mm->stats.sync_ticks += dt;
-        mm->stats.sync_len[b]++;
-        mm->stats.sync_len_ticks[b] += dt;
+        if (mm->stats_interval) {
+            int b = dt < 240 ? 0 : dt < 2400 ? 1 : dt < 24000 ? 2 : 3; /* 24 MHz ticks */
+            mm->stats.syncs++;
+            mm->stats.sync_ticks += dt;
+            mm->stats.sync_len[b]++;
+            mm->stats.sync_len_ticks[b] += dt;
+        }
+        if (stall && dt >= stall) {
+            thread_basic_info_data_t ti;
+            mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+            int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
+            hv_stall_log("tlbi-ack %.1f ms cpu %d -> cpu %d (spins %u, target_live %d, target %s phase %u)",
+                         hv_ticks_to_ms(dt), self ? (int)self->index : -1, (int)target->index,
+                         spins, __atomic_load_n(&t->tlb_live, __ATOMIC_RELAXED),
+                         on ? "on" : "off", __atomic_load_n(&t->phase, __ATOMIC_RELAXED));
+        }
     }
 }
 
@@ -666,7 +769,7 @@ int hv_phys_read(HvMachine *m, uint64_t pa, void *buf, unsigned len) {
     }
     HvMmio *d = hv_mmio_lookup(m, pa);
     if (!d || len > 8) return -1;
-    if (!d->self_locked) hv_dev_lock(m);
+    if (!d->self_locked) hv_dev_lock_named(m, d->name);
     uint64_t v = d->read ? d->read(d->opaque, pa - d->pa, len) : 0;
     if (!d->self_locked) hv_dev_unlock(m);
     memcpy(buf, &v, len);
@@ -701,7 +804,7 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
     if (m->log >= 3)
         fprintf(stderr, "mmio write %s+%llx size %u = %llx pc %llx\n", d->name, (unsigned long long)(pa - d->pa), len,
                 (unsigned long long)v, (unsigned long long)m->access_pc);
-    if (!d->self_locked) hv_dev_lock(m);
+    if (!d->self_locked) hv_dev_lock_named(m, d->name);
     if (d->write) d->write(d->opaque, pa - d->pa, v, len);
     if (!d->self_locked) hv_dev_unlock(m);
     return 0;

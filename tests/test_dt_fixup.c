@@ -502,9 +502,9 @@ static void test_identity_fdt(void) {
     CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0); /* held */
 }
 
-/* A guest restart tears the machine down while the scan thread may still be reading RAM: stop() has to
-   wait for it. The free below is what the restart SIGSEGV was made of, and a second machine has to be
-   able to start on a fresh buffer afterwards. */
+/* A guest restart tears the machine down while the scan thread may still be reading RAM:
+   hv_dt_fixup_stop() signals without blocking CPU 0/dev_mu, and hv_dt_fixup_join() waits before
+   guest RAM is freed. A second machine must be able to start on a fresh buffer afterwards. */
 static void test_stop_waits_for_the_scan_thread(void) {
     uint64_t size = 8 << 20;
     for (int round = 0; round < 2; round++) {
@@ -515,6 +515,7 @@ static void test_stop_waits_for_the_scan_thread(void) {
         hv_dt_fixup_run();
         usleep(5000); /* let it enter a pass over the buffer */
         hv_dt_fixup_stop();
+        hv_dt_fixup_join();
         free(ram); /* the thread must no longer read it */
     }
 }

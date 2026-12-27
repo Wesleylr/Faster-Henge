@@ -120,6 +120,7 @@ static uint64_t window_read(void *opaque, uint64_t off, unsigned size) {
     uint64_t boff;
     HvPciDev *d = bar_lookup(p, p->mmio_base + off, &bar, &boff);
     if (!d || !d->bar_read) return ~0ull;
+    hv_dev_note_holder(p->m, p->slot_name[d->slot]);
     return d->bar_read(d, bar, boff, size);
 }
 
@@ -128,7 +129,10 @@ static void window_write(void *opaque, uint64_t off, uint64_t v, unsigned size) 
     int bar;
     uint64_t boff;
     HvPciDev *d = bar_lookup(p, p->mmio_base + off, &bar, &boff);
-    if (d && d->bar_write) d->bar_write(d, bar, boff, v, size);
+    if (d && d->bar_write) {
+        hv_dev_note_holder(p->m, p->slot_name[d->slot]);
+        d->bar_write(d, bar, boff, v, size);
+    }
 }
 
 int hv_pcie_attach(HvPcie *p, HvPciDev *d) {
@@ -137,6 +141,8 @@ int hv_pcie_attach(HvPcie *p, HvPciDev *d) {
         p->dev[s] = d;
         d->bus = p;
         d->slot = s;
+        snprintf(p->slot_name[s], sizeof p->slot_name[s], "pci%d-%04x:%04x", s,
+                 get16(d->config), get16(d->config + 2));
         return s;
     }
     return -1;

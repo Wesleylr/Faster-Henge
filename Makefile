@@ -4,7 +4,7 @@ CFLAGS = -std=c11 -Wall -Wextra -O3 -g -Icore -Ihost -Idevices
 B = build
 
 CORE = $(B)/classify.o $(B)/operands.o $(B)/translate.o $(B)/dispatch.o $(B)/mmu.o $(B)/memop.o \
-       $(B)/exception.o $(B)/sysreg.o $(B)/machine.o
+       $(B)/exception.o $(B)/sysreg.o $(B)/machine.o $(B)/hle.o $(B)/hle_fast.o
 HOST = $(B)/jit_region.o $(B)/enter.o $(B)/disk.o $(B)/legacy_vmm.o $(B)/legacy_vmm_policy.o
 DEV = $(B)/pvg_lite.o $(B)/pvg_metal.o $(B)/pvg_hash.o $(B)/pvg_surface.o $(B)/platform.o $(B)/serial.o $(B)/gicv3.o $(B)/timer.o $(B)/pl011.o $(B)/pl031.o $(B)/cfg.o $(B)/bdif.o $(B)/pcie.o \
       $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_net.o $(B)/virtio_input.o $(B)/virtio_snd.o $(B)/virtio_usb.o $(B)/virtio_balloon.o $(B)/xhci.o $(B)/vmapple.o $(B)/aes.o $(B)/pl061.o $(B)/metallib.o \
@@ -15,7 +15,7 @@ METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -frame
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_pvg_hash \
-        $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm $(B)/test_pvg_compute_dispatch $(B)/test_usb_touchscreen $(B)/test_vtdec
+        $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm $(B)/test_pvg_compute_dispatch $(B)/test_usb_touchscreen $(B)/test_vtdec $(B)/test_pvg_video $(B)/test_hle
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -84,9 +84,11 @@ $(B)/hengevm: host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/
 	    -framework Foundation -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -framework CoreFoundation \
 	    -framework AppKit -framework QuartzCore -framework VideoToolbox -framework CoreMedia -framework CoreVideo -o $@
 
-# mmu.c and gicv3.c: no SIMD (fast paths run with the guest's SIMD registers live).
+# mmu.c, hle_fast.c and gicv3.c: no SIMD (fast paths run with the guest's SIMD registers live).
 $(B)/mmu.o: core/mmu.c core/*.h host/*.h | $(B)
 	$(CC) $(CFLAGS) -mgeneral-regs-only -c $< -o $@
+$(B)/hle_fast.o: core/hle_fast.c core/*.h host/*.h | $(B)
+	$(CC) $(CFLAGS) -mgeneral-regs-only -fno-builtin -fno-stack-protector -c $< -o $@
 $(B)/gicv3.o: devices/gicv3.c devices/*.h core/*.h host/*.h | $(B)
 	$(CC) $(CFLAGS) -mgeneral-regs-only -c $< -o $@
 $(B)/%.o: core/%.c core/*.h host/*.h | $(B)
@@ -125,6 +127,9 @@ test-vm-lifecycle: $(B)/test_vm_lifecycle
 $(B)/test_pvg_compute_dispatch: tests/test_pvg_compute_dispatch.m devices/pvg_metal.m devices/*.h $(ENGINE) $(filter-out $(B)/pvg_metal.o,$(DEV))
 	$(CC) $(CFLAGS) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations $< $(filter %.o,$^) $(METAL_LIBS) -o $@
 
+$(B)/test_pvg_video: tests/test_pvg_video.m devices/pvg_metal.m devices/*.h $(ENGINE) $(filter-out $(B)/pvg_metal.o,$(DEV))
+	$(CC) $(CFLAGS) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations $< $(filter %.o,$^) $(METAL_LIBS) -o $@
+
 $(B)/test_pvg_lifecycle: tests/test_pvg_lifecycle.m $(ENGINE) $(DEV)
 	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -o $@
 
@@ -148,6 +153,8 @@ $(B)/test_serial: tests/test_serial.c devices/serial.c devices/serial.h | $(B)
 
 $(B)/test_legacy_vmm: tests/test_legacy_vmm.c host/legacy_vmm.h $(ENGINE) | $(B)
 	$(CC) $(CFLAGS) tests/test_legacy_vmm.c $(ENGINE) -o $@
+$(B)/test_hle: tests/test_hle.c core/hle.h $(ENGINE) | $(B)
+	$(CC) $(CFLAGS) tests/test_hle.c $(ENGINE) -o $@
 $(B)/test_vtdec: tests/test_vtdec.c devices/vtdec_decode.c devices/vtdec_decode.h devices/vtdec_wire.c \
                  devices/vtdec_plist.c devices/vtdec.h devices/vtdec_wire.h devices/vtdec_plist.h | $(B)
 	$(CC) $(CFLAGS) tests/test_vtdec.c devices/vtdec_decode.c devices/vtdec_wire.c devices/vtdec_plist.c \
@@ -182,6 +189,9 @@ IOS_OBJ = $(patsubst %.c,$(IB)/%.o,$(IOS_SRC)) $(IB)/host/enter.o $(IB)/devices/
 $(IB)/core/mmu.o: core/mmu.c core/*.h host/*.h devices/*.h
 	@mkdir -p $(dir $@)
 	$(IOS_CC) $(IOS_CFLAGS) -mgeneral-regs-only -c $< -o $@
+$(IB)/core/hle_fast.o: core/hle_fast.c core/*.h host/*.h devices/*.h
+	@mkdir -p $(dir $@)
+	$(IOS_CC) $(IOS_CFLAGS) -mgeneral-regs-only -fno-builtin -fno-stack-protector -c $< -o $@
 $(IB)/devices/gicv3.o: devices/gicv3.c core/*.h host/*.h devices/*.h
 	@mkdir -p $(dir $@)
 	$(IOS_CC) $(IOS_CFLAGS) -mgeneral-regs-only -c $< -o $@

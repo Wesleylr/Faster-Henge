@@ -2,6 +2,7 @@
 #define HENGEVM_VTDEC_H
 
 #include <stdint.h>
+#include <CoreVideo/CVPixelBuffer.h>
 
 #include "pcie.h"
 #include "virtio.h"
@@ -157,6 +158,8 @@ typedef struct HvVtdecLent {
        (HV_PVG_PAGE_CHECK_MS), which a tile decoded and drawn once inside that interval escapes: the guest
        then samples planes that are still zero, and a zero YCbCr plane is green. Optional. */
     void (*wrote)(void *ctx, uint64_t id);
+    /* As above, with a borrowed native buffer for a successful whole-frame, same-format write. */
+    void (*wrote_frame)(void *ctx, uint64_t id, CVPixelBufferRef buffer);
 } HvVtdecLent;
 
 typedef struct HvVtdec {

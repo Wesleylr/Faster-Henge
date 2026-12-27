@@ -766,6 +766,12 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(fr_fail[1]), RATE(fr_fail[2]), RATE(fr_fail[3]), RATE(fr_fail[4]));
         fprintf(stderr, "  WFE waits in place %.0f/s; exits chained as placed %.0f/s; SVC/ERET resumed in place %.0f/s\n", RATE(wfe_waits),
                 RATE(chained_early), RATE(fast_resumes));
+        if (s->hle_matched || s->hle_hits || s->hle_bails)
+            fprintf(stderr, "  HLE: %llu matched, %llu installed, hits %.0f/s (mm %.0f bz %.0f ms %.0f mc %.0f sl %.0f sc %.0f sn %.0f sln %.0f mch %.0f), bails %.0f/s\n",
+                    (unsigned long long)s->hle_matched, (unsigned long long)s->hle_installed, RATE(hle_hits),
+                    RATE(hle_hits_id[0]), RATE(hle_hits_id[1]), RATE(hle_hits_id[2]), RATE(hle_hits_id[3]), RATE(hle_hits_id[4]),
+                    RATE(hle_hits_id[5]), RATE(hle_hits_id[6]), RATE(hle_hits_id[7]), RATE(hle_hits_id[8]),
+                    RATE(hle_bails));
         fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kick all %.0f, own %.0f\n",
                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
         fprintf(stderr, "  light refills %.0fK/s (L1->L2 %.0fK/s), light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
@@ -933,6 +939,9 @@ static void stop_the_world(HvCpu *cpu) {
         __atomic_store_n(&m->stw_active, 1, __ATOMIC_SEQ_CST);
         __atomic_store_n(&m->flush_pending, 0, __ATOMIC_SEQ_CST);
         pthread_mutex_unlock(&m->stw_mu);
+        uint64_t t_stw = m->stall_ticks ? mach_absolute_time() : 0;
+        int blocks_before = m->nblocks;
+        double mb_before = (double)m->jit.used * 4 / (1 << 20);
         hv_machine_kick_all(m);
         if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_FLUSH, __ATOMIC_RELAXED);
         for (uint32_t spins = 0;; spins++) {
@@ -952,6 +961,10 @@ static void stop_the_world(HvCpu *cpu) {
         __atomic_store_n(&m->stw_active, 0, __ATOMIC_SEQ_CST);
         pthread_cond_broadcast(&m->stw_cv);
         pthread_mutex_unlock(&m->stw_mu);
+        if (t_stw)
+            hv_stall_log("jit-full-flush %.1f ms (cpu %d, blocks %d, %.0f MB, count %llu)",
+                         hv_ticks_to_ms(mach_absolute_time() - t_stw), (int)cpu->index,
+                         blocks_before, mb_before, (unsigned long long)m->stats.block_flushes);
     } else if (m->stw_active) {
         park(cpu);
         while (m->stw_active) pthread_cond_wait(&m->stw_cv, &m->stw_mu);
@@ -1042,7 +1055,21 @@ static int run_loop(HvCpu *cpu, int one) {
            CPU) or once this CPU's own timer is due. */
         if (m->tick && (kicked || (++since_tick >= 64 && (since_tick = 0, (next_due = cpu->timer_due) && mach_absolute_time() >= next_due)))) {
             since_tick = 0;
+            /* m->tick only touches devices and guest RAM by PA, never cpu->tlb
+               or cpu->ijc. Drop tlb_live so other CPUs do not stall waiting on
+               TLBI acks while CPU 0 polls devices (seen up to 71 ms in logs). */
+            HvPerCpu *pcs = cpu->pc_state;
+            if (pcs) {
+                __atomic_store_n(&pcs->phase, HV_PHASE_HELPER, __ATOMIC_RELAXED);
+                __atomic_store_n(&pcs->tlb_live, 0, __ATOMIC_SEQ_CST);
+                hv_cpu_ack_wake(cpu);
+            }
             next_due = m->tick(m, cpu);
+            if (pcs) {
+                __atomic_store_n(&pcs->tlb_live, 1, __ATOMIC_SEQ_CST);
+                hv_cpu_process_requests(cpu);
+                __atomic_store_n(&pcs->phase, HV_PHASE_RUN, __ATOMIC_RELAXED);
+            }
             cpu->timer_due = next_due;
         }
         int why = pending_chain ? 0 : kicked ? 1 : last_reason != HV_EXIT_BRANCH ? 2 : 5;

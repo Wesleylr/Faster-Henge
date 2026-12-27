@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <mach/mach.h>
 #include <mach/mach_error.h>
+#include <mach/mach_time.h>
 #include <mach/vm_map.h>
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -267,10 +268,17 @@ static uint64_t tick_locked(HvMachine *m, HvCpu *cpu) {
 static uint64_t tick(HvMachine *m, HvCpu *cpu) {
     HvVmapple *b = m->tick_opaque;
     if (cpu->index != 0) return hv_timer_update(b->gic, cpu); /* its own timer: the GIC's lock only */
+    uint64_t stall = m->stall_ticks;
+    uint64_t t0 = stall ? mach_absolute_time() : 0;
     hv_pvg_lite_poll(b->pvg); /* self-locked: never nested with dev_mu */
-    hv_dev_lock(m);
+    if (m->stats_interval > 0) hv_pvg_lite_stats_periodic(b->pvg, m->stats_interval);
+    hv_dev_lock_named(m, "tick");
     uint64_t deadline = tick_locked(m, cpu);
     hv_dev_unlock(m);
+    if (stall && t0) {
+        uint64_t dt = mach_absolute_time() - t0;
+        if (dt >= stall) hv_stall_log("tick-total %.1f ms (cpu 0)", hv_ticks_to_ms(dt));
+    }
     return deadline;
 }
 

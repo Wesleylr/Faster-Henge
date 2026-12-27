@@ -992,8 +992,8 @@ failed: {
         return 0;
     }
 }
-int hv_vtdec_write_lent(HvVtdec *d, uint64_t surface, const HvVtdecPicture *pic,
-                         const HvVtdecRegion *region, int log) {
+static int write_lent(HvVtdec *d, uint64_t surface, const HvVtdecPicture *pic,
+                      const HvVtdecRegion *region, CVPixelBufferRef native, int *publish_native, int log) {
     if (!d || !d->lent.open || !d->lent.write || !pic || !surface) return 0;
     HvVtdecSurface s;
     memset(&s, 0, sizeof s);
@@ -1005,10 +1005,19 @@ int hv_vtdec_write_lent(HvVtdec *d, uint64_t surface, const HvVtdecPicture *pic,
         return 0;
     }
     int written = write_lent_surface(d, &s, surface, pic, region, log);
+    int publish = written && native && publish_native && d->lent.wrote_frame && !region &&
+                  pic->width == s.width && pic->height == s.height && pic->fourcc == s.fourcc && s.planes == 2;
     if (d->lent.close) d->lent.close(d->lent.ctx, &s);
-    if (written && d->lent.wrote) d->lent.wrote(d->lent.ctx, surface);
+    if (publish) *publish_native = 1;
+    else if (written && d->lent.wrote) d->lent.wrote(d->lent.ctx, surface);
     return written;
 }
+
+int hv_vtdec_write_lent(HvVtdec *d, uint64_t surface, const HvVtdecPicture *pic,
+                         const HvVtdecRegion *region, int log) {
+    return write_lent(d, surface, pic, region, NULL, NULL, log);
+}
+
 int hv_vtdec_lent_format(HvVtdec *d, uint64_t surface, uint32_t *fourcc) {
     if (!d || !fourcc || !surface || !d->lent.open) return 0;
     HvVtdecSurface s;
@@ -1238,7 +1247,7 @@ static HvPVal *capabilities_for(HvVtdec *d, uint32_t codec) {
 }
 
 /* ,hin: what the host is, as Apple's host says its build. */
-static HvPVal *host_info(void) {
+static HvPVal *vtdec_host_info(void) {
     HvPEntry e[1] = {{"VTHostBuildVersion", hv_p_str("Henge")}};
     return hv_p_dict(e, 1);
 }
@@ -1366,7 +1375,7 @@ static int answer_create(const HvVtdecMsg *m, int32_t err, int needs_codec, int3
     hv_vtdec_reply_begin(&r, m, out, cap);
     hv_vtdec_reply_s32(&r, VT_K_ERR, err);
     hv_vtdec_reply_u32(&r, VT_K_VER, HV_VTDEC_PROTOCOL_VERSION);
-    HvPVal *hin = host_info();
+    HvPVal *hin = vtdec_host_info();
     if (!hin) {
         *status = HV_VTDEC_PARAMETER;
         return 0;
@@ -2253,8 +2262,12 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
                     uint32_t guest_fourcc = 0;
                     if (m->surface && d->lent.open)
                         (void)hv_vtdec_lent_format(d, m->surface, &guest_fourcc);
-                    if (hv_vtdec_decode_frame((HvVtdecDecode *)d->decode, si, d->sessions[si].codec, au, au_len,
-                                               pixels, w, h, &pic, guest_fourcc, 0, derr, sizeof derr) != 0) {
+                    CVPixelBufferRef native = NULL;
+                    int publish_native = 0;
+                    if (hv_vtdec_decode_frame_native((HvVtdecDecode *)d->decode, si, d->sessions[si].codec, au, au_len,
+                                                     pixels, w, h, &pic, guest_fourcc, 0,
+                                                     d->lent.wrote_frame && guest_fourcc && !d->probe ? &native : NULL,
+                                                     derr, sizeof derr) != 0) {
                         hv_vtdec_log(d, "the frame fails: %s", derr);
                         d->decode_failed++;
                     } else {
@@ -2263,7 +2276,7 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
                         int written = 0;
                         if (!d->probe) {
                             if (m->surface && d->lent.open) {
-                                written = hv_vtdec_write_lent(d, m->surface, &pic, NULL, d->log);
+                                written = write_lent(d, m->surface, &pic, NULL, native, &publish_native, d->log);
                             } else if (d->elem) {
                                 HvVtdecSurfaceLayout layout;
                                 hv_vtdec_surface_layout(w, h, hv_vtdec_frame_row_alignment(h), &layout);
@@ -2288,6 +2301,11 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
                                      w, h, pf, au_len, lit, n, sum,
                                      written ? "the picture is written into the guest's surface"
                                              : "the picture stays on the host");
+                    }
+                    if (native) {
+                        CVPixelBufferUnlockBaseAddress(native, kCVPixelBufferLock_ReadOnly);
+                        if (publish_native) d->lent.wrote_frame(d->lent.ctx, m->surface, native);
+                        CVPixelBufferRelease(native);
                     }
                     free(pixels);
                 }

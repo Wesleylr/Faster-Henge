@@ -37,6 +37,11 @@
 #include <stdatomic.h>
 #include "pvg_lite.h"
 #include <mach/mach_time.h>
+#include <time.h>
+
+static double trace_seconds(void) {
+    return (double)clock_gettime_nsec_np(CLOCK_MONOTONIC) * 1e-9;
+}
 
 int hv_pvg_trace_on(void) {
     static const char *tf;
@@ -94,6 +99,7 @@ struct HvPvgLite {
     uint64_t vblanks;        /* refresh events sent (HV_PVG_VBLANK) */
     uint64_t mapper_seen;    /* mapper entries handed over already (their unmaps given to Metal) */
     uint32_t mapper_waiting; /* mapper completions waiting for the GPU (do_mapper) */
+    uint64_t stats_next_ns;  /* HV_STATS: when to print the PVG barrier summary next */
 };
 
 /* What the guest's GetDeviceInfo asks for: key, value pairs, as the framework
@@ -408,13 +414,30 @@ void hv_pvg_lite_barrier_stats(HvPvgLite *p, uint64_t out[4]) {
     out[0] = p->barriers, out[1] = p->barrier_drains, out[2] = p->barrier_retries, out[3] = p->barrier_timeouts;
 }
 
+/* HV_STATS: the guest-side sync counters next to the engine's periodic line (iOS had no caller for
+   hv_pvg_lite_barrier_stats before). Totals since the machine started; diff consecutive lines for rates. */
+void hv_pvg_lite_stats_periodic(HvPvgLite *p, int interval_s) {
+    if (!p || interval_s <= 0) return;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    uint64_t every = (uint64_t)interval_s * 1000000000ull;
+    if (!p->stats_next_ns) p->stats_next_ns = now + every;
+    if (now < p->stats_next_ns) return;
+    p->stats_next_ns = now + every;
+    fprintf(stderr, "  PVG: swaps %llu vblanks %llu barriers %llu drains %llu retries %llu gaveup %llu, chan_pending %x stamps_pending %x mapper_waiting %u\n",
+            (unsigned long long)p->swaps, (unsigned long long)p->vblanks,
+            (unsigned long long)p->barriers, (unsigned long long)p->barrier_drains,
+            (unsigned long long)p->barrier_retries, (unsigned long long)p->barrier_timeouts,
+            __atomic_load_n(&p->chan_pending, __ATOMIC_RELAXED), p->stamps_pending,
+            __atomic_load_n(&p->mapper_waiting, __ATOMIC_RELAXED));
+}
+
 uint64_t hv_pvg_lite_gpu_frames(HvPvgLite *p) {
     return p && p->metal ? hv_pvg_metal_gpu_frames(p->metal) : 0;
 }
 
-void hv_pvg_lite_surface_written(HvPvgLite *p, uint32_t mapping) {
+void hv_pvg_lite_surface_written(HvPvgLite *p, uint32_t mapping, CVPixelBufferRef buffer) {
     HvPvgMetal *metal = p ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
-    if (metal) hv_pvg_metal_surface_written(metal, mapping);
+    if (metal) hv_pvg_metal_surface_written(metal, mapping, buffer);
 }
 
 int hv_pvg_lite_snapshot(HvPvgLite *p, uint8_t *bgra, uint32_t width, uint32_t height) {
@@ -634,7 +657,7 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
             if (hv_pvg_trace_on()) {
                 uint32_t w[12] = {0};
                 ring_read(p, table, size, rd + 12, w, hdr[1] - 12 < sizeof w ? hdr[1] - 12 : sizeof w);
-                fprintf(stderr, "trace: dev ch %u op %x len %u stamp %x sub %x args %x %x %x %x %x %x %x %x\n", ch, hdr[0], hdr[1], hdr[2], p->submitted[ch], w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+                fprintf(stderr, "trace: t=%.3f dev ch %u op %x len %u stamp %x sub %x args %x %x %x %x %x %x %x %x\n", trace_seconds(), ch, hdr[0], hdr[1], hdr[2], p->submitted[ch], w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
             }
         }
         ensure_metal(p);
@@ -768,7 +791,12 @@ static void vblank(HvPvgLite *p) {
 
 void hv_pvg_lite_poll(HvPvgLite *p) {
     if (!p) return;
-    pthread_mutex_lock(&p->mu);
+    uint64_t stall = p->m->stall_ticks;
+    uint64_t t0 = stall ? mach_absolute_time() : 0;
+    /* Skip polling when another CPU already holds p->mu (e.g. inside a slow
+       do_channel submit): blocking here froze CPU 0 for up to 220 ms with
+       chans=0, and the next 1 ms tick retries vblank / chan_pending. */
+    if (pthread_mutex_trylock(&p->mu) != 0) return;
     vblank(p);
     uint32_t chans = p->chan_pending;
     if (chans) {
@@ -778,6 +806,10 @@ void hv_pvg_lite_poll(HvPvgLite *p) {
         if (__atomic_load_n(&p->status, __ATOMIC_ACQUIRE)) hv_gicv3_pend(p->gic, p->gfx_irq);
     }
     pthread_mutex_unlock(&p->mu);
+    if (stall && t0) {
+        uint64_t dt = mach_absolute_time() - t0;
+        if (dt >= stall) hv_stall_log("pvg-poll %.1f ms chans=%#x", hv_ticks_to_ms(dt), chans);
+    }
 }
 
 static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {

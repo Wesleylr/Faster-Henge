@@ -4,6 +4,7 @@
 #include <stdlib.h>
 
 #include "classify.h"
+#include "hle.h"
 #include "memop.h"
 #include "mmu.h"
 #include "operands.h"
@@ -2361,16 +2362,53 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->m = m;
     e->nogroup = nogroup;
     e->u_live = e->u_prev = 0;
+    e->ngrp = 0;
 
     /* No prologue: hv_enter, chained exits and the indirect-branch cache all
        enter with guest x0 and x1 live. */
     uint32_t max = avail < HV_MAX_BLOCK_INSNS ? avail : HV_MAX_BLOCK_INSNS;
-    plan_groups(e, code, max, b->va);
     uint32_t i = 0;
+    uint32_t inline_words = 0;
+    uint8_t hle_id = 0;
+    uint16_t hle_after = 0, hle_exit = 0;
+    uint32_t page_off_words = (uint32_t)((b->va & ((1ull << HV_TLB_PAGE_BITS) - 1)) / 4u);
+    if (!(e->flags & HV_BLOCK_EL1) && !(e->flags & HV_BLOCK_FPOFF) && !e->slow_mem && !e->no_ijc &&
+        !m->trace && m->log < 3 && hv_hle_enabled() &&
+        hv_hle_match(code, page_off_words, avail, &hle_id, &hle_after, &hle_exit)) {
+        uint64_t end_va = b->va + hle_after;
+        int blocked = (m->stop_pc && m->stop_pc >= b->va && m->stop_pc < end_va) ||
+                      (m->stop_pc2 && m->stop_pc2 >= b->va && m->stop_pc2 < end_va);
+        if (!blocked) {
+            __atomic_add_fetch(&m->stats.hle_matched, 1, __ATOMIC_RELAXED);
+            e->cur_pc = b->va;
+            e->cur_i = 0;
+            put_helper(e, b->va, code[0], HV_OP_HLE | ((HV_HLE_TAG_BASE + (uint32_t)hle_id) << 8));
+            /* On status == 1 (bail), enter.S resumes at `b bail` with guest state untouched.
+               On status == 0 (handled), enter.S skips this 1 word into put_return. */
+            uint32_t to_bail = e->n;
+            put(e, B_OP);
+            put_return(e);
+            inline_words = e->n;
+            if (!e->flat) cold_on(e);
+            link_here(e, to_bail, 0);
+            int bail_ended = translate_one(e, code[0], b->va);
+            if (!bail_ended) put_branch_exit(e, b->va + 4, 1);
+            if (!e->flat) cold_off(e);
+            b->ninsns = 1;
+            __atomic_add_fetch(&m->stats.hle_installed, 1, __ATOMIC_RELAXED);
+            goto finish_block;
+        }
+    }
+    plan_groups(e, code, max, b->va);
     int ended = 0;
     while (i < max && !ended) {
         uint64_t pc = b->va + 4ull * i;
         if (i > 0 && (pc == m->stop_pc || pc == m->stop_pc2)) break; /* so the dispatcher sees stop_pc at a block start */
+        if (i > 0 && hv_classify(code[i - 1]) == HV_INSN_BRANCH &&
+            !(e->flags & HV_BLOCK_EL1) && !(e->flags & HV_BLOCK_FPOFF) && !e->slow_mem && !e->no_ijc &&
+            !m->trace && m->log < 3 && hv_hle_enabled() &&
+            hv_hle_match(code + i, page_off_words + i, avail - i, NULL, NULL, NULL))
+            break; /* keep HLE function entries as block starts under HV_SUPERBLOCKS */
         e->cur_pc = pc;
         e->cur_i = i;
         e->u_prev = e->u_live, e->u_live = 0;
@@ -2387,7 +2425,8 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     }
     if (!ended) put_branch_exit(e, b->va + 4ull * i, 1);
     b->ninsns = i;
-    uint32_t inline_words = e->n;
+    inline_words = e->n;
+finish_block:
     cold_on(e);
     if (!e->nogroup && e->ngrp && emit_group_copies(e, code, b->va, i) != 0) return -1;
     emit_ool(e);
