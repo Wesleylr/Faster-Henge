@@ -21,9 +21,11 @@
 #include <unistd.h>
 
 #include "audio_mac.h"
+#include "csr.h"
 #include "dispatch.h"
 #include "dt_fixup.h"
 #include "legacy_vmm.h"
+#include "mmu.h"
 #include "net_slirp.h"
 #include "platform.h"
 #include "sysreg.h"
@@ -46,6 +48,99 @@ static uint64_t boot_args_offset;
 static double boot_last_scan;
 static int net_on;
 static int dt_fixup_on;
+
+/* HV_SIP (docs/architecture.md): the kernel's live csr_config — what csr_check consults, and so what csrutil,
+   launchd and everything else go by. It is enforced on every poll, so a boot-time read that the guest later
+   resets cannot undo it. The variable's distance from the vectors differs between kernels (one build's distance
+   on another wrote into __TEXT_EXEC and stopped the boot), so the engine finds it where the kernel itself does:
+   csr_check loads it, and that function's shape is the same from Darwin 22 through 27 (host/csr.c). The scan
+   runs one 1 MB chunk per poll; it only accepts a target below the vectors in kernel space and leaves SIP alone
+   when it cannot find one. csrutil status's wording may still say enabled; the gate itself (csr_check) is what
+   is written. */
+static int csr_want;
+static uint32_t csr_value;
+static uint64_t csr_va;      /* the kernel's csr_config, found by reading csr_check */
+static uint64_t csr_pa;      /* where CPU 0's tables map csr_va */
+static uint64_t csr_pa_vbar; /* the vectors that translation was made for */
+static int csr_dbg;
+#define CSR_SCAN_SPAN (16ull << 20)
+#define CSR_SCAN_CHUNK (1ull << 20)
+#define CSR_SCAN_OVERLAP 64
+static uint8_t csr_text[CSR_SCAN_CHUNK + CSR_SCAN_OVERLAP];
+static uint64_t csr_scan_vbar, csr_scan_off;
+static int csr_scan_done, csr_scan_logged;
+
+static int csr_locate(void) {
+    if (csr_va) return 1;
+    HvCpu *c0 = hv_vm_cpu(0);
+    uint64_t vbar = c0 ? c0->vbar_el1 : 0;
+    if (vbar >> 40 != 0xfffffe || vbar < 0x1000) return 0; /* iBoot's own low tables, not the kernel's vectors */
+    if (csr_scan_vbar != vbar) { /* the vectors move once, from iBoot's to the kernel's: start over */
+        csr_scan_vbar = vbar;
+        csr_scan_off = 0;
+        csr_scan_done = csr_scan_logged = 0;
+    }
+    if (csr_scan_done) return 0;
+    size_t n = CSR_SCAN_CHUNK + CSR_SCAN_OVERLAP;
+    if (csr_scan_off + n > CSR_SCAN_SPAN) n = (size_t)(CSR_SCAN_SPAN - csr_scan_off);
+    uint64_t va = vbar + csr_scan_off;
+    size_t got = 0;
+    for (uint64_t p = va; p < va + n; p += 0x4000) { /* through the guest's own tables */
+        HvWalk wv;
+        size_t left = (size_t)(va + n - p), k = left < 0x4000 ? left : 0x4000;
+        hv_mmu_walk(c0, p, HV_ACC_EXEC, 1, &wv);
+        const uint8_t *src = !wv.fsc ? hv_phys_ptr(hv_vm_machine(), wv.pa, k) : NULL;
+        if (src) memcpy(csr_text + got, src, k);
+        else memset(csr_text + got, 0, k);
+        got += k;
+    }
+    uint64_t found = hv_csr_config_in_text(csr_text, got, va);
+    if (found) {
+        /* csr_config is below the vectors, in kernel data; a stray copy of the code in iBoot's buffers decodes to
+           something else, and is not accepted. */
+        if (found < vbar && vbar - found < (64ull << 20)) {
+            csr_va = found;
+            csr_pa = 0;
+            fprintf(stderr, "hengevm: SIP: csr_config at VA %#llx (csr_check found in the kernel's text)\n",
+                    (unsigned long long)csr_va);
+            return 1;
+        }
+        if (csr_dbg < 3) fprintf(stderr, "hengevm: SIP: csr_check-shaped code named %#llx, not kernel data; looking on\n",
+                                 (unsigned long long)found), csr_dbg++;
+    }
+    csr_scan_off += CSR_SCAN_CHUNK;
+    if (csr_scan_off >= CSR_SCAN_SPAN) {
+        csr_scan_done = 1;
+        if (!csr_scan_logged++)
+            fprintf(stderr, "hengevm: SIP: no csr_check in the kernel text; leaving SIP as it is\n");
+    }
+    return 0;
+}
+
+static void csr_poll(void) {
+    if (!csr_want) return;
+    if (!csr_locate()) return;
+    HvCpu *c0 = hv_vm_cpu(0);
+    uint64_t vbar = c0->vbar_el1;
+    if (csr_pa_vbar != vbar || !csr_pa) { /* translate for the vectors the guest has now */
+        HvWalk wv;
+        hv_mmu_walk(c0, csr_va, HV_ACC_READ, 1, &wv);
+        if (wv.fsc) {
+            if (csr_dbg < 3) fprintf(stderr, "hengevm: SIP: csr_config walk fsc %u (VA %#llx, VBAR %#llx)\n",
+                                     (unsigned)wv.fsc, (unsigned long long)csr_va, (unsigned long long)vbar), csr_dbg++;
+            return;
+        }
+        csr_pa = wv.pa;
+        csr_pa_vbar = vbar;
+    }
+    uint32_t *p = hv_phys_ptr(hv_vm_machine(), csr_pa, 4);
+    if (!p || *p == csr_value) return;
+    uint32_t was = *p;
+    *p = csr_value;
+    fprintf(stderr, "hengevm: SIP: the kernel's csr_config %#x -> %#x (VA %#llx, PA %#llx)\n", was, csr_value,
+            (unsigned long long)csr_va, (unsigned long long)csr_pa);
+}
+
 static void (*extra_poll)(void);
 static void (*exit_cb)(int);
 static pthread_t secondary_threads[HV_MAX_CPUS], kicker;
@@ -134,6 +229,7 @@ const char *hv_vm_reason_name(int r) {
 /* Host-side device work on CPU 0's thread each tick. */
 static void board_poll(void) {
     if (extra_poll) extra_poll();
+    csr_poll();
     if (dt_fixup_on) {
         /* The identity scan runs on its own thread (dt_fixup.c). Once the guest's
            GPU has drawn, the kernel has the tree in its registry: stop. */
@@ -334,6 +430,14 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM,
                                                      c->product_name && *c->product_name ? c->product_name : id.product_name,
                                                      c->model_id && *c->model_id ? c->model_id : id.model);
+    {
+        const char *sv = getenv("HV_SIP");
+        csr_want = sv && *sv && !getenv("HV_SIP_NO_LIVE");
+        csr_value = csr_want ? ((uint32_t)strtoull(sv, NULL, 0) & ~0x10u) : 0; /* the kernel strips AppleInternal */
+        csr_va = csr_pa = csr_pa_vbar = 0;
+        csr_scan_vbar = csr_scan_off = 0;
+        csr_scan_done = csr_scan_logged = csr_dbg = 0;
+    }
     if (dt_fixup_on) hv_dt_fixup_run();
     if (board.net && !c->no_net) {
         if (hv_net_attach(&m, board.net) != 0) fprintf(stderr, "hengevm: user-mode network unavailable\n");

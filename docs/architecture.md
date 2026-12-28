@@ -204,3 +204,18 @@ restore OS asks for its keys itself; the host only fetches the URL it names).
 - iOS: tools/build_ios_restore.sh builds the same stack (with libplist,
   libimobiledevice, libtatsu, libzip, mbedtls for compiling only) and
   host/curl_shim.m puts libcurl's easy API on NSURLSession.
+
+## System Integrity Protection (HV_SIP)
+
+The guest kernel's SIP state is the u32 `csr_config` that every `csr_check` reads. The
+NVRAM variable `csr-active-config` is not honoured by the VMAPPLE firmware (a host edit
+of the auxiliary storage is visible to `nvram` inside the guest, and survives the
+guest's own NVRAM save, but does not change SIP), and `recovery-boot-mode` does not
+work either. With `HV_SIP=0xNN` (off by default; e.g. `0x6f` for Off, `0x2` for
+filesystem protections only) the engine instead finds `csr_config` the way the kernel
+does: `host/csr.c` matches the stable shape of `csr_check` in a copy of the kernel text
+read through CPU 0's page tables, takes the `adrp`/`ldr` pair's target as the variable's
+address, and `host/vm.c` rewrites the physical word on every poll so a later
+`csr_bootstrap` cannot put it back. Nothing on disk changes. `csrutil status`'s wording
+may still read "enabled"; the gate itself (`launchctl`, `csr_check` callers) is what
+changes.
