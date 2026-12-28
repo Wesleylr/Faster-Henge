@@ -36,6 +36,7 @@
 #define CPU_SPILL3 0x130
 #define CPU_IJC_TAB 0x440
 #define CPU_MISS_SITE 0x3e8
+#define CPU_SLOT_INFO 0x5f8
 #define IJC_BITS 18
 
     .text
@@ -501,17 +502,16 @@ Lfast_ret_target:
     mov x0, x6
     b _hv_helper_entry
 
-// hv_chain_thunk: a chainable exit's slow side. The site did `adr x7, data; b tramp_chain`;
-// x7 points at {uint32_t slot_index, uint64_t target}. Guest x30 is untouched.
+// hv_chain_thunk: a chainable exit's slow side. The site did `movz w7, #slot; b tramp_chain`;
+// w7 is the slot index, and HvMachine.slot_info[slot] holds its flags and target. Guest x30 is untouched.
 // Follows the slot when chained beyond the stub's B (out of range); when unchained,
 // tries lock-free same-page chaining in hv_chain_resolve (no SIMD save/restore) before
 // falling back to the dispatcher.
 _hv_chain_thunk:
     ldr w15, [x28, #CPU_EXIT_REQ]
     cbnz w15, 1f
-    ldr w6, [x7]
-    ldr x15, [x28, #CPU_SLOTS]
-    add x6, x15, x6, lsl #3
+    ldr x6, [x28, #CPU_SLOTS]
+    add x6, x6, x7, lsl #3
     ldr x15, [x6]
     cbz x15, 2f
     br x15
@@ -532,8 +532,10 @@ _hv_chain_thunk:
     ldr x15, [x28, #CPU_HOST_SP]
     mov sp, x15
     mov x0, x28
-    ldr w1, [x7]
-    ldr x2, [x7, #4]
+    mov w1, w7
+    ldr x15, [x28, #CPU_SLOT_INFO]
+    add x15, x15, x7, lsl #4
+    ldr x2, [x15, #8]
     bl _hv_chain_resolve
     mov x6, x0
     ldr x0, [x28, #CPU_SP]
@@ -553,12 +555,13 @@ _hv_chain_thunk:
     cbz x6, 3f
     isb                           // a block found in the hash may be one another CPU just wrote
     br x6
-3:  ldr w6, [x7]
-    ldr x15, [x28, #CPU_SLOTS]
-    add x6, x15, x6, lsl #3
+3:  ldr x6, [x28, #CPU_SLOTS]
+    add x6, x6, x7, lsl #3
     str x6, [x28, #CPU_LAST_STUB]
 1:  stp x0, x1, [x28]
-    ldr x0, [x7, #4]
+    ldr x15, [x28, #CPU_SLOT_INFO]
+    add x15, x15, x7, lsl #4
+    ldr x0, [x15, #8]
     str x0, [x28, #CPU_PC]
     ldr x1, [x28, #CPU_EXIT]
     br x1

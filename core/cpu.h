@@ -132,6 +132,7 @@ typedef struct HvCpu {
     /* Remaining aligned padding: HvStats* for generated inline HLE hit counters. */
     uint64_t stats_ptr;      /* 0x5e8 */
     uint64_t ret_miss_thunk; /* 0x5f0: hv_ret_miss_thunk (shared return-table miss lookup) */
+    uint64_t slot_info;      /* 0x5f8: HvMachine.slot_info (targets for hv_chain_thunk) */
     /* 0x600: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
@@ -271,6 +272,7 @@ typedef struct HvCpu {
 #define HV_CPU_RT_BAILS    0x5c0
 #define HV_CPU_STATS_PTR   0x5e8
 #define HV_CPU_RET_MISS    0x5f0
+#define HV_CPU_SLOT_INFO   0x5f8
 
 /* Indirect-branch cache: one table per block-flags value, 64K entries of 16 bytes,
    indexed by ((va ^ va >> 16) >> 2) so code at the same offset in different pages spreads out. */
@@ -294,6 +296,7 @@ _Static_assert(offsetof(HvCpu, tlb) == HV_CPU_TLB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, slots_base) == HV_CPU_SLOTS, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, exit_x15_thunk) == HV_CPU_EXIT_X15, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_miss_thunk) == HV_CPU_RET_MISS, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, slot_info) == HV_CPU_SLOT_INFO, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_salt) == HV_CPU_RET_SALT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tcr_el1) == HV_CPU_TCR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, cntvoff) == HV_CPU_CNTVOFF, "HvCpu layout");

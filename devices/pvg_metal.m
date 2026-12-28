@@ -21,7 +21,6 @@
 #include <arpa/inet.h>
 #include <sys/utsname.h>
 #include <sys/sysctl.h>
-#include <mach/task_policy.h>
 
 /* 1080p shrunk onto a phone would make a normal pointer a few dots across; an iPad's screen needs less. */
 static int cursor_scale(void) {
@@ -5026,7 +5025,13 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         target.pixelFormat = MTLPixelFormatBGRA8Unorm;
         target.framebufferOnly = !(gpu_test || cp.on); /* the probe copies the drawable out */
         target.allowsNextDrawableTimeout = YES;
-        target.maximumDrawableCount = 3;
+        int drawables = 3;
+        { /* HV_PVG_DRAWABLES=2..6: how many drawables the layer keeps in flight. */
+            const char *dv = getenv("HV_PVG_DRAWABLES");
+            if (dv) { int v = atoi(dv); if (v >= 2 && v <= 6) drawables = v; }
+        }
+        target.maximumDrawableCount = drawables;
+        if (drawables != 3) fprintf(stderr, "hengevm: pvg-metal: maximumDrawableCount %d (HV_PVG_DRAWABLES)\n", drawables);
         { /* private CAMetalLayer knobs, opt-in only (power/latency trade-off) */
             const char *ll = getenv("HV_PVG_LAYER_LOWLATENCY");
             if (ll && atoi(ll) && [target respondsToSelector:sel_registerName("setLowLatency:")])
@@ -5536,21 +5541,6 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) return NULL;
-        { /* Tell the scheduler this is a foreground UI application (best effort). */
-            struct task_category_policy cat;
-            cat.role = TASK_FOREGROUND_APPLICATION;
-            kern_return_t kr = task_policy_set(mach_task_self(), TASK_CATEGORY_POLICY, (task_policy_t)&cat, TASK_CATEGORY_POLICY_COUNT);
-            kern_return_t qr = KERN_SUCCESS;
-            const char *qos = getenv("HV_PVG_TASK_QOS");
-            if (qos && atoi(qos)) { /* opt-in: raising the task's base QoS tier is more intrusive */
-                struct task_qos_policy qp;
-                qp.task_latency_qos_tier = LATENCY_QOS_TIER_0;
-                qp.task_throughput_qos_tier = THROUGHPUT_QOS_TIER_3;
-                qr = task_policy_set(mach_task_self(), TASK_BASE_QOS_POLICY, (task_policy_t)&qp, TASK_QOS_POLICY_COUNT);
-            }
-            fprintf(stderr, "hengevm: pvg-metal: task policy foreground=%d%s\n", kr, qos && atoi(qos) ? " + latency tier 0" : "");
-            (void)qr;
-        }
         { /* Let Metal compile more than one pipeline at a time (cold first-use compiles only). */
             SEL sm = sel_registerName("setShouldMaximizeConcurrentCompilation:");
             if ([dev respondsToSelector:sm] && !(getenv("HV_PVG_MAXCOMP") && atoi(getenv("HV_PVG_MAXCOMP")) == 0)) {

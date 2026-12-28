@@ -475,6 +475,7 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     }
     e->m->slot_xa[slot_index] = xa;
     e->m->slot_xpa[slot_index] = 0;
+    e->m->slot_info[slot_index] = (HvExitInfo){.flags = e->flags & 0x7fffffffu, .target = target};
     uint32_t to_exit = ~0u;
     if (check) {
         put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 15); /* ldr w15, [x28, #exit_req] */
@@ -512,11 +513,8 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
         e->site_direct = !check && !xa;
     }
     if (check) link_here(e, to_exit, p0);
-    put(e, 0x10000007u | 2u << 5); /* adr x7, data (+8 bytes: adr, b -> data) */
+    put_small(e, 7, slot_index);
     put_tramp(e, B_OP, TRAMP_CHAIN);
-    put(e, slot_index);
-    put(e, (uint32_t)target);
-    put(e, (uint32_t)(target >> 32));
     if (xa) {
         link_here(e, to_miss, p0);
         if (use_xjump()) put_xjump(e, target, 0); /* exit_req was checked above if it had to be */

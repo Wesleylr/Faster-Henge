@@ -303,6 +303,12 @@ enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHAS
 #define HV_REQ_IJC_RESET 2u      /* drop both halves of the branch cache (code changed) */
 #define HV_REQ_IJC_USER_RESET 4u /* drop only the user half of the branch cache (user-only multi-VA code change) */
 
+/* What a chainable exit goes to, kept once per slot (hv_chain_thunk reads it). */
+typedef struct HvExitInfo {
+    uint32_t flags, zero;
+    uint64_t target;
+} HvExitInfo;
+
 typedef struct HvMachine {
     int locks_initialized;
     HvRam ram[HV_MAX_RAM];
@@ -358,6 +364,7 @@ typedef struct HvMachine {
     HvStats stats;
     int chain;               /* block chaining and the indirect-branch cache are enabled */
     uint64_t *slots;         /* chainable exits' targets (0: not chained) */
+    HvExitInfo *slot_info;   /* each exit's flags and target, for its stub's thunk */
     HvJitMetadata slot_site; /* the B in each exit's stub that chaining rewrites to jump to the target */
     HvJitMetadata slot_stub; /* what that B goes to while it isn't chained */
     HvJitMetadata slot_cond; /* a conditional branch in a block's hot part that chaining may send straight to the target too */

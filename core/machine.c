@@ -307,6 +307,7 @@ static int init_rest(HvMachine *m) {
     m->stop_pc2 = ~0ull;
     m->chain = 1;
     m->slots = calloc(m->max_slots, sizeof *m->slots);
+    m->slot_info = calloc(m->max_slots, sizeof *m->slot_info);
     size_t metadata_entry = hv_jit_metadata_entry_bytes(m);
     m->slot_site.entries = calloc(m->max_slots, metadata_entry);
     m->slot_stub.entries = calloc(m->max_slots, metadata_entry);
@@ -314,7 +315,7 @@ static int init_rest(HvMachine *m) {
     m->slot_xa = calloc(m->max_slots, sizeof *m->slot_xa);
     m->slot_xpa = calloc(m->max_slots, sizeof *m->slot_xpa);
     m->slot_xnext = calloc(m->max_slots, sizeof *m->slot_xnext);
-    if (!m->slots || !m->slot_site.entries || !m->slot_stub.entries || !m->slot_cond.entries || !m->slot_xa || !m->slot_xpa || !m->slot_xnext) return -1;
+    if (!m->slots || !m->slot_info || !m->slot_site.entries || !m->slot_stub.entries || !m->slot_cond.entries || !m->slot_xa || !m->slot_xpa || !m->slot_xnext) return -1;
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
         HvPerCpu *p = &m->percpu[i];
         p->ijc = calloc(HV_IJC_TABLES * HV_IJC_TABLE_BYTES / 8, 8);
@@ -682,6 +683,7 @@ void hv_machine_free(HvMachine *m) {
         }
     }
     free(m->slots);
+    free(m->slot_info);
     free(m->slot_site.entries);
     free(m->slot_stub.entries);
     free(m->slot_cond.entries);
@@ -1058,6 +1060,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->ijc_thunk = (uint64_t)hv_ijc_thunk;
     cpu->xjump_thunk = (uint64_t)hv_xjump_thunk;
     cpu->slots_base = (uint64_t)(uintptr_t)m->slots;
+    cpu->slot_info = (uint64_t)(uintptr_t)m->slot_info;
     cpu->exit_x15_thunk = (uint64_t)hv_exit_x15;
     cpu->ret_miss_thunk = (uint64_t)hv_ret_miss_thunk;
     cpu->el = 1;
