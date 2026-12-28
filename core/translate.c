@@ -36,8 +36,8 @@
 _Static_assert(JIT_CHUNK_WORDS - 2 <= (1u << 18), "the out-of-line recheck's cbz must reach the hot part");
 
 enum { FIX_LDR, FIX_ADR };
-enum { TRAMP_HELPER, TRAMP_CHAIN, TRAMP_XJUMP, TRAMP_IJC, TRAMP_EXIT15, TRAMP_COUNT };
-#define TRAMP_WORDS (TRAMP_COUNT * 2) /* 10 words (40 bytes, 8-byte aligned) at start of each 1 MB chunk */
+enum { TRAMP_HELPER, TRAMP_CHAIN, TRAMP_XJUMP, TRAMP_IJC, TRAMP_EXIT15, TRAMP_RET, TRAMP_COUNT };
+#define TRAMP_WORDS (TRAMP_COUNT * 2) /* 12 words (48 bytes, 8-byte aligned) at start of each 1 MB chunk */
 
 typedef struct {
     uint32_t at, kind, idx;
@@ -287,6 +287,12 @@ static void put_lit(Emit *e, int reg, uint64_t value) {
     put(e, 0x58000000u | reg);
 }
 
+/* xR = value < 2^32 */
+static void put_small(Emit *e, int reg, uint32_t value) {
+    put(e, 0xd2800000u | ((value & 0xffffu) << 5) | (uint32_t)reg);
+    if (value >> 16) put(e, 0xf2a00000u | ((value >> 16) << 5) | (uint32_t)reg);
+}
+
 /* adr xR, <16-byte HvHelperInfo in the pool> */
 
 static void put_ool(Emit *e, Ool o) {
@@ -382,11 +388,8 @@ static void put_xjump(Emit *e, uint64_t target, int check) {
 
 /* Leave the block with pc = target. */
 static void put_exit(Emit *e, uint64_t target) {
-    put(e, STP_X(0, 1, 28, 0));
-    put_lit(e, 0, target);
-    put(e, STR_X(0, 28, HV_CPU_PC));
-    put(e, LDR_X(1, 28, HV_CPU_EXIT));
-    put(e, BR_X(1));
+    put_lit(e, 15, target);
+    put_tramp(e, B_OP, TRAMP_EXIT15);
 }
 
 /* A direct branch to target. Within the block's own 16 KB page the exit is
@@ -828,7 +831,13 @@ static void put_return(Emit *e) {
     if (!p0) cold_on(e);
     link_here(e, to_miss, p0);
     put(e, MOV_X(15, 30));
-    put_ijc_jump(e, 1);
+    if (e->no_ijc) {
+        put_ijc_jump(e, 1);
+    } else {
+        int shared_ijc = !(e->flags & HV_BLOCK_EL1) && hv_knob[HV_K_SHAREDIJC];
+        put_small(e, 7, (uint32_t)(e->flags & 0x7fffu) | (shared_ijc ? 1u << 15 : 0));
+        put_tramp(e, B_OP, TRAMP_RET);
+    }
     if (!p0) cold_off(e);
 }
 
@@ -842,11 +851,7 @@ static int hoist_check(Emit *e, uint64_t target, uint64_t pc) {
 }
 
 static void put_exit_to(Emit *e, uint64_t va) { /* to the dispatcher at va, guest x0/x1 kept */
-    put(e, STP_X(0, 1, 28, 0));
-    put_lit(e, 0, va);
-    put(e, STR_X(0, 28, HV_CPU_PC));
-    put(e, LDR_X(1, 28, HV_CPU_EXIT));
-    put(e, BR_X(1));
+    put_exit(e, va);
 }
 
 static void put_hoisted_check(Emit *e, uint32_t bare, uint64_t target, uint64_t pc) {
@@ -3489,7 +3494,7 @@ int hv_branch_retarget(uint32_t *w, int64_t off) {
     return 1;
 }
 
-/* Each CPU places code in its own 1 MB at a time, with a 10-word thunk trampoline table at the start. */
+/* Each CPU places code in its own 1 MB at a time, with a TRAMP_WORDS thunk trampoline table at the start. */
 static __thread struct {
     HvMachine *m;
     uint64_t instance_id, gen;
@@ -3515,6 +3520,7 @@ static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_
             LDR_X(15, 28, HV_CPU_XJUMP_THUNK),  BR_X(15),
             LDR_X(15, 28, HV_CPU_IJC_THUNK),    BR_X(15),
             LDR_X(6, 28, HV_CPU_EXIT_X15),      BR_X(6),
+            LDR_X(6, 28, HV_CPU_RET_MISS),      BR_X(6),
         };
         hv_jit_write(&m->jit, p, tramp, sizeof tramp);
         hv_jit_finish(&m->jit, p, TRAMP_WORDS);

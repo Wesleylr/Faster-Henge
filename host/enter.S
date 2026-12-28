@@ -48,6 +48,7 @@
     .globl _hv_ijc_thunk
     .globl _hv_xjump_thunk
     .globl _hv_exit_x15
+    .globl _hv_ret_miss_thunk
     .globl _hv_fp_enter
     .globl _hv_fp_leave
 
@@ -570,10 +571,11 @@ _hv_ijc_thunk:
     ldr x7, [x28, #CPU_SPILL3]
     ldr x15, [x6, #16]
     eor x15, x15, x7
-    cbnz x15, 1f
+    cbnz x15, Lijc_resolve
     ldr x6, [x6, #24]
     br x6
-1:  ldr x15, [x28, #CPU_SPILL2]
+Lijc_resolve:
+    ldr x15, [x28, #CPU_SPILL2]
     tbz w15, #15, 2f
     ldr x6, [x28, #CPU_IJC_SHARED_SALT]
     eor x6, x6, x7
@@ -633,6 +635,46 @@ _hv_exit_x15:
     str xzr, [x28, #CPU_MISS_SITE]
     ldr x1, [x28, #CPU_EXIT]
     br x1
+
+// hv_ret_miss_thunk: a return whose return-table lookup missed. x15 = the guest VA,
+// w7 = flags | (shared_ijc << 15). Looks the target up in the indirect-branch cache
+// (shared/private salt as put_ijc_jump), resolves it on a miss, or leaves for the
+// dispatcher with x15 = the VA. Only x6, x7 and x15 are touched on a hit.
+_hv_ret_miss_thunk:
+    ldr w6, [x28, #CPU_EXIT_REQ]
+    cbnz w6, _hv_exit_x15
+    str w7, [x28, #CPU_SPILL2]
+    tbz w7, #15, 1f
+    lsr x6, x15, #31
+    sub x6, x6, #3
+    lsr x6, x6, #1
+    cbnz x6, 1f
+    ldr x6, [x28, #CPU_IJC_SHARED_SALT]
+    b 2f
+1:  and w6, w7, #1
+    add x6, x28, x6, lsl #3
+    ldr x6, [x6, #CPU_IJC_SALT]
+2:  eor x15, x15, x6              // the tag
+    str x15, [x28, #CPU_SPILL3]
+    eor x6, x15, x15, lsr #16
+    eor x6, x6, x15, lsr #46
+    ubfx x6, x6, #2, #(IJC_BITS - 1)
+    and w7, w7, #15
+    add x7, x28, x7, lsl #3
+    ldr x7, [x7, #CPU_IJC_TAB]
+    add x6, x7, x6, lsl #5        // the set: two entries
+    ldr x7, [x6]
+    eor x7, x7, x15
+    cbnz x7, 3f
+    ldr x6, [x6, #8]
+    br x6
+3:  ldr x7, [x6, #16]
+    eor x7, x7, x15
+    cbnz x7, 4f
+    ldr x6, [x6, #24]
+    br x6
+4:  ldr x7, [x28, #CPU_SPILL3]
+    b Lijc_resolve
 
 // hv_xjump_thunk: a direct branch to another page that is not chained, looked
 // up in the indirect-branch cache here instead of in the block (one copy of the
