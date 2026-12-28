@@ -103,6 +103,16 @@ shared-event signal is sent from the completion handler of the last guest
 command buffer committed before it, not from an extra empty command buffer on
 the GPU queue.
 
+Private guest textures are recycled: a freed `MTLTexture` whose descriptor
+matches a new texture request is reused (bounded by bytes and entries), since
+first use of a freshly allocated one made the command buffer wait 20-840 ms in
+Metal's scheduler on an iPad while a separate probe queue ran in under a
+millisecond. Textures with live views are not recycled. The periodic statistics
+line reports commit-to-scheduled latency for all command buffers, for those that
+created objects, those that created none, and those that allocated a new
+texture, along with pool hits. `HV_PVG_VBLANK` is off by default: event 8 is
+the macOS 27 display driver's disconnect, not a refresh.
+
 ## The trackpad
 
 The device's screen is the Mac's trackpad. It is presented to the guest as a

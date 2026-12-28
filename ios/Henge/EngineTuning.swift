@@ -19,9 +19,9 @@ enum EngineTuning {
         "HV_FLUSH": "2",       // disk flush: F_BARRIERFSYNC, ordered but without a full fsync
         "HV_SYNC_WAIT": "2",   // park long inter-CPU waits only under serious/critical host heat pressure
         // On for devices: an iPad measured 11% more frames with accesses grouped (one TLB check for several on one
-        // base register) and far fewer display freezes with the refresh event (issue #164). The Mac tool leaves both off.
+        // base register, issue #164). The Mac tool leaves it off. HV_PVG_VBLANK stays off: event 8 is the display
+        // driver's disconnect in macOS 27 (PR #165/#190), not a refresh.
         "HV_GROUPS": "1",
-        "HV_PVG_VBLANK": "1",
         // Keep nested dyld shared-region TLB entries across process switches (PR #157).
         "HV_SHARED_KEEP": "1",
         // Share EL0 indirect-branch cache slots across processes with identical shared-region L2 tables.
