@@ -251,6 +251,7 @@ typedef struct {
     uint32_t task, nres, nbuf;
     uint32_t draws, computes, blits, passes, rt_w, rt_h;
     uint32_t new_surf, remaps, compiled, hit, new_obj;
+    uint16_t nb_buf, nb_tex, nb_map, nb_fn, nb_pipe, nb_heap, nb_other;
 } HvCbStats;
 
 /* One encoded command buffer (or ordering fence) waiting for a GPU-queue slot.
@@ -327,6 +328,7 @@ typedef struct {
     BOOL present_cpuwait;
     _Atomic uint64_t present_wait_ns;
     _Atomic uint32_t present_wait_n, present_wait_superseded;
+    _Atomic uint32_t obj_created[32]; /* first-seen guest objects by type, for stall diagnosis */
     double last_swap_t;
     /* Work the GPU has not finished. Stamps are given back in the order they came: the
        GPU's completion handlers run in the order of commit. */
@@ -2740,6 +2742,7 @@ static void hv_defer_release(id first, id second) {
             o = nil;
             HvObject *again = [HvObject new];
             objects_created++;
+            atomic_fetch_add(&obj_created[e[0] & 31], 1);
             memcpy(again->entry, e, 12);
             again->retries = tries;
             [objs setObject:again forRef:ref];
@@ -2763,6 +2766,7 @@ static void hv_defer_release(id first, id second) {
     }
     o = [HvObject new];
     objects_created++;
+    atomic_fetch_add(&obj_created[e[0] & 31], 1);
     memcpy(o->entry, e, 12);
     [objs setObject:o forRef:ref];
     uint32_t type = e[0] & 0xff, size = e[0] >> 8;
@@ -4044,11 +4048,12 @@ typedef struct {
                     double startwait_ms = done.GPUStartTime > 0 ? (done.GPUStartTime - t_commit) * 1e3 : -1;
                     double tail_ms = done.GPUEndTime > 0 ? (now_s - done.GPUEndTime) * 1e3 : -1;
                     if (wall_ms >= self->stall_ms || gpu_ms >= self->stall_ms)
-                        pvg_stall_log("pvg-gpu seq=%llu submit=%llu ch=%u stamp=%u wall=%.1fms gpu=%.1fms inflight=%d commit=%.2fms pend=%.1fms startwait=%.1fms sched=%.1fms tail=%.1fms depth_now=%d idle=%.1fms task=%u nres=%u nbuf=%u draws=%u cmp=%u blits=%u passes=%u rt=%ux%u newSurf=%u compiled=%u hit=%u newObj=%u",
+                        pvg_stall_log("pvg-gpu seq=%llu submit=%llu ch=%u stamp=%u wall=%.1fms gpu=%.1fms inflight=%d commit=%.2fms pend=%.1fms startwait=%.1fms sched=%.1fms tail=%.1fms depth_now=%d idle=%.1fms task=%u nres=%u nbuf=%u draws=%u cmp=%u blits=%u passes=%u rt=%ux%u newSurf=%u compiled=%u hit=%u newObj=%u(b%u t%u m%u f%u p%u h%u o%u)",
                                       (unsigned long long)seq, (unsigned long long)cs.submit_seq, ch, stamp, wall_ms, gpu_ms, qdepth,
                                       commit_ms, pend_ms, startwait_ms, sched_ms, tail_ms, depth_now, idle_ms,
                                       cs.task, cs.nres, cs.nbuf, cs.draws, cs.computes, cs.blits, cs.passes,
-                                      cs.rt_w, cs.rt_h, cs.new_surf, cs.compiled, cs.hit, cs.new_obj);
+                                      cs.rt_w, cs.rt_h, cs.new_surf, cs.compiled, cs.hit, cs.new_obj,
+                                      cs.nb_buf, cs.nb_tex, cs.nb_map, cs.nb_fn, cs.nb_pipe, cs.nb_heap, cs.nb_other);
                 }
                 /* IOSurface pixels must be in guest memory before this command's stamp is returned. */
                 for (NSArray *pair in surface_readback) readback_iosurface(pair[0], [pair[1] unsignedLongLongValue]);
@@ -4153,6 +4158,8 @@ typedef struct {
     if (tracing) fprintf(stderr, "trace: t=%.3f exec task %u, %u resources, %u buffers\n", now_seconds(), task, nres, nbuf);
     uint64_t draws0 = draws, surf0 = surfaces_created, remaps0 = remaps, objects0 = objects_created;
     uint64_t comp0 = atomic_load(&pipes_compiled), hit0 = atomic_load(&pipes_hit);
+    uint32_t obj_by0[32];
+    if (stall_ms > 0) for (int k = 0; k < 32; k++) obj_by0[k] = atomic_load(&obj_created[k]);
     BOOL prof = stall_ms > 0;
     BOOL detail = prof && detail_timing; /* per-resource/per-tag timers: HV_PVG_DETAIL=1 */
     if (prof) {
@@ -4453,6 +4460,22 @@ typedef struct {
         cs.compiled = (uint32_t)(atomic_load(&pipes_compiled) - comp0);
         cs.hit = (uint32_t)(atomic_load(&pipes_hit) - hit0);
         cs.new_obj = (uint32_t)(objects_created - objects0);
+        uint16_t nb_buf = 0, nb_tex = 0, nb_map = 0, nb_fn = 0, nb_pipe = 0, nb_heap = 0, nb_other = 0;
+        for (int k = 0; k < 32; k++) {
+            uint32_t d = atomic_load(&obj_created[k]) - obj_by0[k];
+            if (!d) continue;
+            switch (k) {
+            case OBJ_BUFFER: case 19: case 14: nb_buf += (uint16_t)MIN(d, 65535u); break;
+            case OBJ_TEXTURE: case 3: case OBJ_LINEAR_TEXTURE: case 9: case 12: nb_tex += (uint16_t)MIN(d, 65535u); break;
+            case OBJ_MAPPED_TEXTURE: nb_map += (uint16_t)MIN(d, 65535u); break;
+            case OBJ_FUNCTION: nb_fn += (uint16_t)MIN(d, 65535u); break;
+            case OBJ_SERIALIZED: nb_pipe += (uint16_t)MIN(d, 65535u); break;
+            case 13: nb_heap += (uint16_t)MIN(d, 65535u); break;
+            default: nb_other += (uint16_t)MIN(d, 65535u); break;
+            }
+        }
+        cs.nb_buf = nb_buf, cs.nb_tex = nb_tex, cs.nb_map = nb_map, cs.nb_fn = nb_fn;
+        cs.nb_pipe = nb_pipe, cs.nb_heap = nb_heap, cs.nb_other = nb_other;
         pending_cb_stats = cs;
     }
     double t1 = now_seconds();
