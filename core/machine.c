@@ -527,6 +527,10 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
             int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
             mm->stats.sync_phase[on ? __atomic_load_n(&t->phase, __ATOMIC_RELAXED) % 5 : 5]++;
         }
+        /* A long acknowledgement wait should not keep burning a host core, even
+           without thermal pressure: sleep in bounded slices (the halt-poll rule)
+           so the CPU being waited on (or the host's UI) gets the core instead. */
+        if (probed && mode == 2) sleep = 1;
         if (!__atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST)) break; /* parked: it does the work before it runs again */
         if (self) hv_cpu_process_requests(self);
         if (sleep && spins >= 64) {

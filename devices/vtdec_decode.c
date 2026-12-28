@@ -14,6 +14,14 @@
 #include <string.h>
 #include <sys/time.h>
 
+static void (*g_wait_hook)(void *);
+static void *g_wait_opaque;
+
+void hv_vtdec_decode_set_wait_hook(void (*hook)(void *), void *opaque) {
+    g_wait_hook = hook;
+    g_wait_opaque = opaque;
+}
+
 /* The parameter sets kept for a stream: H.264's SPS and PPS, HEVC's VPS, SPS and PPS. */
 enum { PS_SPS, PS_PPS, PS_VPS, PS_MAX, PS_BYTES = 1024 };
 
@@ -658,7 +666,29 @@ int hv_vtdec_decode_frame_native(HvVtdecDecode *d, int slot, int codec, const ui
         struct timespec until = {tv.tv_sec + 5, (long)tv.tv_usec * 1000};
         pthread_mutex_lock(&w.mu);
         while (!w.done) {
-            if (pthread_cond_timedwait(&w.cv, &w.mu, &until) == ETIMEDOUT) break;
+            if (!g_wait_hook) {
+                if (pthread_cond_timedwait(&w.cv, &w.mu, &until) == ETIMEDOUT) break;
+                continue;
+            }
+            /* A vCPU waiting on the hardware decoder for tens of milliseconds must still
+               acknowledge other CPUs' TLBIs: poll them about once a millisecond. */
+            struct timespec now, slice;
+            clock_gettime(CLOCK_REALTIME, &now);
+            if (now.tv_sec > until.tv_sec || (now.tv_sec == until.tv_sec && now.tv_nsec >= until.tv_nsec)) break;
+            slice = now;
+            slice.tv_nsec += 1000000;
+            if (slice.tv_nsec >= 1000000000) {
+                slice.tv_sec++;
+                slice.tv_nsec -= 1000000000;
+            }
+            if (slice.tv_sec > until.tv_sec || (slice.tv_sec == until.tv_sec && slice.tv_nsec > until.tv_nsec))
+                slice = until;
+            int rc = pthread_cond_timedwait(&w.cv, &w.mu, &slice);
+            if (rc == ETIMEDOUT && !w.done) {
+                pthread_mutex_unlock(&w.mu);
+                g_wait_hook(g_wait_opaque);
+                pthread_mutex_lock(&w.mu);
+            }
         }
         int done = w.done;
         OSStatus status = w.status;

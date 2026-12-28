@@ -1,6 +1,7 @@
 #ifndef HENGEVM_PCIE_H
 #define HENGEVM_PCIE_H
 
+#include <pthread.h>
 #include <stdint.h>
 
 #include "gicv3.h"
@@ -20,6 +21,8 @@ typedef struct HvPciDev {
     uint64_t bar_size[6];     /* 0: no BAR; a 64-bit BAR's size sits in its low half */
     uint8_t bar64[6];
     int intx;                 /* current INTA level */
+    int self_locked;          /* this device's BAR callbacks are not run under dev_mu */
+    pthread_mutex_t *lock;    /* device-owned lock the window holds around bar_read/bar_write (when self_locked) */
     void *opaque;
     uint64_t (*bar_read)(struct HvPciDev *d, int bar, uint64_t off, unsigned size);
     void (*bar_write)(struct HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned size);
@@ -28,6 +31,7 @@ typedef struct HvPciDev {
 typedef struct HvPcie {
     HvMachine *m;
     HvGic *gic;
+    pthread_mutex_t mu;       /* config space, BAR map and INTx accounting; recursive */
     int intx_base;            /* INTID of INTx line 0 */
     int line_count[HV_PCI_SLOTS];
     HvPciDev *dev[HV_PCI_SLOTS];

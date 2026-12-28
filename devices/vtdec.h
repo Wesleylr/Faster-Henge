@@ -2,6 +2,7 @@
 #define HENGEVM_VTDEC_H
 
 #include <stdint.h>
+#include <pthread.h>
 #include <CoreVideo/CVPixelBuffer.h>
 
 #include "pcie.h"
@@ -164,6 +165,7 @@ typedef struct HvVtdecLent {
 
 typedef struct HvVtdec {
     HvVirtio vio;
+    pthread_mutex_t mu; /* self-locked: VideoToolbox decode must not hold the global device lock */
     int log;
     int trace;      /* HV_VTDEC_TRACE: the log uncapped, with payloads and queue states */
     uint32_t reads, writes, notifies, logged;

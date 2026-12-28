@@ -32,6 +32,10 @@ typedef struct HvVtdecDecode HvVtdecDecode;
 HvVtdecDecode *hv_vtdec_decode_new(void);
 void hv_vtdec_decode_free(HvVtdecDecode *d);
 
+/* Called about once a millisecond while a decode is waiting for VideoToolbox; lets a
+   guest's vCPU thread service pending cross-CPU requests (TLBIs) in the meantime. */
+void hv_vtdec_decode_set_wait_hook(void (*hook)(void *), void *opaque);
+
 /* One guest session's decoder per slot: two guest sessions of one codec never share a decoder
    — the reference frames of one are the other's to lose, and a stream's parameter sets are not
    the other's (before, one decoder for each codec let two sessions take turns rebuilding it:

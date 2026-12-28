@@ -622,6 +622,13 @@ static int env_on(const char *name) {
     return v && strcmp(v, "0") != 0;
 }
 
+/* While a vCPU waits on VideoToolbox, still acknowledge other CPUs' TLBIs: this device
+   no longer holds the global device lock, but a long helper must not delay them either. */
+static void vtdec_service_requests(void *opaque) {
+    (void)opaque;
+    if (hv_self) hv_cpu_process_requests(hv_self);
+}
+
 HvVtdec *hv_vtdec_create(HvMachine *m, HvPcie *bus) {
     HvVtdec *d = calloc(1, sizeof *d);
     if (!d) return NULL;
@@ -632,6 +639,17 @@ HvVtdec *hv_vtdec_create(HvMachine *m, HvPcie *bus) {
     /* Virtio device type 0 (unused by the spec): Apple's transport matches the PCI ID alone,
        as its virtio-blk (106b:1a00) and virtio-USB (106b:1a01) do. Video class 0x040000. */
     hv_virtio_init(&d->vio, m, 0, 0x040000, nq, features);
+    /* This device's MMIO is self-locked by d->mu: decoding waits for VideoToolbox
+       for tens of milliseconds and must not block the global device lock or the tick. */
+    {
+        pthread_mutexattr_t ma;
+        pthread_mutexattr_init(&ma);
+        pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&d->mu, &ma);
+        pthread_mutexattr_destroy(&ma);
+        d->vio.pci.self_locked = 1;
+        d->vio.pci.lock = &d->mu;
+    }
     d->vio.pci.config[0] = 0x6b, d->vio.pci.config[1] = 0x10; /* vendor Apple */
     d->vio.pci.config[2] = 0x03, d->vio.pci.config[3] = 0x1a; /* device 0x1a03 */
     d->vio.pci.config[0x2c] = 0x6b, d->vio.pci.config[0x2d] = 0x10;
@@ -667,10 +685,13 @@ HvVtdec *hv_vtdec_create(HvMachine *m, HvPcie *bus) {
         if (tv && strcmp(tv, "0") == 0) d->tiles_on = 0;
     }
     d->decode = hv_vtdec_decode_new();
+    hv_vtdec_decode_set_wait_hook(vtdec_service_requests, NULL);
     d->trace = env_on("HV_VTDEC_TRACE");
     d->log = d->trace || env_on("HV_VTDEC_LOG") || (m && m->log >= 2);
     int slot = hv_pcie_attach(bus, &d->vio.pci);
     if (slot < 0) {
+        hv_vtdec_decode_free((HvVtdecDecode *)d->decode);
+        pthread_mutex_destroy(&d->mu);
         free(d);
         return NULL;
     }
@@ -710,5 +731,6 @@ void hv_vtdec_destroy(HvVtdec *d) {
         free(d->sessions[i].later);
     }
     hv_vtdec_decode_free((HvVtdecDecode *)d->decode);
+    pthread_mutex_destroy(&d->mu);
     free(d);
 }

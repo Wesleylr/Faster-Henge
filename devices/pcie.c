@@ -22,6 +22,8 @@ void hv_pci_init(HvPciDev *d, uint16_t vendor, uint16_t device, uint32_t class_r
                  uint16_t sub_id) {
     memset(d->config, 0, sizeof d->config);
     memset(d->wmask, 0, sizeof d->wmask);
+    d->self_locked = 0;
+    d->lock = NULL;
     put16(d->config + 0x00, vendor);
     put16(d->config + 0x02, device);
     put32(d->config + 0x08, class_rev);
@@ -54,11 +56,15 @@ static void update_line(HvPcie *p, int line) {
 
 void hv_pci_set_intx(HvPciDev *d, int level) {
     HvPcie *p = d->bus;
+    if (p) pthread_mutex_lock(&p->mu);
     uint16_t cmd = get16(d->config + PCI_COMMAND);
     int eff = level && !(cmd & CMD_INTX_DISABLE);
     uint16_t status = get16(d->config + PCI_STATUS);
     put16(d->config + PCI_STATUS, level ? status | STATUS_INTX : status & ~STATUS_INTX);
-    if (eff == d->intx) return;
+    if (eff == d->intx) {
+        if (p) pthread_mutex_unlock(&p->mu);
+        return;
+    }
     d->intx = eff;
     /* Apple's pcie,vmapple1 has no interrupt-map: the kernel takes slot s's INTx
        as interrupt-base + s (QEMU's gpex would swizzle to s % 4; the two agree
@@ -66,25 +72,35 @@ void hv_pci_set_intx(HvPciDev *d, int level) {
     int line = d->slot;
     p->line_count[line] += eff ? 1 : -1;
     update_line(p, line);
+    pthread_mutex_unlock(&p->mu);
 }
 
 static uint64_t ecam_read(void *opaque, uint64_t off, unsigned size) {
     HvPcie *p = opaque;
+    pthread_mutex_lock(&p->mu);
     uint32_t bus = (uint32_t)(off >> 20), slot = (off >> 15) & 31, fn = (off >> 12) & 7, reg = off & 0xfff;
     HvPciDev *d = bus == 0 && fn == 0 ? p->dev[slot] : NULL;
-    if (!d) return size == 8 ? ~0ull : (1ull << (size * 8)) - 1;
+    if (!d) {
+        pthread_mutex_unlock(&p->mu);
+        return size == 8 ? ~0ull : (1ull << (size * 8)) - 1;
+    }
     uint64_t v = 0;
     memcpy(&v, d->config + reg, size > 4096 - reg ? 4096 - reg : size);
     if (getenv("HV_PCI_LOG") && slot == (uint32_t)atoi(getenv("HV_PCI_LOG"))) /* debugging: one slot's config space */
         fprintf(stderr, "pci %u: read %03x (%u) = %llx\n", slot, reg, size, (unsigned long long)v);
+    pthread_mutex_unlock(&p->mu);
     return v;
 }
 
 static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvPcie *p = opaque;
+    pthread_mutex_lock(&p->mu);
     uint32_t bus = (uint32_t)(off >> 20), slot = (off >> 15) & 31, fn = (off >> 12) & 7, reg = off & 0xfff;
     HvPciDev *d = bus == 0 && fn == 0 ? p->dev[slot] : NULL;
-    if (!d) return;
+    if (!d) {
+        pthread_mutex_unlock(&p->mu);
+        return;
+    }
     uint16_t old_cmd = get16(d->config + PCI_COMMAND);
     for (unsigned i = 0; i < size && reg + i < 256; i++) {
         uint8_t w = d->wmask[reg + i], b = (uint8_t)(v >> (i * 8));
@@ -94,6 +110,7 @@ static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
         int level = (get16(d->config + PCI_STATUS) & STATUS_INTX) != 0;
         hv_pci_set_intx(d, level);
     }
+    pthread_mutex_unlock(&p->mu);
 }
 
 /* The MMIO window: find the BAR that claims the address. */
@@ -118,21 +135,31 @@ static uint64_t window_read(void *opaque, uint64_t off, unsigned size) {
     HvPcie *p = opaque;
     int bar;
     uint64_t boff;
+    pthread_mutex_lock(&p->mu);
     HvPciDev *d = bar_lookup(p, p->mmio_base + off, &bar, &boff);
+    pthread_mutex_unlock(&p->mu);
     if (!d || !d->bar_read) return ~0ull;
-    hv_dev_note_holder(p->m, p->slot_name[d->slot]);
-    return d->bar_read(d, bar, boff, size);
+    if (d->lock) pthread_mutex_lock(d->lock);
+    else if (!d->self_locked) hv_dev_lock_named(p->m, p->slot_name[d->slot]);
+    uint64_t v = d->bar_read(d, bar, boff, size);
+    if (d->lock) pthread_mutex_unlock(d->lock);
+    else if (!d->self_locked) hv_dev_unlock(p->m);
+    return v;
 }
 
 static void window_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvPcie *p = opaque;
     int bar;
     uint64_t boff;
+    pthread_mutex_lock(&p->mu);
     HvPciDev *d = bar_lookup(p, p->mmio_base + off, &bar, &boff);
-    if (d && d->bar_write) {
-        hv_dev_note_holder(p->m, p->slot_name[d->slot]);
-        d->bar_write(d, bar, boff, v, size);
-    }
+    pthread_mutex_unlock(&p->mu);
+    if (!d || !d->bar_write) return;
+    if (d->lock) pthread_mutex_lock(d->lock);
+    else if (!d->self_locked) hv_dev_lock_named(p->m, p->slot_name[d->slot]);
+    d->bar_write(d, bar, boff, v, size);
+    if (d->lock) pthread_mutex_unlock(d->lock);
+    else if (!d->self_locked) hv_dev_unlock(p->m);
 }
 
 int hv_pcie_attach(HvPcie *p, HvPciDev *d) {
@@ -151,6 +178,12 @@ int hv_pcie_attach(HvPcie *p, HvPciDev *d) {
 HvPcie *hv_pcie_create(HvMachine *m, HvGic *gic, uint64_t ecam_pa, uint64_t ecam_size, uint64_t mmio_pa,
                        uint64_t mmio_size, int intx_intid) {
     HvPcie *p = calloc(1, sizeof *p);
+    if (!p) return NULL;
+    pthread_mutexattr_t ma;
+    pthread_mutexattr_init(&ma);
+    pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&p->mu, &ma);
+    pthread_mutexattr_destroy(&ma);
     p->m = m;
     p->gic = gic;
     p->intx_base = intx_intid;
@@ -160,5 +193,7 @@ HvPcie *hv_pcie_create(HvMachine *m, HvGic *gic, uint64_t ecam_pa, uint64_t ecam
     hv_pcie_attach(p, &p->bridge);
     hv_machine_add_mmio(m, ecam_pa, ecam_size, p, ecam_read, ecam_write, "pcie-ecam");
     hv_machine_add_mmio(m, mmio_pa, mmio_size, p, window_read, window_write, "pcie-mmio");
+    /* The window takes dev_mu per device (or the device's own lock), before calling its BAR callbacks. */
+    m->mmio[m->nmmio - 1].self_locked = 1;
     return p;
 }
