@@ -274,6 +274,17 @@ typedef struct {
 @implementation HvCommitItem
 @end
 
+/* A swap fence waiting for the GPU command buffers committed before it to complete.
+   Signalled from their completion handlers, so no empty signalling CB goes on the queue. */
+@interface HvFenceRecord : NSObject {
+@public
+    uint64_t upto_cb, value;
+    HvStampGate *gate;
+}
+@end
+@implementation HvFenceRecord
+@end
+
 @class HvContext;
 
 @interface HvReplay : NSObject {
@@ -357,6 +368,10 @@ typedef struct {
        drawing that came before the swap. */
     _Atomic uint64_t submit_seq;
     id<MTLSharedEvent> gpu_event;
+    _Atomic uint64_t guest_cb_seq; /* guest-queue CBs committed (present CBs use cb_seq only for logging) */
+    _Atomic uint64_t cb_done_seq; /* highest committed-CB sequence whose completion handler ran */
+    os_unfair_lock fence_lock;
+    NSMutableArray<HvFenceRecord *> *fence_waits;
     _Atomic int stopping;
     dispatch_group_t completions;
     id<MTLCommandBuffer> last_cb;
@@ -488,6 +503,7 @@ typedef struct {
 - (void)drainPendingCommits;
 - (void)waitForPendingCommits;
 - (void)gateDone:(HvStampGate *)gate;
+- (void)fireFencesUpTo:(uint64_t)done;
 - (void)registerGate:(HvStampGate *)gate ready:(BOOL)readyNow;
 - (void)drainStamps;
 - (void)screenChanged;
@@ -3884,6 +3900,29 @@ typedef struct {
     [self drainStamps];
 }
 
+/* Swap fences wait for the GPU command buffers committed before them. Fired from a CB's
+   completion handler on the Metal thread, so the shared event is set without a GPU round trip. */
+- (void)fireFencesUpTo:(uint64_t)done {
+    NSMutableArray<HvFenceRecord *> *fire = nil;
+    os_unfair_lock_lock(&fence_lock);
+    for (NSUInteger i = 0; i < fence_waits.count; ) {
+        HvFenceRecord *f = fence_waits[i];
+        if (f->upto_cb <= done) {
+            if (!fire) fire = [NSMutableArray new];
+            [fire addObject:f];
+            [fence_waits removeObjectAtIndex:i];
+        } else {
+            i++;
+        }
+    }
+    os_unfair_lock_unlock(&fence_lock);
+    for (HvFenceRecord *f in fire) {
+        if (f->value && gpu_event) [gpu_event setSignaledValue:f->value];
+        if (f->gate) [self gateDone:f->gate];
+        if (completions) dispatch_group_leave(completions);
+    }
+}
+
 /* ready: the command never had GPU work of its own (a stamp behind an empty queue), so it
    only waits for earlier list entries. */
 - (void)registerGate:(HvStampGate *)g ready:(BOOL)readyNow {
@@ -3898,6 +3937,7 @@ typedef struct {
 - (void)startCommitQueue {
     if (commit_queue) return;
     commit_lock = OS_UNFAIR_LOCK_INIT;
+    fence_lock = OS_UNFAIR_LOCK_INIT;
     if (!pending_commits) pending_commits = [NSMutableArray new];
     pending_head = 0;
     if (!pending_wake) pending_wake = dispatch_semaphore_create(0);
@@ -3945,7 +3985,7 @@ typedef struct {
     for (;;) {
         HvCommitItem *it = nil;
         int qdepth = 0;
-        BOOL noGpu = NO, fenceOnly = NO;
+        BOOL noGpu = NO, fenceOnly = NO, fence = NO;
         os_unfair_lock_lock(&commit_lock);
         if (pending_head >= pending_commits.count) {
             if (pending_head) { [pending_commits removeAllObjects]; pending_head = 0; }
@@ -3956,8 +3996,8 @@ typedef struct {
         if (head->fenceOnly) {
             if (atomic_load(&inflight) != 0) { os_unfair_lock_unlock(&commit_lock); break; }
             fenceOnly = YES;
-        } else if (head->cb == nil && head->signalEvent && atomic_load(&inflight) == 0) {
-            noGpu = YES;
+        } else if (head->cb == nil && head->signalEvent) {
+            fence = YES; /* shared-event signal after all earlier CBs finish */
         } else if (head->cb == nil && !head->signalEvent) {
             noGpu = YES;
         } else {
@@ -3985,6 +4025,24 @@ typedef struct {
         dispatch_semaphore_signal(pending_wake);
         if (fenceOnly) {
             if (it->onDone) it->onDone();
+            continue;
+        }
+        if (fence) {
+            uint64_t upto = atomic_load(&guest_cb_seq);
+            if (upto <= atomic_load(&cb_done_seq) || atomic_load(&inflight) == 0) {
+                if (it->signalEvent && it->submitSeq && gpu_event) [gpu_event setSignaledValue:it->submitSeq];
+                if (it->gate) [self gateDone:it->gate];
+                if (completions) dispatch_group_leave(completions);
+            } else {
+                HvFenceRecord *f = [HvFenceRecord new];
+                f->upto_cb = upto, f->value = it->submitSeq, f->gate = it->gate;
+                os_unfair_lock_lock(&fence_lock);
+                if (!fence_waits) fence_waits = [NSMutableArray new];
+                [fence_waits addObject:f];
+                BOOL ready = f->upto_cb <= atomic_load(&cb_done_seq) || atomic_load(&inflight) == 0;
+                os_unfair_lock_unlock(&fence_lock);
+                if (ready) [self fireFencesUpTo:atomic_load(&cb_done_seq)];
+            }
             continue;
         }
         if (noGpu) {
@@ -4018,6 +4076,7 @@ typedef struct {
         }
         __block double commit_ms = 0, sched_ms = -1;
         __block uint64_t seq = 0;
+        uint64_t gseq = atomic_fetch_add(&guest_cb_seq, 1) + 1;
         uint32_t ch = it->channel, stamp = it->stamp;
         HvStampGate *gate = it->gate;
         HvCbStats cs = it->cs;
@@ -4031,6 +4090,11 @@ typedef struct {
         }
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
             int depth_now = atomic_fetch_sub(&self->inflight, 1) - 1;
+            if (gseq) {
+                uint64_t prev = atomic_load(&self->cb_done_seq);
+                while (gseq > prev && !atomic_compare_exchange_weak(&self->cb_done_seq, &prev, gseq)) {}
+                [self fireFencesUpTo:atomic_load(&self->cb_done_seq)];
+            }
             if (self->inflight_wake) dispatch_semaphore_signal(self->inflight_wake);
             dispatch_async(self->commit_queue, ^{
                 if (done.error) {

@@ -98,7 +98,10 @@ set (`HV_PVG_DETAIL=0` turns it off). The presenter normally waits for the
 swap's shared-event value on the CPU rather than parking an event-wait command
 buffer on the GPU queue (`HV_PVG_PRESENT_CPUWAIT=0` restores the GPU wait).
 The guest command queue allows 256 outstanding command buffers so the commit
-FIFO plus in-flight limit cannot block the worker in `commandBuffer`.
+FIFO plus in-flight limit cannot block the worker in `commandBuffer`. A swap's
+shared-event signal is sent from the completion handler of the last guest
+command buffer committed before it, not from an extra empty command buffer on
+the GPU queue.
 
 ## The trackpad
 
