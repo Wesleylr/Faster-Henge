@@ -273,6 +273,8 @@ int main(void) { @autoreleasepool {
         assert(peak <= 3);
         dispatch_group_wait(cr->completions, DISPATCH_TIME_FOREVER);
         assert(atomic_load(&cr->inflight) == 0 && cr->stamp_gates.count == 0);
+        assert(atomic_load(&cr->inflight_peak) <= 3 && atomic_load(&cr->inflight_peak) >= 1);
+        assert(atomic_load(&cr->pending_peak) >= 1);
 
         /* 4. A command with no GPU work takes no in-flight slot and commits no command
               buffer; a swap still gets its event-signalling fence while work is in flight. */

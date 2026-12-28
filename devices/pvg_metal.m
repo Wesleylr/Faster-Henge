@@ -204,6 +204,25 @@ typedef struct {
     uint32_t new_surf, remaps, compiled, hit, new_obj;
 } HvCbStats;
 
+/* One encoded command buffer (or ordering fence) waiting for a GPU-queue slot.
+   The worker encodes and appends in guest submit order; a serial commit queue
+   commits items in the same order while inflight remains within the limit, so
+   the worker never blocks on GPU completions. */
+@interface HvCommitItem : NSObject {
+@public
+    id<MTLCommandBuffer> cb;
+    HvStampGate *gate;
+    HvCbStats cs;
+    uint32_t channel, stamp;
+    BOOL complete, signalEvent, fenceOnly;
+    uint64_t submitSeq;
+    uint64_t enqueued_ns;
+    void (^onDone)(void);
+}
+@end
+@implementation HvCommitItem
+@end
+
 @class HvContext;
 
 @interface HvReplay : NSObject {
@@ -256,6 +275,17 @@ typedef struct {
     _Atomic int inflight;
     _Atomic int inflight_limit; /* HV_PVG_MAX_INFLIGHT: most guest command buffers in flight at once */
     dispatch_semaphore_t inflight_wake;
+    /* Decoupled encode/commit queue. The worker appends HvCommitItem in guest order;
+       commit_queue drains it while inflight stays under inflight_limit.  The worker
+       waits only when this bounded queue itself is full, never for GPU completion. */
+    os_unfair_lock commit_lock;
+    NSMutableArray *pending_commits;
+    NSUInteger pending_head;
+    int pending_max;
+    dispatch_queue_t commit_queue;
+    dispatch_semaphore_t pending_wake;
+    _Atomic int pending_count, pending_peak, inflight_peak, commit_busy;
+    _Atomic uint64_t pending_waits;
     /* Stamps in commit order, and the lock protecting the list and its ready prefix. */
     os_unfair_lock stamp_lock;
     NSMutableArray<HvStampGate *> *stamp_gates;
@@ -374,6 +404,10 @@ typedef struct {
 - (void)showOnLayer:(uint64_t)mapping waitSeq:(uint64_t)seq;
 - (void)waitForPipeline:(HvObject *)o;
 - (void)finishChannel:(uint32_t)ch stamp:(uint32_t)stamp seq:(uint64_t)seq signal:(BOOL)signalEvent;
+- (void)startCommitQueue;
+- (void)enqueueCommitItem:(HvCommitItem *)item;
+- (void)drainPendingCommits;
+- (void)waitForPendingCommits;
 - (void)gateDone:(HvStampGate *)gate;
 - (void)registerGate:(HvStampGate *)gate ready:(BOOL)readyNow;
 - (void)drainStamps;
@@ -3182,85 +3216,212 @@ typedef struct {
     if (readyNow) [self drainStamps];
 }
 
-/* Commits without waiting: the next batch can be encoded while the GPU does this one. */
+- (void)startCommitQueue {
+    if (commit_queue) return;
+    commit_lock = OS_UNFAIR_LOCK_INIT;
+    if (!pending_commits) pending_commits = [NSMutableArray new];
+    pending_head = 0;
+    if (!pending_wake) pending_wake = dispatch_semaphore_create(0);
+    if (!inflight_wake) inflight_wake = dispatch_semaphore_create(0);
+    if (pending_max <= 0) pending_max = 64;
+    commit_queue = dispatch_queue_create("hengevm.pvg.commit",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+}
+
+/* Append an already-encoded item to the commit FIFO. The worker only waits here when the
+   bounded encoded-backlog queue itself is full; it never waits for a GPU completion slot. */
+- (void)enqueueCommitItem:(HvCommitItem *)item {
+    [self startCommitQueue];
+    if (!item->fenceOnly && completions) dispatch_group_enter(completions);
+    double wait0 = stall_ms > 0 ? now_seconds() : 0;
+    int max = pending_max;
+    if (max > 0) {
+        while (!atomic_load(&stopping) && atomic_load(&pending_count) >= max) {
+            dispatch_semaphore_wait(pending_wake, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_MSEC));
+        }
+        if (wait0) {
+            double dt = (now_seconds() - wait0) * 1e3;
+            if (dt >= stall_ms) {
+                atomic_fetch_add(&pending_waits, 1);
+                pvg_stall_log("pvg-encode-wait %.1f ms ch=%u stamp=%u pending=%d limit=%d",
+                              dt, item->channel, item->stamp, atomic_load(&pending_count), max);
+            }
+        }
+    }
+    item->enqueued_ns = now_ns();
+    os_unfair_lock_lock(&commit_lock);
+    [pending_commits addObject:item];
+    int pc = atomic_fetch_add(&pending_count, 1) + 1;
+    int peak = atomic_load(&pending_peak);
+    while (pc > peak && !atomic_compare_exchange_weak(&pending_peak, &peak, pc)) {}
+    os_unfair_lock_unlock(&commit_lock);
+    dispatch_async(commit_queue, ^{ [self drainPendingCommits]; });
+}
+
+/* Runs only on commit_queue. Commits FIFO items while inflight is below the configured
+   limit, and resolves ordering-only fences once all earlier committed work has finished. */
+- (void)drainPendingCommits {
+    if (!commit_queue) return;
+    atomic_fetch_add(&commit_busy, 1);
+    for (;;) {
+        HvCommitItem *it = nil;
+        int qdepth = 0;
+        BOOL noGpu = NO, fenceOnly = NO;
+        os_unfair_lock_lock(&commit_lock);
+        if (pending_head >= pending_commits.count) {
+            if (pending_head) { [pending_commits removeAllObjects]; pending_head = 0; }
+            os_unfair_lock_unlock(&commit_lock);
+            break;
+        }
+        HvCommitItem *head = pending_commits[pending_head];
+        if (head->fenceOnly) {
+            if (atomic_load(&inflight) != 0) { os_unfair_lock_unlock(&commit_lock); break; }
+            fenceOnly = YES;
+        } else if (head->cb == nil && head->signalEvent && atomic_load(&inflight) == 0) {
+            noGpu = YES;
+        } else if (head->cb == nil && !head->signalEvent) {
+            noGpu = YES;
+        } else {
+            int limit = atomic_load(&inflight_limit);
+            if (limit > 0 && atomic_load(&inflight) >= limit) {
+                os_unfair_lock_unlock(&commit_lock);
+                break;
+            }
+            qdepth = atomic_fetch_add(&inflight, 1) + 1;
+            int peak = atomic_load(&inflight_peak);
+            while (qdepth > peak && !atomic_compare_exchange_weak(&inflight_peak, &peak, qdepth)) {}
+        }
+        it = head;
+        pending_commits[pending_head] = (id)[NSNull null];
+        pending_head++;
+        atomic_fetch_sub(&pending_count, 1);
+        if (pending_head == pending_commits.count) {
+            [pending_commits removeAllObjects];
+            pending_head = 0;
+        } else if (pending_head >= 128) {
+            [pending_commits removeObjectsInRange:NSMakeRange(0, pending_head)];
+            pending_head = 0;
+        }
+        os_unfair_lock_unlock(&commit_lock);
+        dispatch_semaphore_signal(pending_wake);
+        if (fenceOnly) {
+            if (it->onDone) it->onDone();
+            continue;
+        }
+        if (noGpu) {
+            if (it->signalEvent && it->submitSeq && gpu_event) [gpu_event setSignaledValue:it->submitSeq];
+            if (it->gate) [self gateDone:it->gate];
+            if (completions) dispatch_group_leave(completions);
+            continue;
+        }
+        id<MTLCommandBuffer> cb = it->cb;
+        if (!cb) cb = [queue commandBuffer];
+        if (!cb) {
+            atomic_fetch_sub(&inflight, 1);
+            if (it->gate) [self gateDone:it->gate];
+            if (completions) dispatch_group_leave(completions);
+            continue;
+        }
+        double t_commit = stall_ms > 0 ? CACurrentMediaTime() : 0;
+        double idle_ms = 0;
+        if (t_commit) {
+            uint64_t nn = now_ns();
+            atomic_fetch_add(&wd_commits, 1);
+            atomic_store(&wd_last_commit_ns, nn);
+            uint64_t lc = atomic_load(&wd_last_complete_ns);
+            if (lc && nn > lc) idle_ms = (double)(nn - lc) / 1e6;
+            if (qdepth == 1) atomic_store(&wd_backlog_start_ns, nn);
+        }
+        double pend_ms = 0;
+        if (it->enqueued_ns) {
+            uint64_t nn = now_ns();
+            if (nn > it->enqueued_ns) pend_ms = (double)(nn - it->enqueued_ns) / 1e6;
+        }
+        __block double commit_ms = 0;
+        __block uint64_t seq = 0;
+        uint32_t ch = it->channel, stamp = it->stamp;
+        HvStampGate *gate = it->gate;
+        HvCbStats cs = it->cs;
+        if (it->signalEvent && it->submitSeq && gpu_event) [cb encodeSignalEvent:gpu_event value:it->submitSeq];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            int depth_now = atomic_fetch_sub(&self->inflight, 1) - 1;
+            if (self->inflight_wake) dispatch_semaphore_signal(self->inflight_wake);
+            dispatch_async(self->commit_queue, ^{
+                if (done.error) {
+                    self->failed++;
+                    fprintf(stderr, "hengevm: pvg-metal: command buffer: %s\n", done.error.localizedDescription.UTF8String);
+                }
+                double gpu_dt = done.GPUEndTime > done.GPUStartTime ? done.GPUEndTime - done.GPUStartTime : 0;
+                if (gpu_dt > 0) atomic_fetch_add(&self->gpu_busy_ns, (uint64_t)(gpu_dt * 1e9));
+                atomic_store(&self->wd_last_complete_ns, now_ns());
+                atomic_fetch_add(&self->wd_completions, 1);
+                if (t_commit) {
+                    double now_s = CACurrentMediaTime();
+                    double wall_ms = (now_s - t_commit) * 1e3;
+                    double gpu_ms = gpu_dt * 1e3;
+                    double startwait_ms = done.GPUStartTime > 0 ? (done.GPUStartTime - t_commit) * 1e3 : -1;
+                    double tail_ms = done.GPUEndTime > 0 ? (now_s - done.GPUEndTime) * 1e3 : -1;
+                    if (wall_ms >= self->stall_ms || gpu_ms >= self->stall_ms)
+                        pvg_stall_log("pvg-gpu seq=%llu submit=%llu ch=%u stamp=%u wall=%.1fms gpu=%.1fms inflight=%d commit=%.2fms pend=%.1fms startwait=%.1fms tail=%.1fms depth_now=%d idle=%.1fms task=%u nres=%u nbuf=%u draws=%u cmp=%u blits=%u passes=%u rt=%ux%u newSurf=%u compiled=%u hit=%u newObj=%u",
+                                      (unsigned long long)seq, (unsigned long long)cs.submit_seq, ch, stamp, wall_ms, gpu_ms, qdepth,
+                                      commit_ms, pend_ms, startwait_ms, tail_ms, depth_now, idle_ms,
+                                      cs.task, cs.nres, cs.nbuf, cs.draws, cs.computes, cs.blits, cs.passes,
+                                      cs.rt_w, cs.rt_h, cs.new_surf, cs.compiled, cs.hit, cs.new_obj);
+                }
+                if (gate) [self gateDone:gate];
+                [self drainPendingCommits];
+                if (self->completions) dispatch_group_leave(self->completions);
+            });
+        }];
+        double c0 = t_commit ? CACurrentMediaTime() : 0;
+        seq = atomic_fetch_add(&cb_seq, 1) + 1;
+        [cb commit];
+        if (c0) commit_ms = (CACurrentMediaTime() - c0) * 1e3;
+        last_cb = cb;
+    }
+    atomic_fetch_sub(&commit_busy, 1);
+}
+
+/* Wait until every encoded item has been committed and its GPU work has completed.
+   Only lifecycle operations (present capture, quiesce, destroy, HV_PVG_SYNC) call this;
+   the normal worker never does. */
+- (void)waitForPendingCommits {
+    [self startCommitQueue];
+    for (;;) {
+        dispatch_sync(commit_queue, ^{ [self drainPendingCommits]; });
+        if (atomic_load(&pending_count) == 0 && atomic_load(&inflight) == 0) {
+            dispatch_sync(commit_queue, ^{});
+            if (atomic_load(&pending_count) == 0 && atomic_load(&inflight) == 0) break;
+        }
+        if (inflight_wake) dispatch_semaphore_wait(inflight_wake, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_MSEC));
+        else usleep(1000);
+    }
+}
+
+/* Enqueue a prepared command buffer (or a swap fence when cb is nil). Ordering and stamp
+   registration happen here, on the worker, so later gates cannot overtake earlier ones. */
 - (void)commit:(id<MTLCommandBuffer>)cb channel:(uint32_t)ch stamp:(uint32_t)stamp complete:(BOOL)complete gate:(HvStampGate *)gate seq:(uint64_t)submitSeq signal:(BOOL)signalEvent {
     HvCbStats cs = pending_cb_stats;
     pending_cb_stats = (HvCbStats){0};
-    static int sync = -1; /* HV_PVG_SYNC: wait for the GPU after every batch */
+    static int sync = -1; /* HV_PVG_SYNC: wait after every logical submit (diagnostic only) */
     if (sync < 0) sync = getenv("HV_PVG_SYNC") != NULL;
-    if (!gate) { /* every commit goes through the stamp list, so keep it a valid object if a caller forgot */
+    if (!gate) {
         gate = [HvStampGate new];
         atomic_store(&gate->remaining, 1);
     }
     gate->channel = ch, gate->stamp = stamp, gate->complete = complete, gate->seq = submitSeq;
-    /* Bounded guest work: stop the worker before it piles more command buffers onto the GPU
-       queue. The presenter and display queues are separate and keep running meanwhile. */
-    int limit = atomic_load(&inflight_limit);
-    if (limit > 0 && atomic_load(&inflight) >= limit) {
-        double bp0 = stall_ms > 0 ? now_seconds() : 0;
-        while (atomic_load(&inflight) >= limit && !atomic_load(&stopping)) {
-            dispatch_semaphore_wait(inflight_wake, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_MSEC));
-        }
-        if (bp0) {
-            double bp = (now_seconds() - bp0) * 1e3;
-            if (bp >= stall_ms)
-                pvg_stall_log("pvg-backpressure %.1f ms ch=%u stamp=%u inflight=%d limit=%d",
-                              bp, ch, stamp, atomic_load(&inflight), limit);
-        }
-    }
-    int qdepth = atomic_fetch_add(&inflight, 1) + 1;
-    double t_commit = stall_ms > 0 ? CACurrentMediaTime() : 0;
-    __block double commit_ms = 0;
-    __block uint64_t seq = 0;
-    double idle_ms = 0;
-    if (t_commit) {
-        uint64_t nn = now_ns();
-        atomic_fetch_add(&wd_commits, 1);
-        atomic_store(&wd_last_commit_ns, nn);
-        uint64_t lc = atomic_load(&wd_last_complete_ns);
-        if (lc && nn > lc) idle_ms = (double)(nn - lc) / 1e6;
-        if (qdepth == 1) atomic_store(&wd_backlog_start_ns, nn);
-    }
     [self registerGate:gate ready:NO];
-    dispatch_group_enter(completions);
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        int depth_now = atomic_load(&self->inflight);
-        if (done.error) {
-            self->failed++;
-            fprintf(stderr, "hengevm: pvg-metal: command buffer: %s\n", done.error.localizedDescription.UTF8String);
-        }
-        double gpu_dt = done.GPUEndTime > done.GPUStartTime ? done.GPUEndTime - done.GPUStartTime : 0;
-        if (gpu_dt > 0) atomic_fetch_add(&self->gpu_busy_ns, (uint64_t)(gpu_dt * 1e9));
-        if (t_commit) {
-            double now_s = CACurrentMediaTime();
-            double wall_ms = (now_s - t_commit) * 1e3;
-            double gpu_ms = gpu_dt * 1e3;
-            double startwait_ms = done.GPUStartTime > 0 ? (done.GPUStartTime - t_commit) * 1e3 : -1;
-            double tail_ms = done.GPUEndTime > 0 ? (now_s - done.GPUEndTime) * 1e3 : -1;
-            atomic_store(&self->wd_last_complete_ns, now_ns());
-            atomic_fetch_add(&self->wd_completions, 1);
-            if (wall_ms >= self->stall_ms || gpu_ms >= self->stall_ms)
-                pvg_stall_log("pvg-gpu seq=%llu submit=%llu ch=%u stamp=%u wall=%.1fms gpu=%.1fms inflight=%d commit=%.2fms startwait=%.1fms tail=%.1fms depth_now=%d idle=%.1fms task=%u nres=%u nbuf=%u draws=%u cmp=%u blits=%u passes=%u rt=%ux%u newSurf=%u compiled=%u hit=%u newObj=%u",
-                              (unsigned long long)seq, (unsigned long long)cs.submit_seq, ch, stamp, wall_ms, gpu_ms, qdepth,
-                              commit_ms, startwait_ms, tail_ms, depth_now, idle_ms,
-                              cs.task, cs.nres, cs.nbuf, cs.draws, cs.computes, cs.blits, cs.passes,
-                              cs.rt_w, cs.rt_h, cs.new_surf, cs.compiled, cs.hit, cs.new_obj);
-        }
-        [self gateDone:gate];
-        atomic_fetch_sub(&self->inflight, 1);
-        if (self->inflight_wake) dispatch_semaphore_signal(self->inflight_wake);
-        dispatch_group_leave(self->completions);
-    }];
-    double c0 = t_commit ? CACurrentMediaTime() : 0;
-    seq = atomic_fetch_add(&cb_seq, 1) + 1;
-    /* Only swap fences signal gpu_event. Encoding a signal on every guest command buffer
-       costs a shared-event write at the end of each one for nothing (the presenter only ever
-       waits on a swap's sequence). */
-    if (signalEvent && submitSeq && gpu_event) [cb encodeSignalEvent:gpu_event value:submitSeq];
-    [cb commit];
-    if (c0) commit_ms = (CACurrentMediaTime() - c0) * 1e3;
-    last_cb = cb;
-    if (sync) [cb waitUntilCompleted];
+    HvCommitItem *item = [HvCommitItem new];
+    item->cb = cb;
+    item->gate = gate;
+    item->cs = cs;
+    item->channel = ch;
+    item->stamp = stamp;
+    item->complete = complete;
+    item->signalEvent = signalEvent;
+    item->submitSeq = submitSeq;
+    [self enqueueCommitItem:item];
+    if (sync) [self waitForPendingCommits];
 }
 
 /* A command that used the GPU not at all, or only waited for earlier work: its stamp goes
@@ -3271,14 +3432,16 @@ typedef struct {
    after the work submitted before the swap. Commit the old empty fence only for a swap
    while GPU work is in flight (otherwise set the event from here). */
 - (void)finishChannel:(uint32_t)ch stamp:(uint32_t)stamp seq:(uint64_t)submitSeq signal:(BOOL)signalEvent {
-    if (signalEvent && submitSeq && atomic_load(&inflight) > 0) {
+    if (signalEvent && submitSeq) {
         HvStampGate *gate = [HvStampGate new];
         atomic_store(&gate->remaining, 1);
         HvCbStats cs = {0};
         cs.task = 0xffffffffu; /* swap fence, no guest exec behind it */
         cs.submit_seq = submitSeq;
         pending_cb_stats = cs;
-        [self commit:[queue commandBuffer] channel:ch stamp:stamp complete:YES gate:gate seq:submitSeq signal:YES];
+        /* Enqueue the fence in order; if no earlier GPU work is pending it is completed
+           immediately by the commit queue, otherwise it becomes an empty signalling CB. */
+        [self commit:nil channel:ch stamp:stamp complete:YES gate:gate seq:submitSeq signal:YES];
         return;
     }
     HvStampGate *gate = [HvStampGate new];
@@ -3549,14 +3712,16 @@ typedef struct {
         double span = now_s - stats_t_last;
         stats_t_last = now_s;
         double busy_s = (double)atomic_exchange(&gpu_busy_ns, 0) / 1e9;
-        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %llu compute dispatches skipped, %.0f s; encoding %.2f s, waiting for the GPU %.2f s, gpu busy %.2f s of %.2f s (%.0f%%); scanout views %llu of %llu surfaces (lazy %llu), mapper idle %llu fence %llu, keepwarm %llu\n",
+        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %llu compute dispatches skipped, %.0f s; encoding %.2f s, waiting for the GPU %.2f s, gpu busy %.2f s of %.2f s (%.0f%%); scanout views %llu of %llu surfaces (lazy %llu), mapper idle %llu fence %llu, keepwarm %llu, pending peak %d wait %llu inflight peak %d\n",
                 (unsigned long long)execs, (unsigned long long)draws, (unsigned long long)failed, (unsigned long long)synced,
                 (unsigned long long)remaps, (unsigned long long)skipped_compute, now_s - stats_t0, encode_time, gpu_wait_time,
                 busy_s, span, span > 0 ? busy_s / span * 100 : 0,
                 (unsigned long long)atomic_load(&scanout_views_created), (unsigned long long)surfaces_created,
                 (unsigned long long)atomic_load(&scanout_lazy_created),
                 (unsigned long long)atomic_load(&mapper_idle), (unsigned long long)atomic_load(&mapper_fences),
-                (unsigned long long)atomic_load(&keep_fired));
+                (unsigned long long)atomic_load(&keep_fired),
+                atomic_load(&pending_peak), (unsigned long long)atomic_load(&pending_waits),
+                atomic_load(&inflight_peak));
         if (video_budget)
             fprintf(stderr, "hengevm: vtdec Metal: %llu candidates, %llu imported, %llu frame bindings, %llu fallbacks; "
                             "%.3f s import, %.3f s validation, %zu KiB held (cumulative)\n",
@@ -4103,7 +4268,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
     HvObject *surface = hv_pvg_lite_old_driver(lite) ? [self currentSurface:mapping] : (surfaces[@(mapping)] ?: [self newSurface:mapping]); /* not met yet: a resumed machine's screen */
     if (!surface) { [self complain:[NSString stringWithFormat:@"swap to unknown surface %llu", mapping]]; return; }
     last_capture = now;
-    [last_cb waitUntilCompleted]; /* the CPU copies the pixels here, so the GPU must be done with them */
+    [self waitForPendingCommits]; /* the CPU copies the pixels here, so the GPU must be done with them */
     NSUInteger bpp = surface->fourcc == 'RGhA' ? 8 : 4, row = surface->row;
     uint32_t w = surface->surface_w, h = surface->surface_h;
     if (!frame || !base || frame_w != w || frame_h != h) {
@@ -4235,6 +4400,10 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         int inflight_limit = max_inflight ? atoi(max_inflight) : 6;
         r->inflight_limit = inflight_limit > 0 ? MIN(inflight_limit, 64) : 0;
         r->inflight_wake = dispatch_semaphore_create(0);
+        const char *max_pending = getenv("HV_PVG_PENDING_MAX");
+        int pending_limit = max_pending ? atoi(max_pending) : 64;
+        r->pending_max = pending_limit > 0 ? MIN(pending_limit, 256) : 64;
+        [r startCommitQueue];
         r->mapped_textures = [NSMutableDictionary new];
         r->surfaces = [NSMutableDictionary new];
         r->planar = [NSMutableDictionary new];
@@ -4309,8 +4478,9 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
 #if TARGET_OS_IPHONE
                     lowp = pi.isLowPowerModeEnabled ? 1 : 0;
 #endif
-                    pvg_stall_log("pvg-watchdog pending=%.1fms silent=%.1fms inflight=%d peak=%d commits=%llu completions=%llu worker_start_ago=%.1fms worker_end_ago=%.1fms probe_last=%.1fms probe_gpu=%.1fms probe_age=%.1fms probe_peak=%.1fms probe_n=%llu probe_inflight=%llu thermal=%ld lowpower=%d",
-                                  pending_ms, silent_ms, inf, w->wd_peak,
+                    pvg_stall_log("pvg-watchdog pending=%.1fms silent=%.1fms inflight=%d pending=%d commit_busy=%d peak=%d commits=%llu completions=%llu worker_start_ago=%.1fms worker_end_ago=%.1fms probe_last=%.1fms probe_gpu=%.1fms probe_age=%.1fms probe_peak=%.1fms probe_n=%llu probe_inflight=%llu thermal=%ld lowpower=%d",
+                                  pending_ms, silent_ms, inf, atomic_load(&w->pending_count),
+                                  atomic_load(&w->commit_busy), w->wd_peak,
                                   (unsigned long long)atomic_load(&w->wd_commits),
                                   (unsigned long long)atomic_load(&w->wd_completions),
                                   (double)(now - lws) / 1e6, (double)(now - lwe) / 1e6,
@@ -4372,6 +4542,7 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         fprintf(stderr, "hengevm: pvg-metal: drawing on %s\n", dev.name.UTF8String);
         if (r->inflight_limit)
             fprintf(stderr, "hengevm: pvg-metal: at most %d guest command buffers in flight (HV_PVG_MAX_INFLIGHT)\n", r->inflight_limit);
+        fprintf(stderr, "hengevm: pvg-metal: encoded commit backlog up to %d items (HV_PVG_PENDING_MAX)\n", r->pending_max);
         if (r->keepwarm_ms > 0)
             fprintf(stderr, "hengevm: pvg-metal: keep-warm every %d ms (HV_PVG_KEEPWARM_MS)\n", r->keepwarm_ms);
         return (HvPvgMetal *)CFBridgingRetain(r);
@@ -4403,11 +4574,13 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
         dispatch_sync(r->worker, ^{ r->late = NO; });
         dispatch_sync(r->display, ^{});
         dispatch_sync(r->presenter, ^{});
+        [r waitForPendingCommits];
         if (r->present_queue) { id<MTLCommandBuffer> pfb = [r->present_queue commandBuffer]; [pfb commit]; [pfb waitUntilCompleted]; }
         id<MTLCommandBuffer> fence = [r->queue commandBuffer];
         [fence commit];
         [fence waitUntilCompleted];
         dispatch_group_wait(r->completions, DISPATCH_TIME_FOREVER);
+        if (r->commit_queue) dispatch_sync(r->commit_queue, ^{});
         dispatch_sync(r->compile, ^{ [r saveArchiveSync:YES]; });
         /* GPU completions may have enqueued a final readback on the worker. */
         dispatch_sync(r->worker, ^{
@@ -4758,38 +4931,32 @@ void hv_pvg_metal_after_gpu(HvPvgMetal *m, HvPvgLite *lite, uint64_t index) {
     HvReplay *r = (__bridge HvReplay *)m;
     dispatch_group_enter(r->completions); /* so a quiesce waits for it too */
     dispatch_async(r->worker, ^{
-        /* Everything before this on the worker has been encoded and committed by now; the queue's command buffers
-           finish in order, so this empty one finishes after all of them. If nothing is in flight, all of that
-           earlier work has already completed: answer now instead of paying for an empty command buffer. */
+        /* Everything before this on the worker has been encoded and queued by now. An ordering-only
+           item in the same FIFO waits until every earlier item has been committed and the GPU has
+           finished it; when nothing at all is outstanding, answer without a command buffer. */
         @autoreleasepool {
-            if (atomic_load(&r->inflight) == 0) {
-                atomic_fetch_add(&r->mapper_idle, 1);
-                hv_pvg_lite_mapper_done(lite, index);
-                dispatch_group_leave(r->completions);
-                return;
-            }
-            id<MTLCommandBuffer> cb = r->queue ? [r->queue commandBuffer] : nil;
-            if (!cb) { /* no GPU work can be under way */
+            [r startCommitQueue];
+            if (atomic_load(&r->pending_count) == 0 && atomic_load(&r->inflight) == 0 && atomic_load(&r->commit_busy) == 0) {
                 atomic_fetch_add(&r->mapper_idle, 1);
                 hv_pvg_lite_mapper_done(lite, index);
                 dispatch_group_leave(r->completions);
                 return;
             }
             atomic_fetch_add(&r->mapper_fences, 1);
-            double u_commit = r->stall_ms > 0 ? now_seconds() : 0;
-            [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                if (u_commit) {
-                    double wall_ms = (now_seconds() - u_commit) * 1e3;
-                    double gpu_ms = done.GPUEndTime > done.GPUStartTime ? (done.GPUEndTime - done.GPUStartTime) * 1e3 : 0;
-                    if (wall_ms >= r->stall_ms || gpu_ms >= r->stall_ms)
-                        pvg_stall_log("pvg-unmap-gpu idx=%llu wall=%.1fms gpu=%.1fms",
-                                      (unsigned long long)index, wall_ms, gpu_ms);
+            double u = r->stall_ms > 0 ? now_seconds() : 0;
+            HvCommitItem *item = [HvCommitItem new];
+            item->fenceOnly = YES;
+            item->onDone = ^{
+                if (u) {
+                    double wall_ms = (now_seconds() - u) * 1e3;
+                    if (wall_ms >= r->stall_ms)
+                        pvg_stall_log("pvg-unmap-gpu idx=%llu wall=%.1fms",
+                                      (unsigned long long)index, wall_ms);
                 }
                 hv_pvg_lite_mapper_done(lite, index);
                 dispatch_group_leave(r->completions);
-            }];
-            [cb commit];
-            r->last_cb = cb;
+            };
+            [r enqueueCommitItem:item];
         }
     });
 }
@@ -4855,6 +5022,7 @@ void hv_pvg_metal_quiesce(HvPvgMetal *m) {
     @autoreleasepool {
         dispatch_sync(r->display, ^{});
         dispatch_sync(r->worker, ^{});
+        [r waitForPendingCommits];
         dispatch_group_wait(r->completions, DISPATCH_TIME_FOREVER);
         dispatch_sync(r->compile, ^{ [r saveArchiveSync:YES]; }); /* a suspended app may not come back */
         dispatch_sync(r->worker, ^{
