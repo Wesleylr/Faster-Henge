@@ -31,6 +31,8 @@ enum EngineTuning {
         "HV_VTDEC_METAL": "0",  // opt-in native video texture sampling
         // High-level emulation of signature-matched EL0 routines (libc, libz, libcompression, libm).
         "HV_HLE": "1",
+        // Fine-grained SMC: a store into a code page only invalidates translations whose 256-byte chunk it overlaps.
+        "HV_SMC_FINE": "1",
         "HV_STATS": "0",       // detailed CPU/MMU profiling adds work per event; opt in via henge-env.txt
     ]
 

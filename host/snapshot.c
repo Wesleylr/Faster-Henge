@@ -620,6 +620,8 @@ static void release_jit_metadata(HvMachine *m) {
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages); m->ram[i].code_pages = NULL;
         free(m->ram[i].page_gen); m->ram[i].page_gen = NULL;
+        free(m->ram[i].smc_mask); m->ram[i].smc_mask = NULL;
+        free(m->ram[i].xlating); m->ram[i].xlating = NULL;
         free(m->ram[i].whint); m->ram[i].whint = NULL;
         free(m->ram[i].ijc_va); m->ram[i].ijc_va = NULL;
         free(m->ram[i].ijc_va2); m->ram[i].ijc_va2 = NULL;

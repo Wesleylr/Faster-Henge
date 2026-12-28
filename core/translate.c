@@ -79,6 +79,7 @@ typedef struct {
 #define GROUP_SLOTS 4
 #define GROUP_SPAN 4096   /* bytes one group may cover */
 #define GROUP_INSNS 48    /* and instructions */
+#define HV_SMC_FINE_BUDGET 2048u /* a block depending on more code bytes than this marks its whole page */
 typedef struct {
     int32_t lo, hi;       /* bytes touched, relative to the base at the first access */
     uint8_t store, base, slot, live;
@@ -108,6 +109,7 @@ typedef struct {
     int site_direct;    /* the exit just written needs nothing done before its B: no check, no restores */
     uint32_t nsite;
     uint32_t pool_at;    /* where the literal pool is, in the cold part */
+    uint64_t smc_chunks; /* HV_SMC_FINE: page chunks (bit i = 256 bytes) this translation depends on */
     uint32_t flags;
     int slow_mem;
     uint64_t page;       /* guest VA of the 16 KB page the block is in */
@@ -128,6 +130,7 @@ typedef struct {
     uint32_t copy_live;                  /* guest x6, x7 or x15 still in its own host register after copied instructions */
     uint32_t mem_live;                   /* copy_live as the load or store being translated found it */
     int overflow;
+    int has_store;      /* the block has a guest store: its unchecked forward exits must check exit_req (SMC) */
 } Emit;
 
 static __thread Emit E; /* each CPU translates on its own thread, outside the translation lock */
@@ -438,7 +441,10 @@ static int use_xjump(void) {
 }
 
 static void put_branch_exit(Emit *e, uint64_t target, int plain) {
-    int check = !(plain && (target > e->cur_pc || plain == 2) && !check_exits_always());
+    /* Forward branches usually skip the exit_req test (loops have a checked back edge). A block
+       that stored to memory may have just invalidated a same-page target block, so it must test
+       exit_req before a chained jump to one. */
+    int check = !((plain == 2 || (plain && target > e->cur_pc && !e->has_store)) && !check_exits_always());
     int p0 = e->in_cold;
     e->site_direct = 0;
     uint32_t slot_index = ~0u;
@@ -1845,6 +1851,7 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
     uint32_t size = insn >> 30;
     int rn = (insn >> 5) & 0x1f, rt = insn & 0x1f, rs = (insn >> 16) & 0x1f;
     int load = (insn >> 22) & 1;
+    if (!load) e->has_store = 1;
     if (!load && (rs == 31 || rs == rt || rs == rn)) { /* the status register is the CAS's compare value: keep these in C */
         put_helper(e, pc, insn, HV_OP_MEM);
         return;
@@ -1909,6 +1916,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put_helper(e, pc, insn, HV_OP_UNDEF);
         return;
     }
+    if (op.store) e->has_store = 1;
     static int c_excl = -1; /* HV_C_EXCL: keep every exclusive on the C path (debugging) */
     if (c_excl < 0) c_excl = getenv("HV_C_EXCL") != NULL;
     if (op.kind == HV_MEM_EXCL && op.bytes == 1u << op.size && !e->slow_mem && !c_excl) {
@@ -2280,6 +2288,7 @@ static void translate_ic_ivau(Emit *e, uint32_t insn, uint64_t pc) {
 }
 
 static void translate_dc_zva(Emit *e, uint32_t insn, uint64_t pc) {
+    e->has_store = 1;
     int rt = insn & 0x1f;
     uint32_t used = 1u << rt;
     if (!hv_knob[HV_K_TEST3]) used &= ~(1u << 6 | 1u << 7 | 1u << 15);
@@ -3169,16 +3178,18 @@ static int group_op(const HvMemOp *op) {
            (op->rn == 31 || !is_stolen(op->rn)) && op->bytes <= 64;
 }
 
-static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {
+static uint32_t plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {
     e->ngrp = 0;
     memset(e->gid, -1, sizeof e->gid);
-    if (e->nogroup || e->slow_mem) return;
+    if (e->nogroup || e->slow_mem) return 0;
     int cur[32];
     int64_t delta[32];
     for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
+    uint32_t read = 0;
 #define KILL(r) (cur[(r) & 31] = -1)
     for (uint32_t i = 0; i < max && i < HV_MAX_BLOCK_INSNS; i++) {
         uint32_t insn = code[i];
+        read = i + 1;
         if (i > 0 && (va + 4ull * i == e->m->stop_pc || va + 4ull * i == e->m->stop_pc2)) break;
         HvInsnKind kind = hv_classify(insn);
         if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) break;
@@ -3260,6 +3271,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         }
         g->end = end;
     }
+    return read;
 }
 
 /* After the block: each live group's plain fallback copy (reached when OOL_GROUP's
@@ -3333,6 +3345,8 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->copy_live = 0;
     e->mem_live = 0;
     e->ngrp = 0;
+    e->has_store = 0;
+    uint32_t smc_lo = 0, smc_hi = 0; /* bytes read before/after b->va that this translation depends on */
 
     /* No prologue: hv_enter, chained exits and the indirect-branch cache all
        enter with guest x0 and x1 live. */
@@ -3341,15 +3355,19 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     uint32_t inline_words = 0;
     uint8_t hle_id = 0;
     uint16_t hle_after = 0, hle_exit = 0;
+    uint16_t hle_back = 0;
     uint32_t page_off_words = (uint32_t)((b->va & ((1ull << HV_TLB_PAGE_BITS) - 1)) / 4u);
     if (!(e->flags & HV_BLOCK_EL1) && !(e->flags & HV_BLOCK_FPOFF) && !e->slow_mem && !e->no_ijc &&
         !m->trace && m->log < 3 && hv_hle_enabled() &&
-        hv_hle_match(code, page_off_words, avail, &hle_id, &hle_after, &hle_exit)) {
+        hv_hle_match_ex(code, page_off_words, avail, &hle_id, &hle_after, &hle_exit, &hle_back)) {
+        smc_lo = hle_back; /* the signature digest may cover bytes before the entry */
+        smc_hi = hle_after > 64 ? hle_after : 64; /* inline HLE emits look a few words into the body */
         uint64_t end_va = b->va + hle_after;
         int blocked = (m->stop_pc && m->stop_pc >= b->va && m->stop_pc < end_va) ||
                       (m->stop_pc2 && m->stop_pc2 >= b->va && m->stop_pc2 < end_va);
         if (!blocked) {
             if (hv_hle_is_mem_inline(hle_id) && m->hle_rt && m->hle_rt_mem) {
+                e->has_store = 1;
                 e->cur_pc = b->va;
                 e->cur_i = 0;
                 emit_inline_mem_hle(e, hle_id);
@@ -3361,6 +3379,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
                 goto finish_block;
             }
             if (hv_hle_is_inline(hle_id)) {
+                e->has_store = 1;
                 e->cur_pc = b->va;
                 e->cur_i = 0;
                 if (emit_inline_hle(e, hle_id, code, b->va)) {
@@ -3381,7 +3400,10 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
             }
         }
     }
-    plan_groups(e, code, max, b->va);
+    {
+        uint32_t plan_words = plan_groups(e, code, max, b->va);
+        if (plan_words * 4 > smc_hi) smc_hi = plan_words * 4;
+    }
     int ended = 0;
     while (i < max && !ended) {
         uint64_t pc = b->va + 4ull * i;
@@ -3407,9 +3429,23 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     }
     if (!ended) put_branch_exit(e, b->va + 4ull * i, 1);
     b->ninsns = i;
+    if (i * 4 > smc_hi) smc_hi = i * 4;
     inline_words = e->n;
 finish_block:
     cold_on(e);
+    {
+        uint64_t vaoff = b->va & ((1ull << HV_TLB_PAGE_BITS) - 1);
+        uint32_t remain = (1u << HV_TLB_PAGE_BITS) - (uint32_t)vaoff;
+        if (smc_hi > remain) smc_hi = remain;
+        uint32_t lo = smc_lo < vaoff ? smc_lo : (uint32_t)vaoff;
+        if (!smc_hi || lo + smc_hi > HV_SMC_FINE_BUDGET) {
+            e->smc_chunks = ~0ull; /* over budget (a long HLE signature): the whole page is the dependency */
+        } else {
+            uint32_t a = (uint32_t)(vaoff - lo) >> 8;
+            uint32_t z = (uint32_t)(vaoff + smc_hi - 1) >> 8;
+            e->smc_chunks = (~0ull << a) & (~0ull >> (63 - z));
+        }
+    }
     if (!e->nogroup && e->ngrp && emit_group_copies(e, code, b->va, i) != 0) return -1;
     emit_ool(e);
     if (m->stats_interval) {
@@ -3438,6 +3474,7 @@ finish_block:
 }
 
 uint32_t hv_translate_last_words(void) { return E.flat ? E.pool_at : E.nhot; } /* hot words (no pool) of this thread's last block */
+uint64_t hv_translate_smc_chunks(void) { return E.smc_chunks; }
 
 /* A B, B.cond, CBZ or CBNZ now going off words away, if it reaches. 1 if it does. */
 int hv_branch_retarget(uint32_t *w, int64_t off) {

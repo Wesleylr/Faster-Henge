@@ -138,6 +138,9 @@ int hv_hle_load_file(const char *path);
 
 int hv_hle_match(const uint32_t *code, uint32_t before_words, uint32_t avail_words,
                  uint8_t *out_id, uint16_t *out_after, uint16_t *out_exit);
+/* HV_SMC_FINE: the same, also reporting how many bytes before `code` the matched signature read. */
+int hv_hle_match_ex(const uint32_t *code, uint32_t before_words, uint32_t avail_words,
+                    uint8_t *out_id, uint16_t *out_after, uint16_t *out_exit, uint16_t *out_back);
 
 uint32_t hv_hle_mask_word(uint32_t word, uint32_t offset, uint32_t length);
 int hv_hle_eligible(const uint32_t *words, uint32_t nwords, uint16_t exit_off);

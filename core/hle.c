@@ -509,8 +509,8 @@ int hv_hle_compute_sig(uint8_t id, const uint32_t *words, uint32_t nwords, uint1
     return hv_hle_compute_sig_ex(id, 0, 0, words, nwords, 0, 0, exit_off, out);
 }
 
-int hv_hle_match(const uint32_t *code, uint32_t before_words, uint32_t avail_words,
-                 uint8_t *out_id, uint16_t *out_after, uint16_t *out_exit) {
+int hv_hle_match_ex(const uint32_t *code, uint32_t before_words, uint32_t avail_words,
+                    uint8_t *out_id, uint16_t *out_after, uint16_t *out_exit, uint16_t *out_back) {
     if (!g_inited || !code || avail_words < g_min_after_words || !hv_hle_enabled()) return 0;
     uint64_t raw_pref0 = 0;
     int raw0_done = 0;
@@ -541,6 +541,7 @@ int hv_hle_match(const uint32_t *code, uint32_t before_words, uint32_t avail_wor
                 if (out_id) *out_id = s->id;
                 if (out_after) *out_after = (uint16_t)after_bytes;
                 if (out_exit) *out_exit = s->exit;
+                if (out_back) *out_back = s->back;
                 return 1;
             }
             continue;
@@ -555,6 +556,7 @@ int hv_hle_match(const uint32_t *code, uint32_t before_words, uint32_t avail_wor
                 if (out_id) *out_id = s->id;
                 if (out_after) *out_after = s->length;
                 if (out_exit) *out_exit = s->exit;
+                if (out_back) *out_back = s->back;
                 return 1;
             }
             continue;
@@ -566,8 +568,14 @@ int hv_hle_match(const uint32_t *code, uint32_t before_words, uint32_t avail_wor
             if (out_id) *out_id = s->id;
             if (out_after) *out_after = (uint16_t)after_bytes;
             if (out_exit) *out_exit = s->exit;
+            if (out_back) *out_back = s->back;
             return 1;
         }
     }
     return 0;
+}
+
+int hv_hle_match(const uint32_t *code, uint32_t before_words, uint32_t avail_words,
+                 uint8_t *out_id, uint16_t *out_after, uint16_t *out_exit) {
+    return hv_hle_match_ex(code, before_words, avail_words, out_id, out_after, out_exit, NULL);
 }

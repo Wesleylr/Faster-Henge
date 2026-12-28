@@ -46,7 +46,10 @@ void hv_flush_blocks(HvMachine *m) {
     m->nblocks = 0;
     m->nslots = 0;
     m->nxchained = 0;
-    for (int i = 0; i < m->nram; i++) memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead); /* slots restart from 0 */
+    for (int i = 0; i < m->nram; i++) {
+        memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead); /* slots restart from 0 */
+        if (m->ram[i].smc_mask) memset(m->ram[i].smc_mask, 0, m->ram[i].npages * sizeof *m->ram[i].smc_mask); /* no blocks left to depend on them */
+    }
     hv_jit_reset(&m->jit);
     m->jit.limit = hv_knob[HV_K_JITCAP] > 0 ? ((size_t)hv_knob[HV_K_JITCAP] << 20) / sizeof(uint32_t) : 0; /* MB of it to use (testing) */
     /* HV_JIT_POISON: nothing old is left to run, so a stale pointer faults where it is used. */
@@ -146,101 +149,140 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         jc[j].va = va, jc[j].b = b;
         return b;
     }
-
-    if (m->flush_pending) goto flush_unlocked;
-    /* Writes to this page must take the slow path from now on so we notice them:
-       before its code is read (so a write after that, or the IC IVAU after it,
-       invalidates what we make), and without the lock (it may scan every CPU's
-       TLB; two CPUs doing it at once is harmless). */
-    if (!__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) {
-        __atomic_store_n(&ram->code_pages[pg], 1, __ATOMIC_SEQ_CST); /* before the TLBs: see the end of tlb_fill */
-        m->stats.code_protects++;
-        for (int i = 0; i < m->ncpus; i++) /* in every CPU's TLB, or a write from another CPU goes unnoticed */
-            if (m->cpus[i]) hv_tlb_protect_code_page(m->cpus[i], ram, pg);
+    int fine = hv_knob[HV_K_SMCFINE] && ram->smc_mask && ram->xlating;
+    for (int attempt = 0; ; attempt++) {
+        if (m->flush_pending) goto flush_unlocked;
+        /* Writes to this page must take the slow path from now on so we notice them:
+           before its code is read (so a write after that, or the IC IVAU after it,
+           invalidates what we make), and without the lock (it may scan every CPU's
+           TLB; two CPUs doing it at once is harmless). */
+        if (!__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) {
+            __atomic_store_n(&ram->code_pages[pg], 1, __ATOMIC_SEQ_CST); /* before the TLBs: see the end of tlb_fill */
+            m->stats.code_protects++;
+            for (int i = 0; i < m->ncpus; i++) /* in every CPU's TLB, or a write from another CPU goes unnoticed */
+                if (m->cpus[i]) hv_tlb_protect_code_page(m->cpus[i], ram, pg);
+            if (ram->code_hash) hv_code_check_note(ram, pg);
+        }
+        if (fine) {
+            /* Register this translation before its code is read: a write that starts now sees
+               xlating != 0 (or the chunk mask set below) and drops this attempt. */
+            __atomic_add_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        }
         gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
-        if (ram->code_hash) hv_code_check_note(ram, pg);
-    }
-    /* Translate without the lock, into this thread's buffer... */
-    HvBlock nb = {.va = va, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)};
-    uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
-    uint8_t phase0 = cpu->pc_state ? cpu->pc_state->phase : 0;
-    if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_TRANSLATE, __ATOMIC_RELAXED);
-    int failed = hv_translate_emit(m, &nb, code, avail) != 0;
-    if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, phase0, __ATOMIC_RELAXED);
-    if (failed) goto flush_unlocked;
-    if (m->stats_interval) {
-        m->stats.translate_ticks += mach_absolute_time() - t0;
-        m->stats.translated_insns += nb.ninsns;
-    }
-    /* ...and place it in the region (space is reserved atomically, so no lock either)... */
-    size_t used0 = m->jit.used;
-    if (hv_translate_place(m, &nb) != 0) { /* JIT region full: start over */
-        pthread_mutex_lock(&m->tr_mu);
-        m->stats.flush_full++;
-        goto flush;
-    }
-    if (m->gen_checks && nb.jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST))
-        fprintf(stderr, "hengevm: cpu %u translated across a flush: gen %u to %u, placed at rx+%llx, used %llx, active %d\n", cpu->index, nb.jit_gen, m->jit_gen, (unsigned long long)(nb.code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, cpu->pc_state->active);
-    block_dump(&nb, code);
-    /* ...then take the lock only to publish it. */
-    if (pthread_mutex_trylock(&m->tr_mu) != 0) {
-        uint64_t w0 = m->stats_interval ? mach_absolute_time() : 0;
-        int got = 0;
-        /* Brief user-space spin before falling back to syscalls when another CPU is mid-publish. */
-        for (int spin = 1; spin <= 128 && !got; spin++) {
-#if defined(__aarch64__)
-            __asm__ volatile("yield");
-#endif
-            if ((spin & 7) == 0) got = pthread_mutex_trylock(&m->tr_mu) == 0;
+        b = find(m, h, va, pa, flags, gen); /* another CPU may have just made one for this generation */
+        if (b) {
+            if (fine) __atomic_sub_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
+            jc[j].va = va, jc[j].b = b;
+            return b;
         }
-        for (int y = 0; y < 8 && !got; y++) {
-            sched_yield();
-            got = pthread_mutex_trylock(&m->tr_mu) == 0;
+        /* Translate without the lock, into this thread's buffer... */
+        HvBlock nb = {.va = va, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)};
+        uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
+        uint8_t phase0 = cpu->pc_state ? cpu->pc_state->phase : 0;
+        if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_TRANSLATE, __ATOMIC_RELAXED);
+        int failed = hv_translate_emit(m, &nb, code, avail) != 0;
+        if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, phase0, __ATOMIC_RELAXED);
+        if (failed) {
+            if (fine) __atomic_sub_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
+            goto flush_unlocked;
         }
-        if (!got) pthread_mutex_lock(&m->tr_mu);
+        if (fine && __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE) != gen) {
+            /* Written while we translated: the bytes read may be a mix. Drop it and try again. */
+            __atomic_sub_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
+            m->stats.smc_xlate_races++;
+            if (attempt < 7) continue;
+            goto flush_unlocked;
+        }
         if (m->stats_interval) {
-            m->stats.tr_waits++;
-            m->stats.tr_wait_ticks += mach_absolute_time() - w0;
+            m->stats.translate_ticks += mach_absolute_time() - t0;
+            m->stats.translated_insns += nb.ninsns;
         }
-    }
-    b = find(m, h, va, pa, flags, gen); /* another CPU may have just made it: ours is dropped (its space stays used until a flush) */
-    if (b) {
+        /* ...and place it in the region (space is reserved atomically, so no lock either)... */
+        size_t used0 = m->jit.used;
+        if (hv_translate_place(m, &nb) != 0) { /* JIT region full: start over */
+            if (fine) __atomic_sub_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
+            pthread_mutex_lock(&m->tr_mu);
+            m->stats.flush_full++;
+            goto flush;
+        }
+        if (fine)
+            __atomic_fetch_or(&ram->smc_mask[pg], hv_translate_smc_chunks(), __ATOMIC_SEQ_CST);
+        if (m->gen_checks && nb.jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST))
+            fprintf(stderr, "hengevm: cpu %u translated across a flush: gen %u to %u, placed at rx+%llx, used %llx, active %d\n", cpu->index, nb.jit_gen, m->jit_gen, (unsigned long long)(nb.code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, cpu->pc_state->active);
+        block_dump(&nb, code);
+        /* ...then take the lock only to publish it. */
+        if (pthread_mutex_trylock(&m->tr_mu) != 0) {
+            uint64_t w0 = m->stats_interval ? mach_absolute_time() : 0;
+            int got = 0;
+            /* Brief user-space spin before falling back to syscalls when another CPU is mid-publish. */
+            for (int spin = 1; spin <= 128 && !got; spin++) {
+#if defined(__aarch64__)
+                __asm__ volatile("yield");
+#endif
+                if ((spin & 7) == 0) got = pthread_mutex_trylock(&m->tr_mu) == 0;
+            }
+            for (int y = 0; y < 8 && !got; y++) {
+                sched_yield();
+                got = pthread_mutex_trylock(&m->tr_mu) == 0;
+            }
+            if (!got) pthread_mutex_lock(&m->tr_mu);
+            if (m->stats_interval) {
+                m->stats.tr_waits++;
+                m->stats.tr_wait_ticks += mach_absolute_time() - w0;
+            }
+        }
+        b = find(m, h, va, pa, flags, gen); /* another CPU may have just made it: ours is dropped (its space stays used until a flush) */
+        if (b) {
+            if (fine) __atomic_sub_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
+            pthread_mutex_unlock(&m->tr_mu);
+            jc[j].va = va, jc[j].b = b;
+            return b;
+        }
+        if ((uint32_t)m->nblocks >= m->max_blocks || m->flush_pending) {
+            if (fine) __atomic_sub_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
+            m->stats.flush_full++;
+            goto flush;
+        }
+        b = &m->blocks[m->nblocks];
+        *b = nb;
+        m->stats.translations++;
+        if (m->stats_interval) {
+            m->stats.translated_words += m->jit.used - used0;
+            uint32_t hv = (uint32_t)(((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull >> 40);
+            uint32_t hp = (uint32_t)((((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull ^ pa * 0xc2b2ae3d27d4eb4full) >> 40);
+            if (seen_va[hv >> 6] >> (hv & 63) & 1) m->stats.retrans_va++;
+            if (seen_vapa[hp >> 6] >> (hp & 63) & 1) m->stats.retrans_vapa++;
+            seen_va[hv >> 6] |= 1ull << (hv & 63);
+            seen_vapa[hp >> 6] |= 1ull << (hp & 63);
+        }
+        m->nblocks++;
+        /* Lock-free stale block pruning under tr_mu: HvBlock storage lives until STW flush,
+           so bypassing stale nodes without mutating cur->next keeps concurrent hv_block_find
+           traversals safe while preventing JSC recompilation from building deep hash chains. */
+        HvBlock **pp = &m->hash[h];
+        while (*pp) {
+            HvBlock *cur = *pp;
+            if (cur->ram && __atomic_load_n(&cur->ram->page_gen[cur->pg], __ATOMIC_RELAXED) != cur->gen)
+                __atomic_store_n(pp, cur->next, __ATOMIC_RELEASE);
+            else
+                pp = &cur->next;
+        }
+        b->next = m->hash[h];
+        __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&m->tr_mu);
-        jc[j].va = va, jc[j].b = b;
+        if (fine) {
+            __atomic_sub_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE) != gen) {
+                /* A write raced the publish: the block stayed in the hash with the old generation
+                   (lookups reject it). Try again so this CPU runs fresh code. */
+                m->stats.smc_xlate_races++;
+                if (attempt < 7) continue;
+                goto flush_unlocked;
+            }
+        }
         return b;
     }
-    if ((uint32_t)m->nblocks >= m->max_blocks || m->flush_pending) {
-        m->stats.flush_full++;
-        goto flush;
-    }
-    b = &m->blocks[m->nblocks];
-    *b = nb;
-    m->stats.translations++;
-    if (m->stats_interval) {
-        m->stats.translated_words += m->jit.used - used0;
-        uint32_t hv = (uint32_t)(((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull >> 40);
-        uint32_t hp = (uint32_t)((((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull ^ pa * 0xc2b2ae3d27d4eb4full) >> 40);
-        if (seen_va[hv >> 6] >> (hv & 63) & 1) m->stats.retrans_va++;
-        if (seen_vapa[hp >> 6] >> (hp & 63) & 1) m->stats.retrans_vapa++;
-        seen_va[hv >> 6] |= 1ull << (hv & 63);
-        seen_vapa[hp >> 6] |= 1ull << (hp & 63);
-    }
-    m->nblocks++;
-    /* Lock-free stale block pruning under tr_mu: HvBlock storage lives until STW flush,
-       so bypassing stale nodes without mutating cur->next keeps concurrent hv_block_find
-       traversals safe while preventing JSC recompilation from building deep hash chains. */
-    HvBlock **pp = &m->hash[h];
-    while (*pp) {
-        HvBlock *cur = *pp;
-        if (cur->ram && __atomic_load_n(&cur->ram->page_gen[cur->pg], __ATOMIC_RELAXED) != cur->gen)
-            __atomic_store_n(pp, cur->next, __ATOMIC_RELEASE);
-        else
-            pp = &cur->next;
-    }
-    b->next = m->hash[h];
-    __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&m->tr_mu);
-    return b;
 flush_unlocked:
     pthread_mutex_lock(&m->tr_mu);
 flush:
@@ -728,6 +770,8 @@ static void print_stats(HvCpu *cpu, int force) {
         fprintf(stderr, "  new code pages %.0f/s; waits: tlbi acks %.0f/s %.1f%%, device lock %.0f/s %.1f%%, translation lock %.0f/s %.1f%% (of one CPU)\n",
                 RATE(code_protects), RATE(syncs), RATE(sync_ticks) / 240000.0, RATE(dev_waits), RATE(dev_wait_ticks) / 240000.0,
                 RATE(tr_waits), RATE(tr_wait_ticks) / 240000.0);
+        fprintf(stderr, "  smc fine/s: writes skipped %.0f, page invalidations %.0f, translations discarded (raced a write) %.0f\n",
+                RATE(smc_fine_skips), RATE(smc_fine_hits), RATE(smc_xlate_races));
         {
             double l = RATE(syncs) + 1e-9;
             fprintf(stderr, "  tlbi ack waits by length/s: <10us %.0f (%.1f%%), <100us %.0f (%.1f%%), <1ms %.0f (%.1f%%), longer %.0f (%.1f%%); "

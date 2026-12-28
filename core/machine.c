@@ -34,7 +34,7 @@ static int host_thermal_pressure;
 void hv_set_host_thermal_pressure(int high) {
     __atomic_store_n(&host_thermal_pressure, !!high, __ATOMIC_RELAXED);
 }
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_SHARED_KEEP", "HV_SHARED_IJC", "HV_VTDEC", "HV_HLE"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_SHARED_KEEP", "HV_SHARED_IJC", "HV_VTDEC", "HV_HLE", "HV_SMC_FINE"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -278,6 +278,9 @@ static int init_rest(HvMachine *m) {
     if (getenv("HV_SHARED_KEEP")) hv_knob[HV_K_SHAREDKEEP] = atoi(getenv("HV_SHARED_KEEP"));
     if (getenv("HV_SHARED_IJC")) hv_knob[HV_K_SHAREDIJC] = atoi(getenv("HV_SHARED_IJC"));
     hv_knob[HV_K_HLE] = getenv("HV_HLE") ? atoi(getenv("HV_HLE")) : 1;
+    /* HV_SMC_FINE: a write into a code page only invalidates its translations when it lands in
+       a 256-byte chunk a translation depends on (or a translation of the page is in flight). */
+    hv_knob[HV_K_SMCFINE] = getenv("HV_SMC_FINE") ? atoi(getenv("HV_SMC_FINE")) : 1;
     hv_hle_init();
     /* The exact check for an access in a page's last 15 bytes, in the access's out-of-line path (code size only):
        on the phone, Golden Gate's boot and login send 80-240K such accesses a second to the helper without it. It
@@ -645,6 +648,8 @@ void hv_machine_free(HvMachine *m) {
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);
         free(m->ram[i].page_gen);
+        free(m->ram[i].smc_mask);
+        free(m->ram[i].xlating);
         free(m->ram[i].whint);
         free(m->ram[i].ijc_va);
         free(m->ram[i].ijc_va2);
@@ -703,13 +708,15 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     r->code_pages = calloc((size_t)1 << r->pages_log2, 1);
     if (!m->main_ram || size > m->main_ram->size) m->main_ram = r;
     r->page_gen = calloc(pages, sizeof *r->page_gen);
+    r->smc_mask = calloc(pages, sizeof *r->smc_mask);
+    r->xlating = calloc(pages, sizeof *r->xlating);
     r->npages = pages;
     r->whint = calloc(pages * HV_MAX_CPUS, sizeof *r->whint);
     r->ijc_va = calloc(pages, sizeof *r->ijc_va);
     r->ijc_va2 = calloc(pages, sizeof *r->ijc_va2);
     r->xhead = calloc(pages, sizeof *r->xhead);
     r->code_hash = getenv("HV_CODE_CHECK") ? calloc(pages, sizeof *r->code_hash) : NULL;
-    return r->code_pages && r->page_gen && r->whint && r->ijc_va && r->ijc_va2 && r->xhead ? 0 : -1;
+    return r->code_pages && r->page_gen && r->smc_mask && r->xlating && r->whint && r->ijc_va && r->ijc_va2 && r->xhead ? 0 : -1;
 }
 
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
@@ -741,6 +748,9 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
        retranslated the next time it is looked up. The block running now may
        finish with the old code, as it would with a real instruction pipeline. */
     r->code_pages[pg] = 0;
+    /* Before the generation: a translator that sees the new generation must set its mask bits after
+       this clear, or discard its work (see lookup's post-translation generation check). */
+    if (r->smc_mask) __atomic_store_n(&r->smc_mask[pg], 0, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&r->page_gen[pg], 1, __ATOMIC_SEQ_CST);
     m->stats.flush_smc++;
     if (hv_smc_counts && pg < hv_smc_pages) {
@@ -822,12 +832,64 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
     hv_machine_kick_all(m);
 }
 
+/* HV_SMC_FINE: bit i covers bytes [i*256, (i+1)*256) of one 16 KB page; lo/hi are a byte range
+   inside the page with hi exclusive. */
+static inline uint64_t smc_chunk_mask(uint64_t lo, uint64_t hi) {
+    uint32_t a = (uint32_t)(lo >> 8), b = (uint32_t)((hi - 1) >> 8);
+    return (~0ull << a) & (~0ull >> (63 - b));
+}
+
+static int smc_fine_on(HvRam *r) { return hv_knob[HV_K_SMCFINE] && r->smc_mask && r->xlating; }
+
+/* Does a write to [lo, hi) of this page need its translations dropped? Coarse mode: any write to
+   a code page does. Fine mode: only a chunk marked as holding translated code, or an in-flight
+   translation of the page (its block's chunks are not known until translation ends). */
+static int smc_page_dirty(HvRam *r, uint64_t pg, uint64_t lo, uint64_t hi, int fine) {
+    if (!fine) return __atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE) != 0;
+    if (!__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&r->xlating[pg], __ATOMIC_ACQUIRE) == 0) return 0;
+    uint64_t m = smc_chunk_mask(lo, hi);
+    return (__atomic_load_n(&r->smc_mask[pg], __ATOMIC_ACQUIRE) & m) != 0 ||
+           __atomic_load_n(&r->xlating[pg], __ATOMIC_ACQUIRE) != 0;
+}
+
+static void smc_invalidate_range(HvMachine *m, HvRam *r, uint64_t off, uint64_t len) {
+    if (!len) return;
+    int fine = smc_fine_on(r);
+    uint64_t first = off >> HV_TLB_PAGE_BITS, last = (off + len - 1) >> HV_TLB_PAGE_BITS;
+    for (uint64_t pg = first; pg <= last; pg++) {
+        uint64_t lo = pg == first ? (off & ((1ull << HV_TLB_PAGE_BITS) - 1)) : 0;
+        uint64_t hi = pg == last ? (((off + len - 1) & ((1ull << HV_TLB_PAGE_BITS) - 1)) + 1) : (1ull << HV_TLB_PAGE_BITS);
+        if (!smc_page_dirty(r, pg, lo, hi, fine)) {
+            if (fine && __atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) m->stats.smc_fine_skips++;
+            continue;
+        }
+        if (fine) m->stats.smc_fine_hits++;
+        if (__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE))
+            hv_invalidate_code(m, r->pa + (pg << HV_TLB_PAGE_BITS));
+    }
+}
+
+void hv_smc_before_write(HvMachine *m, uint64_t pa, uint64_t len) {
+    if (!m || !len) return;
+    HvRam *r = hv_ram_lookup(m, pa);
+    if (!r || pa - r->pa + len > r->size) return;
+    smc_invalidate_range(m, r, pa - r->pa, len);
+}
+
+void hv_smc_after_write(HvMachine *m, uint64_t pa, uint64_t len) {
+    if (!m || !len) return;
+    HvRam *r = hv_ram_lookup(m, pa);
+    if (!r || pa - r->pa + len > r->size) return;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    smc_invalidate_range(m, r, pa - r->pa, len);
+}
+
 void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t len) {
     HvRam *r = hv_ram_lookup(m, pa);
     if (!r || !len || pa + len - r->pa > r->size) return;
-    uint64_t first = (pa - r->pa) >> HV_TLB_PAGE_BITS, last = (pa + len - 1 - r->pa) >> HV_TLB_PAGE_BITS;
-    for (uint64_t pg = first; pg <= last; pg++)
-        if (__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) hv_invalidate_code(m, r->pa + (pg << HV_TLB_PAGE_BITS));
+    if (smc_fine_on(r)) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    smc_invalidate_range(m, r, pa - r->pa, len);
 }
 
 static uint64_t page_hash(const uint8_t *page) {
@@ -910,10 +972,9 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
     HvRam *r = hv_ram_lookup(m, pa);
     if (r && pa + len - r->pa <= r->size) {
         if (r->readonly) return 0; /* ROM: writes are ignored */
+        if (!len) return 0;
         uint64_t off = pa - r->pa;
-        uint64_t first = off >> HV_TLB_PAGE_BITS, last = (off + len - 1) >> HV_TLB_PAGE_BITS;
-        for (uint64_t pg = first; pg <= last; pg++)
-            if (r->code_pages[pg]) hv_invalidate_code(m, r->pa + (pg << HV_TLB_PAGE_BITS)); /* a write to code */
+        smc_invalidate_range(m, r, off, len); /* write-before check: drop what this overlaps first */
         if (m->watch_pa && m->watch_pa - pa < len) {
             uint64_t v = 0;
             memcpy(&v, (const uint8_t *)buf + (m->watch_pa - pa), len - (m->watch_pa - pa) < 8 ? len - (m->watch_pa - pa) : 8);
@@ -922,6 +983,12 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
                     (unsigned long long)m->access_pc);
         }
         memcpy(r->host + off, buf, len);
+        if (smc_fine_on(r)) {
+            /* Write-after check: a translation that started while this store was in flight read the
+               old bytes, did not see the mask bit yet and must be dropped. */
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            smc_invalidate_range(m, r, off, len);
+        }
         return 0;
     }
     HvMmio *d = hv_mmio_lookup(m, pa);
