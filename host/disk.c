@@ -80,7 +80,15 @@ int hv_disk_flush(HvDisk *d) {
     if (d->readonly) return 0;
     switch (hv_knob[HV_K_FLUSH]) {
     case 1: return 0;
-    case 2: return fcntl(d->fd, F_BARRIERFSYNC) == -1 ? -1 : 0;
-    default: return fsync(d->fd);
+    case 2:
+        for (;;) {
+            if (fcntl(d->fd, F_BARRIERFSYNC) == 0) return 0;
+            if (errno != EINTR) return -1;
+        }
+    default:
+        for (;;) {
+            if (fsync(d->fd) == 0) return 0;
+            if (errno != EINTR) return -1;
+        }
     }
 }

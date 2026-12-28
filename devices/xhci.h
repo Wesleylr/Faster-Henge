@@ -84,6 +84,7 @@ typedef struct HvXhci {
     uint32_t tp_rhead, tp_rtail;
     int tp_mt;         /* the guest switched us to multitouch mode (feature report 2) */
     uint64_t tp_delivered;
+    uint64_t tp_compressed; /* full-queue compressions (diagnostic, first few logged) */
     uint32_t tp_reqs;   /* control requests logged, capped */
     uint32_t tp_db;     /* doorbells logged, capped */
     uint32_t tp_multi_logs; /* multi-finger deliveries logged, capped */
