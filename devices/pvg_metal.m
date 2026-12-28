@@ -1540,9 +1540,10 @@ static unsigned long long archive_cap(void) {
         [self complain:[NSString stringWithFormat:@"pipeline %u: %u bytes of data in a %u-byte record", tag, size >= 16 ? w[3] : 0, size]];
         return nil;
     }
-    const uint8_t *payload = (const uint8_t *)all.bytes + 16;
-    uint32_t payload_len = w[3];
-    NSData *payload_digest = (pipe_cache_on || pipe_prekey_on) ? hv_pipeline_payload_digest(tag, payload, payload_len) : nil;
+    BOOL pipeline_tag = tag == 0xe || tag == 0x33 || tag == 0xb;
+    const uint8_t *payload = pipeline_tag ? (const uint8_t *)all.bytes + 16 : NULL;
+    uint32_t payload_len = pipeline_tag ? w[3] : 0;
+    NSData *payload_digest = (pipeline_tag && (pipe_cache_on || pipe_prekey_on)) ? hv_pipeline_payload_digest(tag, payload, payload_len) : nil;
     NSData *pipeline_key = nil;
     if (pipe_cache_on && pipe_prekey_on && payload_digest && pipeline_prekeys) {
         HvPipelinePrekey *pk = nil;
