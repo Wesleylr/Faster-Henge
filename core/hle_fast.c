@@ -11,7 +11,7 @@
 
 #define PAGE_SIZE (1ull << HV_TLB_PAGE_BITS)
 #define PAGE_MASK (PAGE_SIZE - 1ull)
-#define MAX_PAGES ((HV_HLE_MAX_MAX_BYTES >> HV_TLB_PAGE_BITS) + 2u) /* 66 */
+#define MAX_PAGES 66 /* covers HV_HLE_DEFAULT_MAX_BYTES (1 MB) + 2 */
 
 typedef uint64_t __attribute__((aligned(1))) u64_u;
 
@@ -575,6 +575,178 @@ static int hle_memchr(HvCpu *cpu, uint64_t s, uint8_t target, uint64_t n, uint64
     return 1;
 }
 
+static int read_guest_bytes(HvCpu *cpu, uint64_t va, uint8_t *out, uint64_t len) {
+    uint64_t pg = ~0ull;
+    const uint8_t *hp = NULL;
+    for (uint64_t i = 0; i < len; i++) {
+        uint64_t cur = va + i;
+        if (cur < va) return 0;
+        uint64_t cpg = cur & ~PAGE_MASK;
+        if (cpg != pg) {
+            hp = resolve_el0_page(cpu, cpg, 0);
+            if (!hp) return 0;
+            pg = cpg;
+        }
+        out[i] = hp[cur & PAGE_MASK];
+    }
+    return 1;
+}
+
+static void fill_pattern_bytes(uint8_t *dst, const uint8_t *pat, uint32_t pat_len, uint64_t n) {
+    if (pat_len == 4 || pat_len == 8) {
+        uint64_t w = 0;
+        for (uint32_t i = 0; i < 8; i++) w |= (uint64_t)pat[i % pat_len] << (8 * i);
+        while (n >= 16) {
+            __asm__ volatile("stp %0, %0, [%1]" :: "r"(w), "r"(dst) : "memory");
+            dst += 16;
+            n -= 16;
+        }
+        while (n >= 8) {
+            __asm__ volatile("str %0, [%1]" :: "r"(w), "r"(dst) : "memory");
+            dst += 8;
+            n -= 8;
+        }
+        for (uint64_t i = 0; i < n; i++) dst[i] = pat[i % pat_len];
+        return;
+    }
+    uint64_t w0 = 0, w1 = 0;
+    for (uint32_t i = 0; i < 8; i++) w0 |= (uint64_t)pat[i] << (8 * i);
+    for (uint32_t i = 0; i < 8; i++) w1 |= (uint64_t)pat[8 + i] << (8 * i);
+    while (n >= 16) {
+        __asm__ volatile("stp %0, %1, [%2]" :: "r"(w0), "r"(w1), "r"(dst) : "memory");
+        dst += 16;
+        n -= 16;
+    }
+    for (uint64_t i = 0; i < n; i++) dst[i] = pat[i & 15u];
+}
+
+static int hle_memset_pattern(HvCpu *cpu, uint64_t dst, uint64_t pat_va, uint64_t len,
+                              uint32_t pat_len, uint64_t max_bytes) {
+    if (!len) return 0;
+    if (len > max_bytes) return 1;
+    uint8_t pat[16];
+    if (!read_guest_bytes(cpu, pat_va, pat, pat_len)) return 1;
+    uint8_t *dp[MAX_PAGES];
+    uint32_t nd = 0;
+    if (!resolve_range(cpu, dst, len, 1, dp, &nd)) return 1;
+    uint64_t off = dst & PAGE_MASK;
+    uint64_t rem = len;
+    for (uint32_t i = 0; i < nd && rem; i++) {
+        uint64_t chunk = PAGE_SIZE - off;
+        if (chunk > rem) chunk = rem;
+        fill_pattern_bytes(dp[i] + off, pat, pat_len, chunk);
+        off = 0;
+        rem -= chunk;
+    }
+    return 0;
+}
+
+static int scan_strlen_raw(HvCpu *cpu, uint64_t s, uint64_t max_bytes, uint64_t *out_len) {
+    uint64_t cur = s, left = max_bytes;
+    uint64_t pg = ~0ull;
+    const uint8_t *hp = NULL;
+    while (left) {
+        if (cur == ~0ull) return 0;
+        uint64_t cur_pg = cur & ~PAGE_MASK;
+        if (cur_pg != pg) {
+            hp = resolve_el0_page(cpu, cur_pg, 0);
+            if (!hp) return 0;
+            pg = cur_pg;
+        }
+        uint64_t off = cur & PAGE_MASK;
+        uint64_t chunk = PAGE_SIZE - off;
+        if (chunk > left) chunk = left;
+        const uint8_t *p = hp + off;
+        while (chunk >= 16) {
+            uint64_t v0, v1;
+            __asm__("ldp %0, %1, [%2]" : "=r"(v0), "=r"(v1) : "r"(p));
+            uint64_t z0 = zero_byte_mask(v0);
+            if (z0) {
+                *out_len = (cur - s) + (uint64_t)(__builtin_ctzll(z0) >> 3);
+                return 1;
+            }
+            uint64_t z1 = zero_byte_mask(v1);
+            if (z1) {
+                *out_len = (cur - s) + 8u + (uint64_t)(__builtin_ctzll(z1) >> 3);
+                return 1;
+            }
+            p += 16;
+            cur += 16;
+            chunk -= 16;
+            left -= 16;
+        }
+        while (chunk >= 8) {
+            uint64_t v = *(const u64_u *)p;
+            uint64_t z = zero_byte_mask(v);
+            if (z) {
+                *out_len = (cur - s) + (uint64_t)(__builtin_ctzll(z) >> 3);
+                return 1;
+            }
+            p += 8;
+            cur += 8;
+            chunk -= 8;
+            left -= 8;
+        }
+        while (chunk) {
+            if (*p == 0) {
+                *out_len = cur - s;
+                return 1;
+            }
+            p++;
+            cur++;
+            chunk--;
+            left--;
+        }
+    }
+    return 0;
+}
+
+static int hle_strlcpy(HvCpu *cpu, uint64_t dst, uint64_t src, uint64_t size, uint64_t max_bytes) {
+    uint64_t slen = 0;
+    if (!scan_strlen_raw(cpu, src, max_bytes, &slen)) return 1;
+    if (!size) {
+        cpu->x[0] = slen;
+        return 0;
+    }
+    uint64_t copy_n = slen < size - 1 ? slen : size - 1;
+    if (copy_n) {
+        uint8_t *sp[MAX_PAGES];
+        uint32_t ns = 0;
+        if (!resolve_range(cpu, src, copy_n, 0, sp, &ns)) return 1;
+        uint8_t *dp[MAX_PAGES];
+        uint32_t nd = 0;
+        uint64_t dst_len = copy_n + 1;
+        if (dst_len < copy_n) return 1;
+        if (!resolve_range(cpu, dst, dst_len, 1, dp, &nd)) return 1;
+        uint64_t soff = src & PAGE_MASK, doff = dst & PAGE_MASK, rem = copy_n;
+        uint32_t si = 0, di = 0;
+        while (rem) {
+            uint64_t sc = PAGE_SIZE - soff, dc = PAGE_SIZE - doff;
+            uint64_t chunk = rem;
+            if (chunk > sc) chunk = sc;
+            if (chunk > dc) chunk = dc;
+            copy_fwd(dp[di] + doff, sp[si] + soff, chunk);
+            rem -= chunk;
+            soff += chunk;
+            doff += chunk;
+            if (soff == PAGE_SIZE) soff = 0, si++;
+            if (doff == PAGE_SIZE) {
+                doff = 0;
+                di++;
+                if (!rem && di < nd) dp[di][0] = 0;
+            }
+        }
+        if (di < nd) dp[di][doff] = 0;
+    } else {
+        uint8_t *dp[1];
+        uint32_t f = 0;
+        if (!resolve_range(cpu, dst, 1, 1, dp, &f)) return 1;
+        dp[0][dst & PAGE_MASK] = 0;
+    }
+    cpu->x[0] = slen;
+    return 0;
+}
+
 int hv_hle_fast(HvCpu *cpu, uint32_t id) {
     HvMachine *m = cpu->m;
     if (!m || m->watch_va || m->watch_pa || m->log >= 3 || cpu->el != 0 || (cpu->sctlr_el1 & (3u << 24)))
@@ -608,6 +780,24 @@ int hv_hle_fast(HvCpu *cpu, uint32_t id) {
         break;
     case HV_HLE_MEMCHR:
         r = hle_memchr(cpu, cpu->x[0], (uint8_t)cpu->x[1], cpu->x[2], max_bytes);
+        break;
+    case HV_HLE_MEMSET_PAT4:
+        r = hle_memset_pattern(cpu, cpu->x[0], cpu->x[1], cpu->x[2], 4, max_bytes);
+        break;
+    case HV_HLE_MEMSET_PAT8:
+        r = hle_memset_pattern(cpu, cpu->x[0], cpu->x[1], cpu->x[2], 8, max_bytes);
+        break;
+    case HV_HLE_MEMSET_PAT16:
+        r = hle_memset_pattern(cpu, cpu->x[0], cpu->x[1], cpu->x[2], 16, max_bytes);
+        break;
+    case HV_HLE_STRLCPY:
+        r = hle_strlcpy(cpu, cpu->x[0], cpu->x[1], cpu->x[2], max_bytes);
+        break;
+    case HV_HLE_BCOPY:
+        if (cpu->x[2] <= max_bytes) {
+            r = hle_memmove(cpu, cpu->x[1], cpu->x[0], cpu->x[2]);
+            if (r == 0) cpu->x[0] = cpu->x[1]; /* bcopy tail-calls memmove, which returns dst in x0 */
+        }
         break;
     default:
         break;

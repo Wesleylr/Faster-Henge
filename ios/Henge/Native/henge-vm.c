@@ -44,6 +44,10 @@ static int identity_has_mac;
 
 static int account_compat;
 
+void henge_vm_set_host_thermal_pressure(int high) {
+    hv_set_host_thermal_pressure(high);
+}
+
 void henge_vm_set_account_compat(int on) {
     account_compat = on ? 1 : 0;
     if (account_compat) fprintf(stderr, "henge: Apple Account compatibility is on for the next boot\n");

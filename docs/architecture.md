@@ -44,6 +44,30 @@ translated block unchanged. Only these are rewritten:
 Each block has a hot part and a cold part, so the paths rarely taken don't sit
 between the ones that are.
 
+For a few exact, very hot runtime entries (`objc_msgSend`, `objc_retain` /
+`objc_release`, `swift_retain` / `swift_release`) the translator emits a native
+inline prefix instead of calling a C helper. `objc_msgSend` specializes the
+first probe of the guest class's own method cache (so the ObjC runtime's cache
+flushes and swizzling rules still apply); the reference-count paths inline a
+CAS only for non-tagged, non-side-table, default-RR objects and bail before a
+decrement could reach zero. Any unsupported pointer, cache miss or failed CAS
+falls through to the ordinary translation of the function. `HV_HLE_RT=0`
+disables these prefixes, and `HV_HLE_RT_STATS=1` makes generated code count
+inline hits/bails per CPU for the stats line (the installed counts are always
+shown when the stats line is printed).
+
+The first five signature-matched EL0 memory/string routines (`memmove`,
+`bzero`, `memset`, `memcmp`, `strlen`) also get bounded native fast paths:
+up to 256 bytes for copy/fill/compare and a 256-byte scan window for `strlen`,
+all in one 16 KB page with a valid EL0 L1 TLB entry. Overlap-safe copy,
+repeat-fill, 16-byte-pair compare and word-at-a-time NUL scans finish directly
+and return through the translated return table. Larger lengths, page crossings
+or the last 15 bytes of a page, TLB misses, read-only/unmapped buffers and
+big-endian EL0 leave for the existing C HLE helper; if that also refuses, the
+ordinary first instruction runs as before. `HV_HLE_RT_MEM=0` disables only
+these mem/string prefixes (they still require `HV_HLE_RT=1`). Their inline
+successes update the same per-routine HLE counters used by `HV_STATS`.
+
 Guest and host both use 16 KB pages, so guest RAM maps onto host pages directly.
 
 ## Device model
@@ -59,6 +83,18 @@ macOS draws through Apple's paravirtual GPU. iOS has no ParavirtualizedGraphics
 framework, so `devices/pvg_lite.c` takes the guest's command streams and
 `devices/pvg_metal.m` replays them with Metal.
 See [native Metal video sampling](video-metal.md) for the optional decoder path.
+
+The Metal replay keeps the guest GPU worker separate from the screen: swap and
+cursor control run on a display queue, the presenter has its own
+`MTLCommandQueue`, and pipeline compilation has a serial compile queue (which
+also owns the binary archive). Guest commits signal an `MTLSharedEvent` with
+their submit sequence and the presenter waits on the swap's sequence, so a
+frame is still sampled after the drawing submitted before it. Stamps come back
+through one commit-ordered list so an async compile cannot be jumped over by a
+later completion. `HV_PVG_MAX_INFLIGHT` (default 6, 0 disables) bounds the
+guest command buffers in flight. `HV_STALL_MS` logs slow execs as a whole;
+`HV_PVG_DETAIL=1` adds the per-resource/per-command breakdown (the detailed
+timers cost a clock read per record, so they are off by default).
 
 ## The trackpad
 

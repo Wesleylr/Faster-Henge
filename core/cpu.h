@@ -125,6 +125,12 @@ typedef struct HvCpu {
     uint64_t slots_base;     /* 0x580: m->slots, for 32-bit slot_index in hv_chain_thunk */
     uint64_t exit_x15_thunk; /* 0x588: hv_exit_x15, shared exit_req tail for put_ijc_jump */
     uint64_t cntv_ctl;       /* 0x590: inline-accessible for EL1 MRS CNTV_CTL_EL0 */
+    /* Optional (HV_HLE_RT_STATS) counts for translator-native runtime fast paths;
+       they sit in the alignment padding before tlb, so no layout shifts. */
+    uint64_t rt_hits[5];     /* 0x598 */
+    uint64_t rt_bails[5];    /* 0x5c0 */
+    /* Remaining aligned padding: HvStats* for generated inline HLE hit counters. */
+    uint64_t stats_ptr;      /* 0x5e8 */
     /* 0x600: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
@@ -260,6 +266,9 @@ typedef struct HvCpu {
 #define HV_CPU_MPIDR       0x570
 #define HV_CPU_CNTV_CVAL   0x578
 #define HV_CPU_CNTV_CTL    0x590
+#define HV_CPU_RT_HITS     0x598
+#define HV_CPU_RT_BAILS    0x5c0
+#define HV_CPU_STATS_PTR   0x5e8
 
 /* Indirect-branch cache: one table per block-flags value, 64K entries of 16 bytes,
    indexed by ((va ^ va >> 16) >> 2) so code at the same offset in different pages spreads out. */
@@ -314,6 +323,9 @@ _Static_assert(offsetof(HvCpu, amair_el1) == HV_CPU_AMAIR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, mpidr) == HV_CPU_MPIDR, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, cntv_cval) == HV_CPU_CNTV_CVAL, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, cntv_ctl) == HV_CPU_CNTV_CTL, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, rt_hits) == HV_CPU_RT_HITS, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, rt_bails) == HV_CPU_RT_BAILS, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, stats_ptr) == HV_CPU_STATS_PTR, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, excl_addr) == HV_CPU_EXCL_ADDR, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, el0_cnt) == HV_CPU_EL0_CNT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, excl_size) == HV_CPU_EXCL_SIZE, "HvCpu layout");

@@ -671,6 +671,8 @@ struct SessionView: View {
         JITBootstrap.releaseLingeringDebugger()
         Sharing.prepare()
         EngineTuning.apply()
+        let initialHeat = ProcessInfo.processInfo.thermalState
+        henge_vm_set_host_thermal_pressure((initialHeat == .serious || initialHeat == .critical) ? 1 : 0)
         henge_vm_set_display(UInt32(mac.screen.width), UInt32(mac.screen.height))
         if mac.isRetina {
             henge_vm_set_display_mm(UInt32(Device.retinaMM.width), UInt32(Device.retinaMM.height))
@@ -741,6 +743,7 @@ struct SessionView: View {
             let heat = ProcessInfo.processInfo.thermalState
             if heat.rawValue != thermalState.rawValue {
                 thermalState = heat
+                henge_vm_set_host_thermal_pressure((heat == .serious || heat == .critical) ? 1 : 0)
                 HengeLog.log("session", "thermal state: \(Self.thermalLabel(heat))")
             }
             if state == 2 {

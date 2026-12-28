@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""Generate masked-hash HLE signatures for Henge (no Apple bytes emitted).
+"""Generate masked-hash / exact-full HLE signatures for Henge (no Apple bytes emitted).
 
 Usage:
-  # Scan local macOS host's libsystem_platform.dylib (supports shared tails & data prefixes):
+  # Scan local macOS host system libraries:
   python3 tools/gen_hle_signatures.py --host
 
-  # Hash a standalone raw function binary (must be whole words, 32..4096 bytes):
+  # Hash a standalone raw function binary (whole words, 32..4096 bytes):
   python3 tools/gen_hle_signatures.py --raw memmove /path/to/memmove.bin
 
   # Optional shared-code prefix (--back N) or constant data prefix (--back N --data-len M):
   python3 tools/gen_hle_signatures.py --raw memset /path/to/enclosing.bin --back 96 --exit 104
-  python3 tools/gen_hle_signatures.py --raw memcmp /path/to/with_pre.bin --back 16 --data-len 16 --exit 100
+
+  # Exact full-span (non-leaf / FP / literal pool) hash:
+  python3 tools/gen_hle_signatures.py --raw sin /path/to/sin.bin --exact --back 80 --exit 0
+  # Whole-span hash with PC-relative fields masked (portable across OS builds):
+  python3 tools/gen_hle_signatures.py --raw strlcpy /path/to/strlcpy.bin --masked --back 0 --exit 1224
 
   # Output format:
-  #   default: HV_HLE_SIGS text file ("id flags length exit back data_len 0xprefix sha256hex")
+  #   default: HV_HLE_SIGS text file ("id flags flags2 length exit back data_len 0xprefix sha256hex")
   #   --c:     C HvHleSig initializer entries for core/hle_signatures.h
 """
 import argparse
@@ -23,28 +27,81 @@ import struct
 import sys
 
 RET = 0xD65F03C0
+RETS = (0xD65F03C0, 0xD65F0BFF, 0xD65F0FFF)
 MIN_BYTES = 32
 MAX_BYTES = 4096
 MAX_DATA_BYTES = 256
 FLAG_DATA_PREFIX = 1
+FLAG2_ANY = 2
+FLAG2_PREFIX = 4
 
 HOST_CANDIDATES = [
-    ("memmove", ["_platform_memmove"]),
-    ("bzero", ["__bzero", "_platform_bzero"]),
-    ("memset", ["_platform_memset"]),
-    ("memcmp", ["_platform_memcmp"]),
-    ("strlen", ["_platform_strlen"]),
-    ("strcmp", ["_platform_strcmp"]),
-    ("strncmp", ["_platform_strncmp"]),
-    ("strnlen", ["_platform_strnlen"]),
-    ("memchr", ["_platform_memchr"]),
+    ("memmove", ["_platform_memmove"], "/usr/lib/system/libsystem_platform.dylib"),
+    ("bzero", ["__bzero", "_platform_bzero"], "/usr/lib/system/libsystem_platform.dylib"),
+    ("memset", ["_platform_memset"], "/usr/lib/system/libsystem_platform.dylib"),
+    ("memcmp", ["_platform_memcmp"], "/usr/lib/system/libsystem_platform.dylib"),
+    ("strlen", ["_platform_strlen"], "/usr/lib/system/libsystem_platform.dylib"),
+    ("strcmp", ["_platform_strcmp"], "/usr/lib/system/libsystem_platform.dylib"),
+    ("strncmp", ["_platform_strncmp"], "/usr/lib/system/libsystem_platform.dylib"),
+    ("strnlen", ["_platform_strnlen"], "/usr/lib/system/libsystem_platform.dylib"),
+    ("memchr", ["_platform_memchr"], "/usr/lib/system/libsystem_platform.dylib"),
+    ("memset_pattern4", ["_platform_memset_pattern4"], "/usr/lib/system/libsystem_platform.dylib"),
+    ("memset_pattern8", ["_platform_memset_pattern8"], "/usr/lib/system/libsystem_platform.dylib"),
+    ("memset_pattern16", ["_platform_memset_pattern16"], "/usr/lib/system/libsystem_platform.dylib"),
+    ("strlcpy", ["strlcpy"], "/usr/lib/system/libsystem_c.dylib"),
+    ("bcopy", ["bcopy"], "/usr/lib/system/libsystem_c.dylib"),
+    ("crc32", ["crc32"], "/usr/lib/libz.1.dylib"),
+    ("crc32_z", ["crc32_z"], "/usr/lib/libz.1.dylib"),
+    ("adler32", ["adler32"], "/usr/lib/libz.1.dylib"),
+    ("adler32_z", ["adler32_z"], "/usr/lib/libz.1.dylib"),
+    ("uncompress", ["uncompress"], "/usr/lib/libz.1.dylib"),
+    ("compress2", ["compress2"], "/usr/lib/libz.1.dylib"),
+    ("compression_decode_buffer", ["compression_decode_buffer"], "/usr/lib/libcompression.dylib"),
+    ("compression_encode_buffer", ["compression_encode_buffer"], "/usr/lib/libcompression.dylib"),
+    ("sin", ["sin"], "/usr/lib/system/libsystem_m.dylib"),
+    ("cos", ["cos"], "/usr/lib/system/libsystem_m.dylib"),
+    ("tan", ["tan"], "/usr/lib/system/libsystem_m.dylib"),
+    ("exp", ["exp"], "/usr/lib/system/libsystem_m.dylib"),
+    ("log", ["log"], "/usr/lib/system/libsystem_m.dylib"),
+    ("pow", ["pow"], "/usr/lib/system/libsystem_m.dylib"),
+    ("atan2", ["atan2"], "/usr/lib/system/libsystem_m.dylib"),
+    ("fmod", ["fmod"], "/usr/lib/system/libsystem_m.dylib"),
+    ("sinf", ["sinf"], "/usr/lib/system/libsystem_m.dylib"),
+    ("cosf", ["cosf"], "/usr/lib/system/libsystem_m.dylib"),
+    ("expf", ["expf"], "/usr/lib/system/libsystem_m.dylib"),
+    ("logf", ["logf"], "/usr/lib/system/libsystem_m.dylib"),
+    ("powf", ["powf"], "/usr/lib/system/libsystem_m.dylib"),
 ]
+
+# Exact 64-byte prefixes for the runtime entries the translator turns into native
+# inline fast paths (no C helper). These are build-specific entry signatures; add
+# another entry from another OS build when its runtime differs.
+RUNTIME_PREFIX_CANDIDATES = [
+    ("objc_msgsend", "objc_msgSend", "/usr/lib/libobjc.A.dylib"),
+    ("objc_retain", "objc_retain", "/usr/lib/libobjc.A.dylib"),
+    ("objc_release", "objc_release", "/usr/lib/libobjc.A.dylib"),
+    ("swift_retain", "swift_retain", "/usr/lib/swift/libswiftCore.dylib"),
+    ("swift_release", "swift_release", "/usr/lib/swift/libswiftCore.dylib"),
+]
+
+# Very short tail-call wrappers cannot use a masked branch field safely: on
+# macOS 15 many unrelated "swap x0/x1; b ..." thunks share the same prefix.
+# Keep bcopy's exact raw 16-byte signature so a different build simply does not
+# match instead of being mistaken for bcopy.
+EXACT_SPAN_IDS = {"bcopy"}
 
 
 def signed(v: int, bits: int) -> int:
     v &= (1 << bits) - 1
     s = 1 << (bits - 1)
     return v - (1 << bits) if v & s else v
+
+
+def fnv1a_raw(data: bytes) -> int:
+    h = 0xCBF29CE484222325
+    for b in data[: min(32, len(data))]:
+        h = ((h ^ b) * 0x0100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
 
 
 def pc_relative_mask_ex(
@@ -79,7 +136,7 @@ def pc_relative_mask_ex(
     return 0
 
 
-def check_word(word: int, off: int, length: int, flags: int, back: int, data_len: int) -> str | None:
+def check_word(word: int, off: int, length: int, flags: int = 0, back: int = 0, data_len: int = 0) -> str | None:
     if pc_relative_mask_ex(word, off, length, flags, back, data_len):
         return f"masked@{off:#x}"
     if (word & 0xFC000000) == 0x94000000:
@@ -170,6 +227,17 @@ def prefix_hash(entry_data: bytes, length: int, flags: int = 0, back: int = 0, d
     return h
 
 
+def masked_prefix_hash(raw: bytes, length: int) -> int:
+    """FNV-1a of the first min(32, length) bytes of raw, PC-relative fields masked."""
+    h = 0xCBF29CE484222325
+    for i in range(min(8, length // 4)):
+        w = struct.unpack_from("<I", raw, i * 4)[0]
+        mw = w & ~pc_relative_mask_ex(w, i * 4, length, 0, 0, 0)
+        for b in struct.pack("<I", mw):
+            h = ((h ^ b) * 0x0100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
 def digest(
     entry_data: bytes,
     flags: int = 0,
@@ -200,19 +268,34 @@ def find_exit(data: bytes) -> int | None:
     return None
 
 
+ENUM_NAMES = {
+    "memset_pattern4": "HV_HLE_MEMSET_PAT4",
+    "memset_pattern8": "HV_HLE_MEMSET_PAT8",
+    "memset_pattern16": "HV_HLE_MEMSET_PAT16",
+    "strlcpy": "HV_HLE_STRLCPY",
+    "compression_decode_buffer": "HV_HLE_COMP_DECODE",
+    "compression_encode_buffer": "HV_HLE_COMP_ENCODE",
+    "objc_msgsend": "HV_HLE_OBJC_MSGSEND",
+}
+
+
 def format_entry(
-    rid: str, flags: int, length: int, exit_off: int, back: int, data_len: int, pref: int, dig: bytes, as_c: bool
+    rid: str, flags: int, flags2: int, length: int, exit_off: int, back: int, data_len: int,
+    pref: int, dig: bytes, as_c: bool
 ) -> str:
     if not as_c:
-        return f"{rid} {flags} {length} {exit_off} {back} {data_len} {pref:#018x} {dig.hex()}"
+        return f"{rid} {flags} {flags2} {length} {exit_off} {back} {data_len} {pref:#018x} {dig.hex()}"
     rows = []
     for i in range(0, 32, 8):
         rows.append("            " + ", ".join(f"0x{b:02x}" for b in dig[i : i + 8]) + ",")
-    enum_name = f"HV_HLE_{rid.upper()}"
+    enum_name = ENUM_NAMES.get(rid, f"HV_HLE_{rid.upper()}")
+    f2_name = {FLAG2_ANY: "HV_HLE_SIG_ANY", FLAG2_PREFIX: "HV_HLE_SIG_MASKED"}.get(flags2, str(flags2))
+    f2_field = f"        .flags2 = {f2_name},\n" if flags2 else ""
     return (
         "    {\n"
         f"        .id = {enum_name},\n"
         f"        .flags = {flags},\n"
+        f"{f2_field}"
         f"        .length = {length},\n"
         f"        .exit = {exit_off},\n"
         f"        .back = {back},\n"
@@ -225,78 +308,195 @@ def format_entry(
     )
 
 
-def try_host_symbol(lib: ctypes.CDLL, rid: str, sym: str):
+def analyze_exact(addr: int, room: int) -> tuple[int, int, int] | None:
+    """BFS over reachable instructions, returning (back, length, exit_off) for exact full-span hash."""
+    cap = min(MAX_BYTES, room)
+    buf = bytes((ctypes.c_ubyte * cap).from_address(addr))
+    words = struct.unpack("<" + "I" * (cap // 4), buf)
+    visited = set()
+    todo = [0]
+    max_code_end = 0
+    max_data_ref = 0
+    min_data_ref = 0
+    first_exit = None
+    while todo:
+        off = todo.pop()
+        if off < 0 or off >= cap or off in visited:
+            continue
+        visited.add(off)
+        w = words[off // 4]
+        if off + 4 > max_code_end:
+            max_code_end = off + 4
+        if w in RETS:
+            if first_exit is None and off > 0:
+                first_exit = off
+            continue
+        nxt = off + 4
+        if (w & 0xFC000000) == 0x94000000:  # BL: external call, falls through
+            todo.append(nxt)
+        elif (w & 0x7C000000) == 0x14000000:  # B: if outside function, terminal tail call
+            t = off + 4 * signed(w & 0x03FFFFFF, 26)
+            if 0 <= t < cap:
+                todo.append(t)
+        elif (w & 0xFF000000) == 0x54000000:  # B.cond
+            todo.append(off + 4 * signed((w >> 5) & 0x7FFFF, 19))
+            todo.append(nxt)
+        elif (w & 0x7E000000) == 0x34000000:  # CBZ/CBNZ
+            todo.append(off + 4 * signed((w >> 5) & 0x7FFFF, 19))
+            todo.append(nxt)
+        elif (w & 0x7E000000) == 0x36000000:  # TBZ/TBNZ
+            todo.append(off + 4 * signed((w >> 5) & 0x3FFF, 14))
+            todo.append(nxt)
+        elif (w & 0x9F000000) == 0x10000000:  # ADR
+            imm = signed((((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3), 21)
+            t = off + imm
+            if t >= 0:
+                max_data_ref = max(max_data_ref, t + 16)
+            else:
+                min_data_ref = min(min_data_ref, t)
+            todo.append(nxt)
+        elif (w & 0x9F000000) == 0x90000000:  # ADRP
+            todo.append(nxt)
+        elif (w & 0x3B000000) == 0x18000000:  # literal load
+            imm = 4 * signed((w >> 5) & 0x7FFFF, 19)
+            t = off + imm
+            if t >= 0:
+                max_data_ref = max(max_data_ref, t + 16)
+            else:
+                min_data_ref = min(min_data_ref, t)
+            todo.append(nxt)
+        elif (w & 0xFE000000) == 0xD6000000:  # reg branch / ret
+            if (w & 0xFFFFFC1F) in (0xD61F0000, 0xD63F0000, 0xD65F0000):
+                continue
+            todo.append(nxt)
+        elif (w & 0xFF000000) == 0xD4000000:  # exception
+            continue
+        else:
+            todo.append(nxt)
+    back = (-min_data_ref + 3) & ~3 if min_data_ref < 0 else 0
+    length = max(max_code_end, max_data_ref)
+    length = (length + 3) & ~3
+    span = back + length
+    if length < 16 or length > MAX_BYTES or span > MAX_BYTES or back > MAX_BYTES:
+        return None
+    if first_exit is None:
+        # Allow leaf stubs like bcopy ending in a tail B: use offset of tail B.
+        first_exit = max_code_end - 4
+    return back, length, first_exit
+
+
+def try_host_exact(lib: ctypes.CDLL, rid: str, sym: str) -> tuple | None:
     addr = ctypes.cast(getattr(lib, sym), ctypes.c_void_p).value
-    buf = bytes((ctypes.c_ubyte * MAX_BYTES).from_address(addr))
-    end = MAX_BYTES
-    for off in range(MIN_BYTES, MAX_BYTES, 4):
-        if struct.unpack_from("<I", buf, off)[0] == 0:
-            end = off
-            break
-    # 1. Strict self-contained leaf
-    for tlen in range(end, MIN_BYTES - 1, -4):
-        exit_off = find_exit(buf[:tlen])
-        if exit_off is not None and check_eligible(buf[:tlen], exit_off) is None:
-            fn = buf[:tlen]
-            return 0, tlen, exit_off, 0, 0, prefix_hash(fn, tlen), digest(fn)
-    # 2. Shared enclosing code prefix (e.g. memset sharing bzero's body)
-    if rid == "memset":
-        bz = ctypes.cast(lib.__bzero, ctypes.c_void_p).value
-        if 0 < addr - bz <= 1024 and (addr - bz) % 4 == 0:
-            back = addr - bz
-            pre = bytes((ctypes.c_ubyte * back).from_address(bz))
-            for tlen in range(end, MIN_BYTES - 1, -4):
-                exit_off = find_exit(buf[:tlen])
-                if exit_off is not None and check_eligible(buf[:tlen], exit_off, 0, back, 0, pre) is None:
-                    total = back + tlen
-                    return 0, total, exit_off, back, 0, prefix_hash(buf[:tlen], total, 0, back, 0), digest(buf[:tlen], 0, back, 0, b"", pre)
-    # 3. Single constant data window referenced by ADR/LDRlit before entry (memcmp / strlen)
-    for tlen in range(end, MIN_BYTES - 1, -4):
-        last = struct.unpack_from("<I", buf, tlen - 4)[0]
-        if last != RET and (last & 0xFC000000) != 0x14000000:
-            continue
-        exit_off = find_exit(buf[:tlen])
-        if exit_off is None:
-            continue
-        targets = []
-        ok_shape = True
-        for off in range(0, tlen, 4):
-            w = struct.unpack_from("<I", buf, off)[0]
-            if (w & 0x1F000000) == 0x10000000 and (w >> 31) == 0:
-                imm = signed((((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3), 21)
-                t = off + imm
-                if t < 0:
-                    targets.append(t)
-                    continue
-            if (w & 0x3B000000) == 0x18000000:
-                t = off + 4 * signed((w >> 5) & 0x7FFFF, 19)
-                if t < 0:
-                    targets.append(t)
-                    continue
-            if check_word(w, off, tlen, 0, 0, 0) is not None:
-                ok_shape = False
+    room = 0x4000 - (addr & 0x3FFF)
+    res = analyze_exact(addr, room)
+    if res is None:
+        return None
+    back, length, exit_off = res
+    span = back + length
+    if addr - back < (addr & ~0xFFF):
+        # Don't cross page boundary before entry.
+        return None
+    raw = bytes((ctypes.c_ubyte * span).from_address(addr - back))
+    pref = fnv1a_raw(raw)
+    dig = hashlib.sha256(raw).digest()
+    return 0, FLAG2_ANY, length, exit_off, back, 0, pref, dig
+
+
+def try_host_masked(lib: ctypes.CDLL, rid: str, sym: str) -> tuple | None:
+    """Whole-function span with PC-relative fields masked (build tolerant)."""
+    addr = ctypes.cast(getattr(lib, sym), ctypes.c_void_p).value
+    room = 0x4000 - (addr & 0x3FFF)
+    res = analyze_exact(addr, room)
+    if res is None:
+        return None
+    back, length, exit_off = res
+    span = back + length
+    if back > 0 and addr - back < (addr & ~0xFFF):
+        return None
+    raw = bytes((ctypes.c_ubyte * span).from_address(addr - back))
+    pref = masked_prefix_hash(raw, span)
+    dig = digest(raw)
+    return 0, FLAG2_PREFIX, length, exit_off, back, 0, pref, dig
+
+
+def try_host_symbol(lib: ctypes.CDLL, rid: str, sym: str, exact_only: bool = False):
+    addr = ctypes.cast(getattr(lib, sym), ctypes.c_void_p).value
+    if not exact_only:
+        buf = bytes((ctypes.c_ubyte * MAX_BYTES).from_address(addr))
+        end = MAX_BYTES
+        for off in range(MIN_BYTES, MAX_BYTES, 4):
+            if struct.unpack_from("<I", buf, off)[0] == 0:
+                end = off
                 break
-        if ok_shape and targets:
-            lo = min(targets)
-            hi = max(targets)
-            back = -lo
-            span_len = 16 if hi == lo else (hi - lo + 16)
-            if span_len == 16 and rid in ("strlen", "strnlen", "memchr"):
-                span_len = 32  # lane-index/lookup table at [entry - back, entry - back + 32)
-            if back <= 4096 and span_len <= back and span_len <= MAX_DATA_BYTES and back % 4 == 0 and span_len % 4 == 0:
-                pre_data = bytes((ctypes.c_ubyte * span_len).from_address(addr - back))
-                if check_eligible(buf[:tlen], exit_off, FLAG_DATA_PREFIX, back, span_len) is None:
-                    pref = prefix_hash(buf[:tlen], tlen, FLAG_DATA_PREFIX, back, span_len)
-                    dig = digest(buf[:tlen], FLAG_DATA_PREFIX, back, span_len, pre_data)
-                    return FLAG_DATA_PREFIX, tlen, exit_off, back, span_len, pref, dig
-    return None
+        # 1. Strict self-contained leaf
+        for tlen in range(end, MIN_BYTES - 1, -4):
+            exit_off = find_exit(buf[:tlen])
+            if exit_off is not None and check_eligible(buf[:tlen], exit_off) is None:
+                fn = buf[:tlen]
+                return 0, 0, tlen, exit_off, 0, 0, prefix_hash(fn, tlen), digest(fn)
+        # 2. Shared enclosing code prefix (e.g. memset sharing bzero's body)
+        if rid == "memset":
+            bz = ctypes.cast(lib.__bzero, ctypes.c_void_p).value
+            if 0 < addr - bz <= 1024 and (addr - bz) % 4 == 0:
+                back = addr - bz
+                pre = bytes((ctypes.c_ubyte * back).from_address(bz))
+                for tlen in range(end, MIN_BYTES - 1, -4):
+                    exit_off = find_exit(buf[:tlen])
+                    if exit_off is not None and check_eligible(buf[:tlen], exit_off, 0, back, 0, pre) is None:
+                        total = back + tlen
+                        return 0, 0, total, exit_off, back, 0, prefix_hash(buf[:tlen], total, 0, back, 0), digest(buf[:tlen], 0, back, 0, b"", pre)
+        # 3. Single constant data window referenced by ADR/LDRlit before entry (memcmp / strlen / ...)
+        for tlen in range(end, MIN_BYTES - 1, -4):
+            last = struct.unpack_from("<I", buf, tlen - 4)[0]
+            if last != RET and (last & 0xFC000000) != 0x14000000:
+                continue
+            exit_off = find_exit(buf[:tlen])
+            if exit_off is None:
+                continue
+            targets = []
+            ok_shape = True
+            for off in range(0, tlen, 4):
+                w = struct.unpack_from("<I", buf, off)[0]
+                if (w & 0x1F000000) == 0x10000000 and (w >> 31) == 0:
+                    imm = signed((((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3), 21)
+                    t = off + imm
+                    if t < 0:
+                        targets.append(t)
+                        continue
+                if (w & 0x3B000000) == 0x18000000:
+                    t = off + 4 * signed((w >> 5) & 0x7FFFF, 19)
+                    if t < 0:
+                        targets.append(t)
+                        continue
+                if check_word(w, off, tlen, 0, 0, 0) is not None:
+                    ok_shape = False
+                    break
+            if ok_shape and targets:
+                lo = min(targets)
+                hi = max(targets)
+                back = -lo
+                span_len = 16 if hi == lo else (hi - lo + 16)
+                if span_len == 16 and rid in ("strlen", "strnlen", "memchr"):
+                    span_len = 32
+                if back <= 4096 and span_len <= back and span_len <= MAX_DATA_BYTES and back % 4 == 0 and span_len % 4 == 0:
+                    pre_data = bytes((ctypes.c_ubyte * span_len).from_address(addr - back))
+                    if check_eligible(buf[:tlen], exit_off, FLAG_DATA_PREFIX, back, span_len) is None:
+                        pref = prefix_hash(buf[:tlen], tlen, FLAG_DATA_PREFIX, back, span_len)
+                        dig = digest(buf[:tlen], FLAG_DATA_PREFIX, back, span_len, pre_data)
+                        return FLAG_DATA_PREFIX, 0, tlen, exit_off, back, span_len, pref, dig
+    # 4. Whole-function span with PC-relative fields masked (non-leaf / FP /
+    #    literal pools; tolerates relocation/layout changes between OS builds)
+    return try_host_exact(lib, rid, sym) if rid in EXACT_SPAN_IDS else try_host_masked(lib, rid, sym)
 
 
 def scan_host(as_c: bool) -> list[str]:
-    lib = ctypes.CDLL("/usr/lib/system/libsystem_platform.dylib")
+    libs = {}
     out = []
     seen = set()
-    for rid, names in HOST_CANDIDATES:
+    for rid, names, libpath in HOST_CANDIDATES:
+        if libpath not in libs:
+            libs[libpath] = ctypes.CDLL(libpath)
+        lib = libs[libpath]
         for sym in names:
             try:
                 getattr(lib, sym)
@@ -304,24 +504,43 @@ def scan_host(as_c: bool) -> list[str]:
                 continue
             res = try_host_symbol(lib, rid, sym)
             if res:
-                flags, length, exit_off, back, data_len, pref, dig = res
-                key = (rid, flags, length, exit_off, back, data_len, pref, dig)
+                flags, flags2, length, exit_off, back, data_len, pref, dig = res
+                key = (rid, flags, flags2, length, exit_off, back, data_len, pref, dig)
                 if key not in seen:
                     seen.add(key)
-                    out.append(format_entry(rid, flags, length, exit_off, back, data_len, pref, dig, as_c))
-                print(f"# OK {sym} -> {rid} flags={flags} len={length} exit={exit_off} back={back} data_len={data_len}", file=sys.stderr)
+                    out.append(format_entry(rid, flags, flags2, length, exit_off, back, data_len, pref, dig, as_c))
+                print(f"# OK {sym} -> {rid} flags={flags} flags2={flags2} len={length} exit={exit_off} back={back} data_len={data_len}", file=sys.stderr)
             else:
                 print(f"# SKIP {sym} ({rid})", file=sys.stderr)
+    for rid, sym, libpath in RUNTIME_PREFIX_CANDIDATES:
+        if libpath not in libs:
+            libs[libpath] = ctypes.CDLL(libpath)
+        lib = libs[libpath]
+        try:
+            addr = ctypes.cast(getattr(lib, sym), ctypes.c_void_p).value
+        except AttributeError:
+            print(f"# SKIP {sym} ({rid})", file=sys.stderr)
+            continue
+        raw = bytes((ctypes.c_ubyte * 64).from_address(addr))
+        pref = masked_prefix_hash(raw, 64)
+        dig = digest(raw)
+        key = (rid, 0, FLAG2_PREFIX, 64, 0, 0, 0, pref, dig)
+        if key not in seen:
+            seen.add(key)
+            out.append(format_entry(rid, 0, FLAG2_PREFIX, 64, 0, 0, 0, pref, dig, as_c))
+        print(f"# OK {sym} -> {rid} masked-prefix=64", file=sys.stderr)
     return out
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--host", action="store_true", help="Scan host libsystem_platform.dylib")
+    ap.add_argument("--host", action="store_true", help="Scan host system libraries")
     ap.add_argument("--raw", nargs=2, metavar=("ID", "FILE"), help="Hash a standalone binary")
     ap.add_argument("--back", type=int, default=0, help="Prefix bytes before entry")
     ap.add_argument("--data-len", type=int, default=0, help="Constant data bytes at entry-back (enables DATA_PREFIX)")
-    ap.add_argument("--exit", type=int, default=0, help="Explicit RET offset relative to entry")
+    ap.add_argument("--exit", type=int, default=0, help="Explicit exit offset relative to entry")
+    ap.add_argument("--exact", action="store_true", help="Exact raw full-span hash (flags2=HV_HLE_SIG_ANY)")
+    ap.add_argument("--masked", action="store_true", help="Whole-span hash with PC-relative fields masked")
     ap.add_argument("--c", action="store_true", help="Emit C HvHleSig initializers")
     args = ap.parse_args()
 
@@ -331,11 +550,38 @@ def main() -> int:
         return 0
     if args.raw:
         rid, path = args.raw
-        if rid not in {r for r, _ in HOST_CANDIDATES}:
+        if rid not in {r for r, _, _ in HOST_CANDIDATES} and rid not in {r for r, _, _ in RUNTIME_PREFIX_CANDIDATES}:
             print(f"error: unknown id {rid!r}", file=sys.stderr)
             return 2
         with open(path, "rb") as f:
             data = f.read()
+        if args.masked:
+            back = args.back
+            after = len(data) - back
+            if back < 0 or back % 4 != 0 or after < 16 or len(data) > MAX_BYTES:
+                print("error: raw masked file has invalid back/span", file=sys.stderr)
+                return 1
+            entry_data = data[back:]
+            exit_off = args.exit or find_exit(entry_data) or 0
+            if exit_off and (exit_off >= after or exit_off % 4 != 0):
+                print("error: invalid exit offset", file=sys.stderr)
+                return 1
+            pref = masked_prefix_hash(data, len(data))
+            dig = digest(data)
+            print(format_entry(rid, 0, FLAG2_PREFIX, after, exit_off, back, 0, pref, dig, args.c))
+            return 0
+        if args.exact:
+            back = args.back
+            span = len(data)
+            if back > len(data) or span - back < 16:
+                print("error: raw exact file too short", file=sys.stderr)
+                return 1
+            entry_data = data[back:]
+            exit_off = args.exit or 0
+            pref = fnv1a_raw(data)
+            dig = hashlib.sha256(data).digest()
+            print(format_entry(rid, 0, FLAG2_ANY, len(entry_data), exit_off, back, 0, pref, dig, args.c))
+            return 0
         flags = FLAG_DATA_PREFIX if args.data_len else 0
         if flags:
             if args.back <= 0 or args.data_len <= 0 or len(data) < args.back + MIN_BYTES:
@@ -357,7 +603,7 @@ def main() -> int:
             return 1
         pref = prefix_hash(entry_data, out_len, flags, args.back, args.data_len)
         dig = digest(entry_data, flags, args.back, args.data_len, pre_data, pre_code)
-        print(format_entry(rid, flags, out_len, exit_off, args.back, args.data_len, pref, dig, args.c))
+        print(format_entry(rid, flags, 0, out_len, exit_off, args.back, args.data_len, pref, dig, args.c))
         return 0
     ap.print_help()
     return 2

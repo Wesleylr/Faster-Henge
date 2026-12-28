@@ -30,6 +30,37 @@ static struct { uintptr_t off; uint32_t n; } slots[SLOTS];
 static uint64_t total, idle, jit, other_image, unknown;
 static uintptr_t image_base;
 static int words_on;
+static int guest_on;
+
+/* HV_PROF_IOS_GUEST=1: count sampled translated-code PCs by the guest block VA
+   they belong to, so the hot guest functions can be symbolized afterwards. */
+#define GUEST_SLOTS 8192
+static struct { uint64_t va; uint32_t n; } guest_slots[GUEST_SLOTS];
+static uint64_t guest_lost;
+static uint64_t thread_samples[MAX_THREADS], thread_idle[MAX_THREADS];
+
+static uint64_t guest_va_for_pc(HvMachine *m, uintptr_t pc) {
+    if (!m || !m->blocks) return 0;
+    int hi = (int)__atomic_load_n(&m->nblocks, __ATOMIC_ACQUIRE) - 1;
+    if (hi < 0) return 0;
+    int lo = 0;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) / 2;
+        if ((uintptr_t)m->blocks[mid].code <= pc) lo = mid;
+        else hi = mid - 1;
+    }
+    if ((uintptr_t)m->blocks[lo].code > pc) return 0;
+    return m->blocks[lo].va;
+}
+
+static void count_guest_va(uint64_t va) {
+    uint32_t h = (uint32_t)((va >> 2) * 2654435761u) % GUEST_SLOTS;
+    for (int k = 0; k < 64; k++, h = (h + 1) % GUEST_SLOTS) {
+        if (guest_slots[h].n && guest_slots[h].va == va) { guest_slots[h].n++; return; }
+        if (!guest_slots[h].n) { guest_slots[h].va = va, guest_slots[h].n = 1; return; }
+    }
+    guest_lost++;
+}
 
 /* HV_PROF_IOS=2: the translated instruction under each JIT sample, by its encoding */
 #define WORD_SLOTS 16384
@@ -109,6 +140,27 @@ static void dump(void) {
     fprintf(stderr, "hvprof: %llu samples, idle %.1f%%, of busy: jit %.1f%%, other images %.1f%%, base %#lx\n",
             (unsigned long long)total, total ? 100.0 * idle / total : 0, busy ? 100.0 * jit / busy : 0,
             busy ? 100.0 * other_image / busy : 0, (unsigned long)image_base);
+    int nt = atomic_load(&nthreads);
+    for (int i = 0; i < nt && i < MAX_THREADS; i++) {
+        uint64_t ts = thread_samples[i];
+        fprintf(stderr, "hvprof: cpu[%d] busy %.1f%% (%llu samples)%s", i,
+                ts ? 100.0 * (double)(ts - thread_idle[i]) / (double)ts : 0.0,
+                (unsigned long long)ts, i + 1 == nt ? "\n" : "  ");
+    }
+    if (guest_on) {
+        fprintf(stderr, "hvprof-gu: guest-block samples, lost %llu\n", (unsigned long long)guest_lost);
+        for (int k = 0; k < 60; k++) {
+            int best = -1;
+            for (int i = 0; i < GUEST_SLOTS; i++)
+                if (guest_slots[i].n && (best < 0 || guest_slots[i].n > guest_slots[best].n)) best = i;
+            if (best < 0) break;
+            fprintf(stderr, "hvprof-gu: %5.2f%% %#llx\n", busy ? 100.0 * guest_slots[best].n / busy : 0,
+                    (unsigned long long)guest_slots[best].va);
+            guest_slots[best].n = 0;
+        }
+        memset(guest_slots, 0, sizeof guest_slots);
+        guest_lost = 0;
+    }
     for (int i = 0; i < 40 && sorted[i].n; i++)
         fprintf(stderr, "hvprof: %5.2f%% +%#lx\n", busy ? 100.0 * sorted[i].n / busy : 0, (unsigned long)sorted[i].off);
     static __typeof__(other[0]) osorted[OTHER_SLOTS];
@@ -120,6 +172,8 @@ static void dump(void) {
     memset(other, 0, sizeof other);
     memset(slots, 0, sizeof slots);
     total = idle = jit = other_image = unknown = 0;
+    memset(thread_samples, 0, sizeof thread_samples);
+    memset(thread_idle, 0, sizeof thread_idle);
 }
 
 static void *sampler(void *unused) {
@@ -136,7 +190,8 @@ static void *sampler(void *unused) {
             mach_msg_type_number_t ni = THREAD_BASIC_INFO_COUNT;
             if (thread_info(threads[i], THREAD_BASIC_INFO, (thread_info_t)&ti, &ni) != KERN_SUCCESS) continue;
             total++;
-            if (ti.run_state != TH_STATE_RUNNING) { idle++; continue; }
+            thread_samples[i]++;
+            if (ti.run_state != TH_STATE_RUNNING) { idle++; thread_idle[i]++; continue; }
             arm_thread_state64_t st;
             mach_msg_type_number_t sn = ARM_THREAD_STATE64_COUNT;
             if (thread_get_state(threads[i], ARM_THREAD_STATE64, (thread_state_t)&st, &sn) != KERN_SUCCESS) { unknown++; continue; }
@@ -144,6 +199,10 @@ static void *sampler(void *unused) {
             if (pc >= lo && pc < hi) {
                 jit++;
                 if (words_on) count_word(*(const volatile uint32_t *)(pc + (uintptr_t)m->jit.rw_diff)); /* the writable alias: always readable */
+                if (guest_on) {
+                    uint64_t va = guest_va_for_pc(m, pc);
+                    if (va) count_guest_va(va);
+                }
             } else count_host(pc);
         }
         if (++ticks % (uint64_t)(secs * 1000) == 0) dump();
@@ -156,6 +215,7 @@ void hv_prof_ios_start(void) {
     if (started++) return;
     if (!getenv("HV_PROF_IOS")) return;
     words_on = atoi(getenv("HV_PROF_IOS")) >= 2;
+    guest_on = getenv("HV_PROF_IOS_GUEST") && atoi(getenv("HV_PROF_IOS_GUEST")) != 0;
     Dl_info info;
     if (dladdr((void *)hv_prof_ios_start, &info)) image_base = (uintptr_t)info.dli_fbase;
     hv_prof_register = reg;

@@ -13,29 +13,82 @@
 
 static HvHleSig g_table[HV_HLE_MAX_TABLE];
 static uint32_t g_table_count;
-static uint32_t g_enabled_mask;
+static uint64_t g_enabled_mask;
 static uint32_t g_min_after_words;
 static uint32_t g_max_bytes = HV_HLE_DEFAULT_MAX_BYTES;
 static int g_inited;
 
 static const char *const id_names[HV_HLE_COUNT] = {
-    "memmove", "bzero", "memset", "memcmp", "strlen",
-    "strcmp", "strncmp", "strnlen", "memchr",
+    [HV_HLE_MEMMOVE] = "memmove",
+    [HV_HLE_BZERO] = "bzero",
+    [HV_HLE_MEMSET] = "memset",
+    [HV_HLE_MEMCMP] = "memcmp",
+    [HV_HLE_STRLEN] = "strlen",
+    [HV_HLE_STRCMP] = "strcmp",
+    [HV_HLE_STRNCMP] = "strncmp",
+    [HV_HLE_STRNLEN] = "strnlen",
+    [HV_HLE_MEMCHR] = "memchr",
+    [HV_HLE_MEMSET_PAT4] = "memset_pattern4",
+    [HV_HLE_MEMSET_PAT8] = "memset_pattern8",
+    [HV_HLE_MEMSET_PAT16] = "memset_pattern16",
+    [HV_HLE_STRLCPY] = "strlcpy",
+    [HV_HLE_BCOPY] = "bcopy",
+    [HV_HLE_CRC32] = "crc32",
+    [HV_HLE_CRC32_Z] = "crc32_z",
+    [HV_HLE_ADLER32] = "adler32",
+    [HV_HLE_ADLER32_Z] = "adler32_z",
+    [HV_HLE_UNCOMPRESS] = "uncompress",
+    [HV_HLE_COMPRESS2] = "compress2",
+    [HV_HLE_COMP_DECODE] = "compression_decode_buffer",
+    [HV_HLE_COMP_ENCODE] = "compression_encode_buffer",
+    [HV_HLE_SIN] = "sin",
+    [HV_HLE_COS] = "cos",
+    [HV_HLE_TAN] = "tan",
+    [HV_HLE_EXP] = "exp",
+    [HV_HLE_LOG] = "log",
+    [HV_HLE_POW] = "pow",
+    [HV_HLE_ATAN2] = "atan2",
+    [HV_HLE_FMOD] = "fmod",
+    [HV_HLE_SINF] = "sinf",
+    [HV_HLE_COSF] = "cosf",
+    [HV_HLE_EXPF] = "expf",
+    [HV_HLE_LOGF] = "logf",
+    [HV_HLE_POWF] = "powf",
+    [HV_HLE_OBJC_MSGSEND] = "objc_msgSend",
+    [HV_HLE_OBJC_RETAIN] = "objc_retain",
+    [HV_HLE_OBJC_RELEASE] = "objc_release",
+    [HV_HLE_SWIFT_RETAIN] = "swift_retain",
+    [HV_HLE_SWIFT_RELEASE] = "swift_release",
+    [HV_HLE_OBJECT_GET_CLASS] = "object_getClass",
 };
 
 const char *hv_hle_name(uint8_t id) {
-    return id < HV_HLE_COUNT ? id_names[id] : "?";
+    return (id < HV_HLE_COUNT && id_names[id]) ? id_names[id] : "?";
+}
+
+static int is_exact_full(const HvHleSig *s) {
+    return (s->flags2 & HV_HLE_SIG_ANY) != 0;
+}
+
+static int is_masked_prefix(const HvHleSig *s) {
+    return (s->flags2 & HV_HLE_SIG_PREFIX) != 0;
 }
 
 static uint32_t sig_after_bytes(const HvHleSig *s) {
+    if (is_exact_full(s) || is_masked_prefix(s)) return (uint32_t)s->length;
     return (s->flags & HV_HLE_SIG_DATA_PREFIX) ? s->length : (uint32_t)(s->length - s->back);
 }
 
+static uint32_t sig_span_bytes(const HvHleSig *s) {
+    if (is_exact_full(s)) return (uint32_t)s->back + (uint32_t)s->length;
+    return (s->flags & HV_HLE_SIG_DATA_PREFIX) ? s->length : (uint32_t)s->length;
+}
+
 static void refresh_bounds(void) {
-    uint32_t mask = 0;
+    uint64_t mask = 0;
     uint32_t minw = ~0u;
     for (uint32_t i = 0; i < g_table_count; i++) {
-        if (g_table[i].id < HV_HLE_COUNT) mask |= 1u << g_table[i].id;
+        if (g_table[i].id < HV_HLE_COUNT) mask |= 1ull << g_table[i].id;
         uint32_t w = sig_after_bytes(&g_table[i]) / 4u;
         if (w < minw) minw = w;
     }
@@ -45,7 +98,7 @@ static void refresh_bounds(void) {
 
 static int parse_id(const char *s, uint8_t *out) {
     for (uint8_t i = 0; i < HV_HLE_COUNT; i++) {
-        if (!strcmp(s, id_names[i])) {
+        if (id_names[i] && !strcmp(s, id_names[i])) {
             *out = i;
             return 0;
         }
@@ -71,9 +124,27 @@ static int parse_hex32(const char *s, uint8_t out[32]) {
 }
 
 static int valid_sig(const HvHleSig *s) {
-    if (!s || s->id >= HV_HLE_COUNT || (s->flags & ~HV_HLE_SIG_DATA_PREFIX)) return 0;
-    if (s->length < HV_HLE_MIN_BYTES || s->length > HV_HLE_MAX_SIG_BYTES || (s->length & 3u)) return 0;
-    if ((s->back & 3u) || (s->data_len & 3u) || s->back > HV_HLE_MAX_SIG_BYTES) return 0;
+    if (!s || s->id >= HV_HLE_COUNT || !id_names[s->id]) return 0;
+    if ((s->flags & ~HV_HLE_SIG_DATA_PREFIX) ||
+        (s->flags2 & ~(HV_HLE_SIG_ANY | HV_HLE_SIG_PREFIX)) ||
+        ((s->flags2 & HV_HLE_SIG_ANY) && (s->flags2 & HV_HLE_SIG_PREFIX))) return 0;
+    if ((s->length & 3u) || (s->back & 3u)) return 0;
+    if (is_masked_prefix(s)) {
+        uint32_t span = (uint32_t)s->back + (uint32_t)s->length;
+        if (s->flags != 0 || s->data_len != 0) return 0;
+        if (s->length < 16u || s->length > HV_HLE_MAX_SIG_BYTES || span > HV_HLE_MAX_SIG_BYTES) return 0;
+        if (s->exit && ((s->exit & 3u) || s->exit >= s->length)) return 0;
+        return 1;
+    }
+    if (is_exact_full(s)) {
+        uint32_t span = (uint32_t)s->back + (uint32_t)s->length;
+        if (s->length < 16u || s->length > HV_HLE_MAX_SIG_BYTES) return 0;
+        if (s->data_len != 0 || span > HV_HLE_MAX_SIG_BYTES) return 0;
+        if (s->exit == 0 || s->exit >= s->length) return 0;
+        return 1;
+    }
+    if (s->length < HV_HLE_MIN_BYTES || s->length > HV_HLE_MAX_SIG_BYTES) return 0;
+    if ((s->data_len & 3u) || s->back > HV_HLE_MAX_SIG_BYTES) return 0;
     if (s->flags & HV_HLE_SIG_DATA_PREFIX) {
         if (s->back == 0 || s->data_len == 0 || s->data_len > s->back || s->data_len > HV_HLE_MAX_DATA_BYTES)
             return 0;
@@ -120,19 +191,22 @@ int hv_hle_load_file(const char *path) {
         while (*p && isspace((unsigned char)*p)) p++;
         if (!*p || *p == '#') continue;
         char id_str[32], hex[80];
-        unsigned flags = 0, len = 0, exit_off = 0, back = 0, data_len = 0;
+        unsigned flags = 0, flags2 = 0, len = 0, exit_off = 0, back = 0, data_len = 0;
         unsigned long long prefix = 0;
-        /* Extended 8-field format: id flags length exit back data_len 0xprefix sha256hex
-           Legacy   5-field format: id length exit 0xprefix sha256hex */
-        if (sscanf(p, "%31s %u %u %u %u %u %llx %79s",
-                   id_str, &flags, &len, &exit_off, &back, &data_len, &prefix, hex) != 8) {
-            flags = back = data_len = 0;
-            if (sscanf(p, "%31s %u %u %llx %79s", id_str, &len, &exit_off, &prefix, hex) != 5) continue;
+        if (sscanf(p, "%31s %u %u %u %u %u %u %llx %79s",
+                   id_str, &flags, &flags2, &len, &exit_off, &back, &data_len, &prefix, hex) != 9) {
+            flags2 = 0;
+            if (sscanf(p, "%31s %u %u %u %u %u %llx %79s",
+                       id_str, &flags, &len, &exit_off, &back, &data_len, &prefix, hex) != 8) {
+                flags = back = data_len = 0;
+                if (sscanf(p, "%31s %u %u %llx %79s", id_str, &len, &exit_off, &prefix, hex) != 5) continue;
+            }
         }
         HvHleSig s;
         memset(&s, 0, sizeof s);
         if (parse_id(id_str, &s.id) != 0) continue;
         s.flags = (uint8_t)flags;
+        s.flags2 = (uint8_t)flags2;
         s.length = (uint16_t)len;
         s.exit = (uint16_t)exit_off;
         s.back = (uint16_t)back;
@@ -141,7 +215,7 @@ int hv_hle_load_file(const char *path) {
         if (!valid_sig(&s) || strlen(hex) != 64 || parse_hex32(hex, s.digest) != 0) continue;
         int dup = 0;
         for (uint32_t i = 0; i < g_table_count; i++) {
-            if (g_table[i].id == s.id && g_table[i].flags == s.flags &&
+            if (g_table[i].id == s.id && g_table[i].flags == s.flags && g_table[i].flags2 == s.flags2 &&
                 g_table[i].length == s.length && g_table[i].exit == s.exit &&
                 g_table[i].back == s.back && g_table[i].data_len == s.data_len &&
                 g_table[i].prefix == s.prefix && !memcmp(g_table[i].digest, s.digest, 32)) {
@@ -173,6 +247,14 @@ void hv_hle_init(void) {
 
 int hv_hle_enabled(void) {
     return hv_knob[HV_K_HLE] != 0 && g_enabled_mask != 0 && g_table_count != 0;
+}
+
+int hv_hle_is_inline(uint8_t id) {
+    return id >= HV_HLE_OBJC_MSGSEND && id <= HV_HLE_OBJECT_GET_CLASS;
+}
+
+int hv_hle_is_mem_inline(uint8_t id) {
+    return id <= HV_HLE_STRLEN; /* memmove/bzero/memset/memcmp/strlen */
 }
 
 static int64_t sext32(uint32_t v, int bits) {
@@ -276,17 +358,48 @@ int hv_hle_eligible(const uint32_t *words, uint32_t nwords, uint16_t exit_off) {
     return hv_hle_eligible_span(words, nwords, 0, 0, 0, exit_off);
 }
 
-static uint64_t prefix_hash_ex(const uint32_t *entry, uint32_t total_len,
-                               uint8_t flags, uint16_t back, uint16_t data_len) {
+static uint64_t fnv1a_words(const uint32_t *entry, uint32_t length,
+                            uint8_t flags, uint16_t back, uint16_t data_len) {
     uint64_t h = 0xcbf29ce484222325ull;
     uint32_t base_off = (flags & HV_HLE_SIG_DATA_PREFIX) ? 0u : (uint32_t)back;
     for (uint32_t i = 0; i < HV_HLE_PREFIX_BYTES / 4u; i++) {
         uint32_t off = base_off + i * 4u;
-        uint32_t mw = entry[i] & ~pc_relative_mask_ex(entry[i], off, total_len, flags, back, data_len);
+        uint32_t mw = entry[i] & ~pc_relative_mask_ex(entry[i], off, length, flags, back, data_len);
         for (int b = 0; b < 4; b++) {
             h ^= (uint64_t)((mw >> (b * 8)) & 0xffu);
             h *= 0x0100000001b3ull;
         }
+    }
+    return h;
+}
+
+static uint64_t prefix_hash_ex(const uint32_t *entry, uint32_t total_len,
+                               uint8_t flags, uint16_t back, uint16_t data_len) {
+    return fnv1a_words(entry, total_len, flags, back, data_len);
+}
+
+/* FNV-1a over the first min(32, total_len) bytes of base, with PC-relative fields
+   masked as in digest_span (flags == 0).  Small (16-byte) spans hash all words. */
+static uint64_t masked_prefix_hash(const uint32_t *base, uint32_t total_len) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    uint32_t nw = total_len < HV_HLE_PREFIX_BYTES ? total_len / 4u : HV_HLE_PREFIX_BYTES / 4u;
+    for (uint32_t i = 0; i < nw; i++) {
+        uint32_t w = base[i];
+        uint32_t mw = w & ~pc_relative_mask_ex(w, i * 4u, total_len, 0, 0, 0);
+        for (int b = 0; b < 4; b++) {
+            h ^= (uint64_t)((mw >> (b * 8)) & 0xffu);
+            h *= 0x0100000001b3ull;
+        }
+    }
+    return h;
+}
+
+static uint64_t prefix_hash_raw(const uint8_t *raw, uint32_t span) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    uint32_t n = span < HV_HLE_PREFIX_BYTES ? span : HV_HLE_PREFIX_BYTES;
+    for (uint32_t i = 0; i < n; i++) {
+        h ^= (uint64_t)raw[i];
+        h *= 0x0100000001b3ull;
     }
     return h;
 }
@@ -323,15 +436,61 @@ static void digest_span(const uint32_t *entry, uint32_t length,
     CC_SHA256_Final(out, &ctx);
 }
 
-int hv_hle_compute_sig_span(uint8_t id, const uint32_t *entry, uint32_t nwords, uint16_t back,
-                            uint16_t data_len, uint8_t flags, uint16_t exit_off, HvHleSig *out) {
+static void digest_exact_raw(const uint8_t *base, uint32_t span, uint8_t out[32]) {
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    CC_SHA256_Update(&ctx, base, span);
+    CC_SHA256_Final(out, &ctx);
+}
+
+int hv_hle_compute_sig_ex(uint8_t id, uint8_t flags, uint8_t flags2, const uint32_t *entry,
+                          uint32_t nwords, uint16_t back, uint16_t data_len,
+                          uint16_t exit_off, HvHleSig *out) {
     if (id >= HV_HLE_COUNT || !out) return HV_HLE_ERR_LENGTH;
+    if (flags2 & HV_HLE_SIG_PREFIX) {
+        uint32_t after = nwords * 4u, span = (uint32_t)back + after;
+        if (flags != 0 || (flags2 & ~HV_HLE_SIG_PREFIX) || data_len != 0) return HV_HLE_ERR_LENGTH;
+        if ((back & 3u) || after < 16u || after > HV_HLE_MAX_SIG_BYTES || span > HV_HLE_MAX_SIG_BYTES ||
+            (exit_off & 3u) ||
+            (exit_off && exit_off >= after)) return HV_HLE_ERR_EXIT;
+        const uint32_t *base = entry - (back / 4u);
+        memset(out, 0, sizeof *out);
+        out->id = id;
+        out->flags2 = HV_HLE_SIG_PREFIX;
+        out->length = (uint16_t)after;
+        out->exit = exit_off;
+        out->back = back;
+        out->prefix = masked_prefix_hash(base, span);
+        digest_span(base, span, 0, 0, 0, out->digest);
+        return HV_HLE_OK;
+    }
+    if (flags2 & HV_HLE_SIG_ANY) {
+        uint32_t after = nwords * 4u;
+        uint32_t span = (uint32_t)back + after;
+        if ((flags & ~HV_HLE_SIG_DATA_PREFIX) || (flags2 & ~HV_HLE_SIG_ANY)) return HV_HLE_ERR_LENGTH;
+        if ((back & 3u) || data_len != 0 || after < 16u || span > HV_HLE_MAX_SIG_BYTES)
+            return HV_HLE_ERR_LENGTH;
+        if (exit_off == 0 || exit_off >= after || (exit_off & 3u)) return HV_HLE_ERR_EXIT;
+        const uint8_t *base = (const uint8_t *)(entry - (back / 4u));
+        memset(out, 0, sizeof *out);
+        out->id = id;
+        out->flags = 0;
+        out->flags2 = HV_HLE_SIG_ANY;
+        out->length = (uint16_t)after;
+        out->exit = exit_off;
+        out->back = back;
+        out->data_len = 0;
+        out->prefix = prefix_hash_raw(base, span);
+        digest_exact_raw(base, span, out->digest);
+        return HV_HLE_OK;
+    }
     int err = hv_hle_eligible_span(entry, nwords, back, data_len, flags, exit_off);
     if (err != HV_HLE_OK) return err;
     uint32_t length = (flags & HV_HLE_SIG_DATA_PREFIX) ? (nwords * 4u) : ((uint32_t)back + nwords * 4u);
     memset(out, 0, sizeof *out);
     out->id = id;
     out->flags = flags;
+    out->flags2 = 0;
     out->length = (uint16_t)length;
     out->exit = exit_off;
     out->back = back;
@@ -341,19 +500,65 @@ int hv_hle_compute_sig_span(uint8_t id, const uint32_t *entry, uint32_t nwords, 
     return HV_HLE_OK;
 }
 
+int hv_hle_compute_sig_span(uint8_t id, const uint32_t *entry, uint32_t nwords, uint16_t back,
+                            uint16_t data_len, uint8_t flags, uint16_t exit_off, HvHleSig *out) {
+    return hv_hle_compute_sig_ex(id, flags, 0, entry, nwords, back, data_len, exit_off, out);
+}
+
 int hv_hle_compute_sig(uint8_t id, const uint32_t *words, uint32_t nwords, uint16_t exit_off, HvHleSig *out) {
-    return hv_hle_compute_sig_span(id, words, nwords, 0, 0, 0, exit_off, out);
+    return hv_hle_compute_sig_ex(id, 0, 0, words, nwords, 0, 0, exit_off, out);
 }
 
 int hv_hle_match(const uint32_t *code, uint32_t before_words, uint32_t avail_words,
                  uint8_t *out_id, uint16_t *out_after, uint16_t *out_exit) {
     if (!g_inited || !code || avail_words < g_min_after_words || !hv_hle_enabled()) return 0;
+    uint64_t raw_pref0 = 0;
+    int raw0_done = 0;
     for (uint32_t i = 0; i < g_table_count; i++) {
         const HvHleSig *s = &g_table[i];
+        if (!(g_enabled_mask & (1ull << s->id))) continue;
         uint32_t back_w = s->back / 4u;
         uint32_t after_bytes = sig_after_bytes(s);
         uint32_t after_w = after_bytes / 4u;
         if (back_w > before_words || after_w > avail_words) continue;
+        if (is_exact_full(s)) {
+            const uint8_t *base = (const uint8_t *)(code - back_w);
+            uint64_t pref;
+            uint32_t span = sig_span_bytes(s);
+            if (back_w == 0 && span >= HV_HLE_PREFIX_BYTES) {
+                if (!raw0_done) {
+                    raw_pref0 = prefix_hash_raw((const uint8_t *)code, HV_HLE_PREFIX_BYTES);
+                    raw0_done = 1;
+                }
+                pref = raw_pref0;
+            } else {
+                pref = prefix_hash_raw(base, span);
+            }
+            if (pref != s->prefix) continue;
+            uint8_t dig[32];
+            digest_exact_raw(base, span, dig);
+            if (memcmp(dig, s->digest, 32) == 0) {
+                if (out_id) *out_id = s->id;
+                if (out_after) *out_after = (uint16_t)after_bytes;
+                if (out_exit) *out_exit = s->exit;
+                return 1;
+            }
+            continue;
+        }
+        if (is_masked_prefix(s)) {
+            const uint32_t *base = code - back_w;
+            uint32_t span = (uint32_t)s->back + (uint32_t)s->length;
+            if (masked_prefix_hash(base, span) != s->prefix) continue;
+            uint8_t dig[32];
+            digest_span(base, span, 0, 0, 0, dig);
+            if (memcmp(dig, s->digest, 32) == 0) {
+                if (out_id) *out_id = s->id;
+                if (out_after) *out_after = s->length;
+                if (out_exit) *out_exit = s->exit;
+                return 1;
+            }
+            continue;
+        }
         if (prefix_hash_ex(code, s->length, s->flags, s->back, s->data_len) != s->prefix) continue;
         uint8_t dig[32];
         digest_span(code, s->length, s->flags, s->back, s->data_len, dig);

@@ -23,8 +23,14 @@ extern void hv_xjump_thunk(void);
 extern void hv_exit_x15(void);
 
 static int init_rest(HvMachine *m);
+static uint64_t next_instance_id;
 
 int hv_knob[HV_K_COUNT];
+static int host_thermal_pressure;
+
+void hv_set_host_thermal_pressure(int high) {
+    __atomic_store_n(&host_thermal_pressure, !!high, __ATOMIC_RELAXED);
+}
 static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_SHARED_KEEP", "HV_SHARED_IJC", "HV_VTDEC", "HV_HLE"};
 
 static void knobs_init(void) {
@@ -107,6 +113,7 @@ static uint64_t ms_to_ticks(uint64_t ms) {
 }
 
 static int init_rest(HvMachine *m) {
+    m->instance_id = __atomic_add_fetch(&next_instance_id, 1, __ATOMIC_RELAXED);
     stall_time_init();
     pthread_mutex_init(&m->big_mu, NULL);
     pthread_cond_init(&m->big_cv, NULL);
@@ -134,6 +141,9 @@ static int init_rest(HvMachine *m) {
     /* The TLB layout (cpu.h): HV_TLBT from the environment here too, so the Mac tool and the tests can pick it. */
     hv_knob[HV_K_TLBT] = getenv("HV_TLBT") ? atoi(getenv("HV_TLBT")) : 1; /* table-major unless asked: 9-20% faster in 5 of 6 paired rounds of the mix */
     hv_tlb_tmajor = hv_knob[HV_K_TLBT] != 0;
+    m->hle_rt = getenv("HV_HLE_RT") ? atoi(getenv("HV_HLE_RT")) != 0 : 1;
+    m->hle_rt_mem = getenv("HV_HLE_RT_MEM") ? atoi(getenv("HV_HLE_RT_MEM")) != 0 : 1;
+    m->hle_rt_stats = getenv("HV_HLE_RT_STATS") != NULL;
     /* HV_MOVIMM=1: constants built in registers instead of loaded from the pool (translate.c put_lit). Off: no
        measured gain (Mac mix 24.1 s either way, 2026-11-08); the tests pass with it on (HV_MOVIMM=1 make test). */
     hv_knob[HV_K_MOVIMM] = getenv("HV_MOVIMM") ? atoi(getenv("HV_MOVIMM")) : 0;
@@ -171,6 +181,13 @@ static int init_rest(HvMachine *m) {
     /* As many blocks as the region holds (a block is at least ~160 bytes of
        code), so the region filling, not this table, is what flushes; two
        chainable exits each at most. Untouched entries cost nothing. */
+    const char *compact = getenv("HV_COMPACT_JIT_METADATA");
+    m->compact_jit_metadata = compact && atoi(compact) != 0;
+    if (m->compact_jit_metadata && !hv_jit_metadata_compact_supported(&m->jit)) {
+        fprintf(stderr, "hengevm: compact JIT metadata cannot represent this JIT region\n");
+        errno = EOVERFLOW;
+        return -1;
+    }
     size_t bytes = m->jit.capacity * sizeof(uint32_t);
     m->max_blocks = (uint32_t)(bytes / 160 < 4096 ? 4096 : bytes / 160);
     m->max_slots = m->max_blocks * 2;
@@ -180,13 +197,14 @@ static int init_rest(HvMachine *m) {
     m->stop_pc2 = ~0ull;
     m->chain = 1;
     m->slots = calloc(m->max_slots, sizeof *m->slots);
-    m->slot_site = calloc(m->max_slots, sizeof *m->slot_site);
-    m->slot_stub = calloc(m->max_slots, sizeof *m->slot_stub);
-    m->slot_cond = calloc(m->max_slots, sizeof *m->slot_cond);
+    size_t metadata_entry = hv_jit_metadata_entry_bytes(m);
+    m->slot_site.entries = calloc(m->max_slots, metadata_entry);
+    m->slot_stub.entries = calloc(m->max_slots, metadata_entry);
+    m->slot_cond.entries = calloc(m->max_slots, metadata_entry);
     m->slot_xa = calloc(m->max_slots, sizeof *m->slot_xa);
     m->slot_xpa = calloc(m->max_slots, sizeof *m->slot_xpa);
     m->slot_xnext = calloc(m->max_slots, sizeof *m->slot_xnext);
-    if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa || !m->slot_xnext) return -1;
+    if (!m->slots || !m->slot_site.entries || !m->slot_stub.entries || !m->slot_cond.entries || !m->slot_xa || !m->slot_xpa || !m->slot_xnext) return -1;
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
         HvPerCpu *p = &m->percpu[i];
         p->ijc = calloc(HV_IJC_TABLES * HV_IJC_TABLE_BYTES / 8, 8);
@@ -376,7 +394,9 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
         __atomic_store_n(&s->tlb_live, 0, __ATOMIC_SEQ_CST); /* others need not wait for this one meanwhile */
         ack_wake(s);
     }
-    int sleep = hv_knob[HV_K_SYNCWAIT], probed = !mm->stats_interval, probed_long = !mm->stats_interval;
+    int mode = hv_knob[HV_K_SYNCWAIT];
+    int sleep = mode == 2 ? __atomic_load_n(&host_thermal_pressure, __ATOMIC_RELAXED) : mode;
+    int probed = !mm->stats_interval, probed_long = !mm->stats_interval;
     if (s) __atomic_store_n(&s->phase, HV_PHASE_SYNC, __ATOMIC_RELAXED);
     uint32_t spins = 0;
     for (;; spins++) {
@@ -546,9 +566,9 @@ void hv_machine_free(HvMachine *m) {
         }
     }
     free(m->slots);
-    free(m->slot_site);
-    free(m->slot_stub);
-    free(m->slot_cond);
+    free(m->slot_site.entries);
+    free(m->slot_stub.entries);
+    free(m->slot_cond.entries);
     free(m->slot_xa);
     free(m->slot_xpa);
     free(m->slot_xnext);
@@ -636,9 +656,10 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
         m->slot_xnext[idx] = 0;
         m->slot_xpa[idx] = 0;
         __atomic_store_n(&m->slots[idx], 0, __ATOMIC_RELEASE);
-        uint32_t *site = m->slot_site[idx];
+        uint32_t *site = hv_jit_metadata_get(m, &m->slot_site, idx);
         if (site) {
-            uint32_t insn = 0x14000000u | (uint32_t)((m->slot_stub[idx] - site) & 0x3ffffff); /* back to its stub */
+            uint32_t *stub = hv_jit_metadata_get(m, &m->slot_stub, idx);
+            uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff); /* back to its stub */
             hv_jit_write(&m->jit, site, &insn, 4);
             flush_sites[nflush++] = site;
             if (nflush == sizeof flush_sites / sizeof flush_sites[0]) {
@@ -825,6 +846,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->m = m;
     cpu->index = index;
     cpu->cntvoff = m->cntvoff;
+    cpu->stats_ptr = (uint64_t)(uintptr_t)&m->stats;
     cpu->pc_state = &m->percpu[index];
     m->cpus[index] = cpu;
     if (m->ncpus <= (int)index) m->ncpus = (int)index + 1;

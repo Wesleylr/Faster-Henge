@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "exception.h"
+#include "hle.h"
 #include "memop.h"
 #include "mmu.h"
 #include "sysreg.h"
@@ -317,9 +318,10 @@ static void *fast_resume(HvCpu *cpu) {
         if (m->stats_interval) m->stats.fr_fail[1]++;
         return NULL;
     }
-    if (cpu->timer_due && mach_absolute_time() >= cpu->timer_due) {
+    uint64_t due = __atomic_load_n(&cpu->timer_due, __ATOMIC_RELAXED);
+    if (due && mach_absolute_time() >= due) {
         if (m->timer_tick) {
-            cpu->timer_due = m->timer_tick(m, cpu);
+            __atomic_store_n(&cpu->timer_due, m->timer_tick(m, cpu), __ATOMIC_RELAXED);
         } else {
             if (m->stats_interval) m->stats.fr_fail[3]++;
             return NULL;
@@ -634,11 +636,14 @@ static void print_stats(HvCpu *cpu, int force) {
     uint64_t zero = 0;
     __asm__ volatile("msr fpcr, %0" ::"r"(zero));
     static HvStats last;
+    static uint64_t last_rt_hits[5], last_rt_bails[5];
     HvMachine *m = cpu->m;
     uint64_t now = mach_absolute_time();
     if (!start_t || last_m != m || m->stats.blocks < last.blocks) {
         last_m = m;
         memset(&last, 0, sizeof last);
+        memset(last_rt_hits, 0, sizeof last_rt_hits);
+        memset(last_rt_bails, 0, sizeof last_rt_bails);
         start_t = last_t = now;
     }
     if (!force && now - last_t < (uint64_t)m->stats_interval * 24000000ull) {
@@ -766,12 +771,55 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(fr_fail[1]), RATE(fr_fail[2]), RATE(fr_fail[3]), RATE(fr_fail[4]));
         fprintf(stderr, "  WFE waits in place %.0f/s; exits chained as placed %.0f/s; SVC/ERET resumed in place %.0f/s\n", RATE(wfe_waits),
                 RATE(chained_early), RATE(fast_resumes));
-        if (s->hle_matched || s->hle_hits || s->hle_bails)
-            fprintf(stderr, "  HLE: %llu matched, %llu installed, hits %.0f/s (mm %.0f bz %.0f ms %.0f mc %.0f sl %.0f sc %.0f sn %.0f sln %.0f mch %.0f), bails %.0f/s\n",
-                    (unsigned long long)s->hle_matched, (unsigned long long)s->hle_installed, RATE(hle_hits),
+        if (s->hle_matched || s->hle_hits || s->hle_bails) {
+            double hle_hit_rate = 0;
+            for (int k = 0; k < HV_HLE_COUNT; k++) hle_hit_rate += RATE(hle_hits_id[k]);
+            fprintf(stderr, "  HLE: %llu matched, %llu installed, hits %.0f/s (mm %.0f bz %.0f ms %.0f mc %.0f sl %.0f sc %.0f sn %.0f sln %.0f mch %.0f pat %.0f lc %.0f bc %.0f crc %.0f adl %.0f z %.0f comp %.0f math %.0f), bails %.0f/s\n",
+                    (unsigned long long)s->hle_matched, (unsigned long long)s->hle_installed, hle_hit_rate,
                     RATE(hle_hits_id[0]), RATE(hle_hits_id[1]), RATE(hle_hits_id[2]), RATE(hle_hits_id[3]), RATE(hle_hits_id[4]),
                     RATE(hle_hits_id[5]), RATE(hle_hits_id[6]), RATE(hle_hits_id[7]), RATE(hle_hits_id[8]),
+                    RATE(hle_hits_id[9]) + RATE(hle_hits_id[10]) + RATE(hle_hits_id[11]),
+                    RATE(hle_hits_id[12]),
+                    RATE(hle_hits_id[13]),
+                    RATE(hle_hits_id[14]) + RATE(hle_hits_id[15]),
+                    RATE(hle_hits_id[16]) + RATE(hle_hits_id[17]),
+                    RATE(hle_hits_id[18]) + RATE(hle_hits_id[19]),
+                    RATE(hle_hits_id[20]) + RATE(hle_hits_id[21]),
+                    RATE(hle_hits_id[22]) + RATE(hle_hits_id[23]) + RATE(hle_hits_id[24]) + RATE(hle_hits_id[25]) +
+                    RATE(hle_hits_id[26]) + RATE(hle_hits_id[27]) + RATE(hle_hits_id[28]) + RATE(hle_hits_id[29]) +
+                    RATE(hle_hits_id[30]) + RATE(hle_hits_id[31]) + RATE(hle_hits_id[32]) + RATE(hle_hits_id[33]) + RATE(hle_hits_id[34]),
                     RATE(hle_bails));
+            if (s->hle_rt_mem_installed[0] || s->hle_rt_mem_installed[1] || s->hle_rt_mem_installed[2] ||
+                s->hle_rt_mem_installed[3] || s->hle_rt_mem_installed[4])
+                fprintf(stderr, "  HLE inline installed: mm %llu, bz %llu, ms %llu, mc %llu, sl %llu\n",
+                        (unsigned long long)s->hle_rt_mem_installed[0], (unsigned long long)s->hle_rt_mem_installed[1],
+                        (unsigned long long)s->hle_rt_mem_installed[2], (unsigned long long)s->hle_rt_mem_installed[3],
+                        (unsigned long long)s->hle_rt_mem_installed[4]);
+        }
+        {
+            uint64_t rh[5] = {0}, rb[5] = {0};
+            for (int i = 0; i < m->ncpus; i++)
+                if (m->cpus[i])
+                    for (int j = 0; j < 5; j++) {
+                        rh[j] += m->cpus[i]->rt_hits[j];
+                        rb[j] += m->cpus[i]->rt_bails[j];
+                    }
+            if (s->hle_rt_installed[0] || s->hle_rt_installed[1] || s->hle_rt_installed[2] || s->hle_rt_installed[3] || s->hle_rt_installed[4] ||
+                rh[0] || rh[1] || rh[2] || rh[3] || rh[4] || rb[0] || rb[1] || rb[2] || rb[3] || rb[4])
+                fprintf(stderr, "  runtime inline installed: msgSend %llu, objc_retain %llu, objc_release %llu, swift_retain %llu, swift_release %llu; "
+                                "hits/s: msgSend %.0f, objc_retain %.0f, objc_release %.0f, swift_retain %.0f, swift_release %.0f; "
+                                "bails/s: msgSend %.0f, objc_retain %.0f, objc_release %.0f, swift_retain %.0f, swift_release %.0f\n",
+                        (unsigned long long)s->hle_rt_installed[0], (unsigned long long)s->hle_rt_installed[1],
+                        (unsigned long long)s->hle_rt_installed[2], (unsigned long long)s->hle_rt_installed[3],
+                        (unsigned long long)s->hle_rt_installed[4],
+                        (double)(rh[0] - last_rt_hits[0]) / dt, (double)(rh[1] - last_rt_hits[1]) / dt,
+                        (double)(rh[2] - last_rt_hits[2]) / dt, (double)(rh[3] - last_rt_hits[3]) / dt,
+                        (double)(rh[4] - last_rt_hits[4]) / dt,
+                        (double)(rb[0] - last_rt_bails[0]) / dt, (double)(rb[1] - last_rt_bails[1]) / dt,
+                        (double)(rb[2] - last_rt_bails[2]) / dt, (double)(rb[3] - last_rt_bails[3]) / dt,
+                        (double)(rb[4] - last_rt_bails[4]) / dt);
+            for (int j = 0; j < 5; j++) last_rt_hits[j] = rh[j], last_rt_bails[j] = rb[j];
+        }
         fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kick all %.0f, own %.0f\n",
                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
         fprintf(stderr, "  light refills %.0fK/s (L1->L2 %.0fK/s), light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
@@ -851,8 +899,9 @@ static void print_stats(HvCpu *cpu, int force) {
    jump gets a block that just wrote its own page back to the dispatcher. */
 static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
     uint32_t idx = (uint32_t)(slot - m->slots);
-    if (m->gen_checks && (b->jit_gen != m->jit_gen || (m->slot_site[idx] && (uint64_t)(m->slot_site[idx] - m->jit.base) >= m->jit.used)))
-        fprintf(stderr, "hengevm: chain slot %u site %p to rx+%llx va %llx: block gen %u now %u\n", idx, (void *)m->slot_site[idx], (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen);
+    uint32_t *site = hv_jit_metadata_get(m, &m->slot_site, idx);
+    if (m->gen_checks && (b->jit_gen != m->jit_gen || (site && (uint64_t)(site - m->jit.base) >= m->jit.used)))
+        fprintf(stderr, "hengevm: chain slot %u site %p to rx+%llx va %llx: block gen %u now %u\n", idx, (void *)site, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen);
     uint64_t xa = m->slot_xa[idx];
     if (xa) {
         /* From another page: only to the block in the physical page the exit's
@@ -870,7 +919,6 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         b->ram->xhead[b->pg] = idx + 1;
         m->nxchained++;
         __atomic_store_n(slot, (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
-        uint32_t *site = m->slot_site[idx];
         int64_t off = site ? b->code - site : 0;
         if (site && off >= -(1 << 25) && off < (1 << 25)) {
             uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
@@ -884,14 +932,13 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
     }
     __atomic_store_n(slot, (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
     /* And the stub's B, when the target is in its range: a direct branch, no load. */
-    uint32_t *site = m->slot_site[slot - m->slots];
     int64_t off = site ? b->code - site : 0;
     if (site && off >= -(1 << 25) && off < (1 << 25)) {
         uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
         hv_jit_write(&m->jit, site, &insn, 4);
         hv_jit_finish_branch(&m->jit, site); /* B to B; the stub follows the slot meanwhile */
     }
-    uint32_t *cond = m->slot_cond[idx];
+    uint32_t *cond = hv_jit_metadata_get(m, &m->slot_cond, idx);
     if (cond) { /* the conditional branch to that stub, too */
         uint32_t insn = *cond;
         if (hv_branch_retarget(&insn, b->code - cond)) {
@@ -1053,7 +1100,7 @@ static int run_loop(HvCpu *cpu, int one) {
         /* Ticks take the device lock, so not every few blocks: on a kick (the 1 ms
            kicker, a device with work for CPU 0, an interrupt raised for this
            CPU) or once this CPU's own timer is due. */
-        if (m->tick && (kicked || (++since_tick >= 64 && (since_tick = 0, (next_due = cpu->timer_due) && mach_absolute_time() >= next_due)))) {
+        if (m->tick && (kicked || (++since_tick >= 64 && (since_tick = 0, (next_due = __atomic_load_n(&cpu->timer_due, __ATOMIC_RELAXED)) && mach_absolute_time() >= next_due)))) {
             since_tick = 0;
             /* m->tick only touches devices and guest RAM by PA, never cpu->tlb
                or cpu->ijc. Drop tlb_live so other CPUs do not stall waiting on
@@ -1070,7 +1117,7 @@ static int run_loop(HvCpu *cpu, int one) {
                 hv_cpu_process_requests(cpu);
                 __atomic_store_n(&pcs->phase, HV_PHASE_RUN, __ATOMIC_RELAXED);
             }
-            cpu->timer_due = next_due;
+            __atomic_store_n(&cpu->timer_due, next_due, __ATOMIC_RELAXED);
         }
         int why = pending_chain ? 0 : kicked ? 1 : last_reason != HV_EXIT_BRANCH ? 2 : 5;
         if (hv_check_interrupts(cpu)) {

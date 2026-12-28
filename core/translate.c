@@ -119,6 +119,7 @@ typedef struct {
     uint32_t after[HV_MAX_BLOCK_INSNS]; /* where each instruction's translation ends */
     uint32_t cur_i;
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
+    int inline_slot;                    /* runtime inline fast path: index for HV_HLE_RT_STATS */
     int u_live, u_prev;                 /* slot + 1 when x15 holds that group's addend after the last instruction */
     int overflow;
 } Emit;
@@ -143,6 +144,18 @@ static __thread Emit E; /* each CPU translates on its own thread, outside the tr
 #define ADD_LSL(d, n, m, sh) (0x8b000000u | (m) << 16 | (sh) << 10 | (n) << 5 | (d))
 #define SUB_X(d, n, m) (0xcb000000u | (m) << 16 | (n) << 5 | (d))
 #define ADD_EXT(d, n, m, opt, sh) (0x8b200000u | (m) << 16 | (opt) << 13 | (sh) << 10 | (n) << 5 | (d))
+#define ORR_X(d, n, m) (0xaa000000u | (m) << 16 | (n) << 5 | (d))
+#define EOR_X(d, n, m) (0xca000000u | (m) << 16 | (n) << 5 | (d))
+#define AND_X(d, n, m) (0x8a000000u | (m) << 16 | (n) << 5 | (d))
+#define BIC_X(d, n, m) (0x8a200000u | (m) << 16 | (n) << 5 | (d))
+#define RBIT_X(d, n) (0xdac00000u | (n) << 5 | (d))
+#define CLZ_X(d, n) (0xdac01000u | (n) << 5 | (d))
+#define LDR_W(t, n, off) (0xb9400000u | ((uint32_t)(off) / 4) << 10 | (n) << 5 | (t))
+#define STR_W(t, n, off) (0xb9000000u | ((uint32_t)(off) / 4) << 10 | (n) << 5 | (t))
+#define LDRH_X(t, n, off) (0x79400000u | ((uint32_t)(off) / 2) << 10 | (n) << 5 | (t))
+#define STRH_X(t, n, off) (0x79000000u | ((uint32_t)(off) / 2) << 10 | (n) << 5 | (t))
+#define LDRB_X(t, n, off) (0x39400000u | (uint32_t)(off) << 10 | (n) << 5 | (t))
+#define STRB_X(t, n, off) (0x39000000u | (uint32_t)(off) << 10 | (n) << 5 | (t))
 
 static void put(Emit *e, uint32_t w);
 
@@ -440,8 +453,11 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     }
     uint64_t *slot = &e->m->slots[slot_index];
     *slot = 0;
-    e->m->slot_site[slot_index] = NULL; /* until placed: what it held is a dropped block's */
-    e->m->slot_cond[slot_index] = NULL;
+    if (hv_jit_metadata_set(e->m, &e->m->slot_site, slot_index, NULL) != 0 ||
+        hv_jit_metadata_set(e->m, &e->m->slot_cond, slot_index, NULL) != 0) {
+        e->overflow = 1;
+        return;
+    }
     e->m->slot_xa[slot_index] = xa;
     e->m->slot_xpa[slot_index] = 0;
     uint32_t to_exit = ~0u;
@@ -902,6 +918,902 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
         else put_lit(e, 30, pc + 4);
     }
     put_ijc_jump(e, 1);
+}
+
+/* ---- Runtime inline fast paths ------------------------------------------------
+   objc_msgSend and the ObjC/Swift reference-count functions are tiny, extremely hot,
+   and already contain their own concurrency protocols.  A C helper would cost more
+   than the function itself, so the translator recognizes their exact entry
+   signatures and emits these native prefixes at the entry block.  Every check or
+   CAS failure branches to the ordinary translation that follows the prefix, with
+   all guest registers except the three host scratch registers (x6/x7/x15, whose
+   guest values live in HvCpu) untouched.  No guest state is changed before the
+   final CAS succeeds.
+
+   objc_msgSend deliberately uses the guest class's own method cache instead of a
+   side cache: the ObjC runtime flushes that cache when methods are added or
+   swizzled, so a stale IMP cannot be kept here.  Its inline probe follows the
+   guest runtime's full bucket walk; a miss runs the real objc_msgSend.
+   Retain/release take only the non-tagged, non-side-table, default-RR path,
+   and release bails when its decrement could reach zero (so deallocation
+   stays in the runtime). */
+
+typedef struct {
+    uint32_t at[64];
+    int n;
+} InlineBails;
+
+static void inl_bail_b(Emit *e, InlineBails *b) {
+    if (b->n < (int)(sizeof b->at / sizeof b->at[0])) b->at[b->n++] = e->n;
+    else e->overflow = 1;
+    put(e, B_OP);
+}
+
+/* Branch to the fallback when reg is zero / non-zero.  The target is patched
+   when the prefix ends, so each check is one CBZ/CBNZ in the hot part. */
+static void inl_bail_if_zero(Emit *e, InlineBails *b, int reg) {
+    if (b->n < (int)(sizeof b->at / sizeof b->at[0])) b->at[b->n++] = e->n;
+    else e->overflow = 1;
+    put(e, CBZ_X(reg));
+}
+
+static void inl_bail_if_nonzero(Emit *e, InlineBails *b, int reg) {
+    if (b->n < (int)(sizeof b->at / sizeof b->at[0])) b->at[b->n++] = e->n;
+    else e->overflow = 1;
+    put(e, CBNZ_X(reg));
+}
+
+static void inl_patch_bails(Emit *e, InlineBails *b, uint32_t target) {
+    for (int i = 0; i < b->n; i++) patch_branch(&e->w[b->at[i]], (int64_t)target - b->at[i]);
+}
+
+static void inl_lsl_imm(Emit *e, int d, int n, unsigned sh) {
+    if (!sh) put(e, MOV_X(d, n));
+    else put(e, UBFM_X(d, n, (64u - sh) & 63u, 63u - sh));
+}
+static void inl_lsr_imm(Emit *e, int d, int n, unsigned sh) {
+    put(e, UBFM_X(d, n, sh, 63u));
+}
+static void inl_add_imm(Emit *e, int d, int n, unsigned imm) {
+    put(e, 0x91000000u | (imm & 0xfffu) << 10 | (uint32_t)n << 5 | (uint32_t)d);
+}
+static void inl_sub_imm(Emit *e, int d, int n, unsigned imm) {
+    put(e, 0xd1000000u | (imm & 0xfffu) << 10 | (uint32_t)n << 5 | (uint32_t)d);
+}
+
+static void inl_inc_counter(Emit *e, unsigned base, int slot) {
+    if (!e->m->hle_rt_stats) return;
+    if (slot < 0 || slot >= 5) return;
+    uint32_t off = base + (uint32_t)slot * 8u;
+    put(e, LDR_X(6, 28, off));
+    inl_add_imm(e, 7, 6, 1);
+    put(e, STR_X(7, 28, off));
+}
+
+/* x0 <= 0 is an immediate no-op return for ObjC retain/release (nil and tagged
+   pointers) and for Swift retain/release (small values / nil).  Guest code
+   branches to a bare `ret` for these, so do the same and count it as a hit.
+   Leaves the hot path at the join with x0 unchanged. */
+static void inl_return_if_nonpositive(Emit *e) {
+    put(e, 0xf100001fu); /* cmp x0, #0 */
+    uint32_t skip = e->n;
+    put(e, 0x5400000cu); /* b.gt <continue> */
+    inl_inc_counter(e, HV_CPU_RT_HITS, e->inline_slot);
+    put_return(e);
+    patch_branch(&e->w[skip], (int64_t)e->n - skip);
+}
+
+/* Host address of an up-to-16-byte EL0 access at va_reg; bails if the small TLB
+   check fails (same tag/offset rule as translate_mem).  Uses x6/x7/x15: x6 may
+   hold the address (it is read, not written); the result is in x15. */
+static void inl_guest_addr(Emit *e, InlineBails *b, int va_reg, int write, unsigned bytes) {
+    put_l1_slot(e, 7, va_reg, 0, write);
+    put(e, LDP_X(7, 15, 7, 0));
+    put(e, SUB_X(7, va_reg, 7));
+    if (bytes > HV_TLB_ADJ + 1) put_add_imm(e, 7, 7, (int64_t)bytes - 1 - HV_TLB_ADJ);
+    put(e, UBFM_X(7, 7, HV_TLB_PAGE_BITS, 63));
+    inl_bail_if_nonzero(e, b, 7);
+    put(e, ADD_LSL(15, va_reg, 15, 0));
+}
+
+/* Signed positive, non-tagged object pointer in x0. */
+static void inl_check_obj(Emit *e, InlineBails *b) {
+    inl_bail_if_zero(e, b, 0);
+    put(e, UBFM_X(6, 0, 63, 63));
+    inl_bail_if_nonzero(e, b, 6);
+}
+
+/* Swift native HeapObject: positive, canonical 47-bit, spare bits clear, and at
+   least one 4 KB guard page away from zero.  Anything else goes back to the
+   runtime's own validity checks. */
+static void inl_check_swift_obj(Emit *e, InlineBails *b) {
+    inl_check_obj(e, b);
+    put(e, UBFM_X(6, 0, 0, 2));
+    inl_bail_if_nonzero(e, b, 6);
+    put(e, UBFM_X(6, 0, 47, 63));
+    inl_bail_if_nonzero(e, b, 6);
+    inl_lsr_imm(e, 6, 0, 12);
+    inl_bail_if_zero(e, b, 6);
+}
+
+/* The ObjC class's class_data_bits at +0x20 must have FAST_HAS_DEFAULT_RR (bit 2):
+   classes overriding retain/release must stay on the message-send path.  Raw isa
+   is in x15 on entry and may be clobbered. */
+static void inl_objc_default_rr(Emit *e, InlineBails *b) {
+    put(e, UBFM_X(6, 15, 3, 46)); /* isa.shiftcls: bits 3..46 */
+    inl_lsl_imm(e, 6, 6, 3);
+    inl_bail_if_zero(e, b, 6);
+    inl_add_imm(e, 6, 6, 0x20);
+    inl_guest_addr(e, b, 6, 0, 8);
+    put(e, LDR_X(15, 15, 0));
+    put(e, UBFM_X(6, 15, 2, 2));
+    inl_bail_if_zero(e, b, 6);
+}
+
+/* objc_retain: increment the inline extra_rc field in the object's isa word with a
+   relaxed CAS.  Only nonpointer isas, extra_rc 1..254, no sidetable, and classes
+   with the default RR implementation qualify. */
+static void inl_objc_retain(Emit *e, InlineBails *b) {
+    inl_return_if_nonpositive(e);
+    inl_guest_addr(e, b, 0, 0, 8);
+    put(e, STR_X(15, 28, HV_CPU_SPILL(0))); /* host address of the isa word */
+    put(e, LDR_X(15, 15, 0));
+    put(e, STR_X(15, 28, HV_CPU_SPILL(1))); /* raw isa */
+    put(e, UBFM_X(6, 15, 0, 0));
+    inl_bail_if_zero(e, b, 6); /* nonpointer */
+    put(e, UBFM_X(6, 15, 55, 55));
+    inl_bail_if_nonzero(e, b, 6); /* has_sidetable_rc: slow path */
+    put(e, UBFM_X(6, 15, 56, 63));
+    inl_bail_if_zero(e, b, 6);
+    inl_add_imm(e, 7, 6, 1);
+    put(e, UBFM_X(7, 7, 8, 8));
+    inl_bail_if_nonzero(e, b, 7); /* extra_rc == 0xff: overflow */
+    inl_objc_default_rr(e, b);
+    put(e, LDR_X(6, 28, HV_CPU_SPILL(1)));
+    put(e, STR_X(6, 28, HV_CPU_SPILL(2)));
+    put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
+    put_mov_imm(e, 7, 1ull << 56, 1);
+    put(e, ADD_LSL(7, 6, 7, 0));
+    put(e, 0xc8a0fc00u | (6u << 16) | (15u << 5) | 7u); /* cas x6, x7, [x15] */
+    put(e, LDR_X(7, 28, HV_CPU_SPILL(2)));
+    put(e, SUB_X(7, 6, 7));
+    inl_bail_if_nonzero(e, b, 7);
+    inl_inc_counter(e, HV_CPU_RT_HITS, e->inline_slot);
+    put_return(e);
+}
+
+/* objc_release: decrement extra_rc with a release CAS, but only when the result
+   stays at least 1, so the last reference and side-table/dealloc cases always go
+   through the guest runtime. */
+static void inl_objc_release(Emit *e, InlineBails *b) {
+    inl_return_if_nonpositive(e);
+    inl_guest_addr(e, b, 0, 1, 8);
+    put(e, STR_X(15, 28, HV_CPU_SPILL(0)));
+    put(e, LDR_X(15, 15, 0));
+    put(e, STR_X(15, 28, HV_CPU_SPILL(1)));
+    put(e, UBFM_X(6, 15, 0, 0));
+    inl_bail_if_zero(e, b, 6);
+    put(e, UBFM_X(6, 15, 55, 55));
+    inl_bail_if_nonzero(e, b, 6);
+    put(e, UBFM_X(6, 15, 56, 63));
+    inl_sub_imm(e, 7, 6, 2);
+    put(e, UBFM_X(7, 7, 63, 63));
+    inl_bail_if_nonzero(e, b, 7); /* extra_rc < 2: leave the last reference to runtime */
+    inl_objc_default_rr(e, b);
+    put(e, LDR_X(6, 28, HV_CPU_SPILL(1)));
+    put(e, STR_X(6, 28, HV_CPU_SPILL(2)));
+    put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
+    put_mov_imm(e, 7, 1ull << 56, 1);
+    put(e, SUB_X(7, 6, 7));
+    put(e, 0xc8e0fc00u | (6u << 16) | (15u << 5) | 7u); /* casal x6, x7, [x15] */
+    put(e, LDR_X(7, 28, HV_CPU_SPILL(2)));
+    put(e, SUB_X(7, 6, 7));
+    inl_bail_if_nonzero(e, b, 7);
+    inl_inc_counter(e, HV_CPU_RT_HITS, e->inline_slot);
+    put_return(e);
+}
+
+/* Swift's retain/release entry starts with ADRP+LDRB of the instrumentation
+   swizzling flag.  Read that byte from the guest and bail while it is set; this
+   also means a different runtime layout simply does not install the prefix. */
+static int inl_swift_global_zero(Emit *e, InlineBails *b, const uint32_t *code, uint64_t pc) {
+    uint32_t a = code[0], c = code[1];
+    if ((a & 0x9f000000u) != 0x90000000u || (c & 0xffc00000u) != 0x39400000u) return 0;
+    int rd = a & 31;
+    if (((c >> 5) & 31) != rd) return 0;
+    uint32_t immlo = (a >> 29) & 3u, immhi = (a >> 5) & 0x7ffffu;
+    int64_t imm = sext(((uint64_t)immhi << 2) | immlo, 21);
+    uint64_t addr = (pc & ~0xfffull) + ((uint64_t)imm << 12) + ((c >> 10) & 0xfffu);
+    if (!put_mov_imm(e, 6, addr, 4)) return 0;
+    inl_guest_addr(e, b, 6, 0, 1);
+    put(e, 0x39400000u | (15u << 5) | 6u); /* ldrb w6, [x15] */
+    inl_bail_if_nonzero(e, b, 6);
+    return 1;
+}
+
+/* swift_retain: relaxed increment of the 33-bit strong extra refcount at +8.
+   UseSlowRC (bit 63) or an overflow into it, and any uncommon pointer/tag bits,
+   fall back to libswiftCore. */
+static int inl_swift_retain(Emit *e, InlineBails *b, const uint32_t *code, uint64_t pc) {
+    if (!inl_swift_global_zero(e, b, code, pc)) return 0;
+    inl_return_if_nonpositive(e);
+    inl_check_swift_obj(e, b);
+    inl_add_imm(e, 6, 0, 8);
+    inl_guest_addr(e, b, 6, 1, 8);
+    put(e, STR_X(15, 28, HV_CPU_SPILL(0)));
+    put(e, LDR_X(6, 15, 0));
+    put(e, STR_X(6, 28, HV_CPU_SPILL(1)));
+    put(e, UBFM_X(7, 6, 63, 63));
+    inl_bail_if_nonzero(e, b, 7);
+    put_mov_imm(e, 7, 1ull << 33, 1);
+    put(e, ADD_LSL(7, 6, 7, 0));
+    put(e, UBFM_X(15, 7, 63, 63));
+    inl_bail_if_nonzero(e, b, 15);
+    put(e, STR_X(6, 28, HV_CPU_SPILL(2)));
+    put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
+    put(e, 0xc8a0fc00u | (6u << 16) | (15u << 5) | 7u); /* cas x6, x7, [x15] */
+    put(e, LDR_X(7, 28, HV_CPU_SPILL(2)));
+    put(e, SUB_X(7, 6, 7));
+    inl_bail_if_nonzero(e, b, 7);
+    inl_inc_counter(e, HV_CPU_RT_HITS, e->inline_slot);
+    put_return(e);
+    return 1;
+}
+
+static int inl_swift_release(Emit *e, InlineBails *b, const uint32_t *code, uint64_t pc) {
+    if (!inl_swift_global_zero(e, b, code, pc)) return 0;
+    inl_return_if_nonpositive(e);
+    inl_check_swift_obj(e, b);
+    inl_add_imm(e, 6, 0, 8);
+    inl_guest_addr(e, b, 6, 1, 8);
+    put(e, STR_X(15, 28, HV_CPU_SPILL(0)));
+    put(e, LDR_X(6, 15, 0));
+    put(e, STR_X(6, 28, HV_CPU_SPILL(1)));
+    put(e, UBFM_X(7, 6, 63, 63));
+    inl_bail_if_nonzero(e, b, 7);
+    put_mov_imm(e, 7, 1ull << 33, 1);
+    put(e, SUB_X(7, 6, 7));
+    put(e, UBFM_X(15, 7, 63, 63));
+    inl_bail_if_nonzero(e, b, 15);
+    put(e, STR_X(6, 28, HV_CPU_SPILL(2)));
+    put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
+    put(e, 0xc8e0fc00u | (6u << 16) | (15u << 5) | 7u); /* casal x6, x7, [x15] */
+    put(e, LDR_X(7, 28, HV_CPU_SPILL(2)));
+    put(e, SUB_X(7, 6, 7));
+    inl_bail_if_nonzero(e, b, 7);
+    inl_inc_counter(e, HV_CPU_RT_HITS, e->inline_slot);
+    put_return(e);
+    return 1;
+}
+
+/* Branch placeholders/results for the inline method-cache probe loops. */
+static uint32_t inl_bcond(Emit *e, unsigned cond) {
+    uint32_t at = e->n;
+    put(e, 0x54000000u | (cond & 0xfu));
+    return at;
+}
+
+static uint32_t inl_cbz(Emit *e, int rt) {
+    uint32_t at = e->n;
+    put(e, CBZ_X(rt));
+    return at;
+}
+
+/* Flags from xn - xm (SUBS XZR, xn, xm). */
+static void inl_cmp_sub(Emit *e, int n, int m) {
+    put(e, 0xeb00001fu | ((uint32_t)m << 16) | ((uint32_t)n << 5));
+}
+
+/* objc_msgSend method-cache lookup specialization.  Cache format (arm64e,
+   CACHE_MASK_STORAGE_HIGH_16): class->cache at +0x10 holds buckets in the low
+   48 bits and mask in the high 16; bucket is {IMP, SEL}, 16 bytes.  The guest
+   runtime owns and invalidates this cache.
+
+   The probe order matches the guest runtime: start at the hashed bucket, walk
+   towards lower addresses, wrap to the last bucket, and walk towards the first
+   bucket.  Encountering an empty SEL or finishing the walk without a match
+   bails to the ordinary translation (which reaches __objc_msgSend_uncached).
+   Only the guest cache is read, never a side cache, so runtime invalidation is
+   preserved.  Two bucket-hash layouts are known: macOS 27.4 hashes
+   sel ^ (sel >> 7), while macOS 15.6.1 (24G90) uses the low selector bits
+   masked directly.  The 64-byte entry signature already selected the build;
+   verify the sequence here too so a future third layout simply does not
+   install the inline prefix. */
+static int inl_objc_msgsend(Emit *e, InlineBails *b, const uint32_t *code) {
+    int legacy_hash;
+    if (code[8] == 0xf9400a0bu && code[11] == 0xca411c2cu && code[12] == 0x0a0b018cu)
+        legacy_hash = 1;
+    else if (code[8] == 0xf9400a0au && code[11] == 0x0a0b002cu)
+        legacy_hash = 0;
+    else
+        return 0;
+    inl_check_obj(e, b);
+    inl_guest_addr(e, b, 0, 0, 8);
+    put(e, LDR_X(15, 15, 0)); /* isa */
+    put(e, UBFM_X(6, 15, 0, 0));
+    inl_bail_if_zero(e, b, 6); /* nonpointer isa */
+    put(e, UBFM_X(6, 15, 3, 46));
+    inl_lsl_imm(e, 6, 6, 3); /* class pointer */
+    inl_bail_if_zero(e, b, 6);
+    inl_add_imm(e, 6, 6, 0x10); /* &class->cache */
+    inl_guest_addr(e, b, 6, 0, 8);
+    put(e, LDR_X(15, 15, 0)); /* buckets | mask << 48 */
+    put(e, STR_X(15, 28, HV_CPU_SPILL(0)));
+    inl_lsl_imm(e, 7, 15, 16);
+    inl_lsr_imm(e, 7, 7, 16); /* buckets */
+    inl_lsr_imm(e, 6, 15, 48); /* mask */
+    inl_lsr_imm(e, 15, 7, 47);
+    inl_bail_if_nonzero(e, b, 15); /* canonical user pointer */
+    put(e, UBFM_X(15, 7, 0, 3));
+    inl_bail_if_nonzero(e, b, 15); /* 16-byte aligned buckets */
+    if (legacy_hash) {
+        inl_lsr_imm(e, 15, 1, 7);
+        put(e, 0xca000000u | (15u << 16) | (1u << 5) | 15u); /* eor x15, x1, x15 */
+        put(e, 0x8a000000u | (6u << 16) | (15u << 5) | 15u); /* and x15, x15, x6 */
+    } else {
+        put(e, 0x0a000000u | (6u << 16) | (1u << 5) | 15u); /* and w15, w1, w6 */
+    }
+    put(e, STR_X(7, 28, HV_CPU_SPILL(1)));  /* buckets base */
+    put(e, STR_X(6, 28, HV_CPU_SPILL(2)));  /* bucket mask */
+    put(e, STR_X(15, 28, HV_CPU_SPILL(3))); /* first bucket index */
+    put(e, ADD_LSL(6, 7, 15, 4));           /* initial bucket address */
+    put(e, STR_X(6, 28, HV_CPU_SPILL(0)));  /* current bucket address */
+
+    uint32_t hit_at[4];
+    int nhit = 0;
+    /* First phase: from the hashed bucket down to bucket 0. */
+    uint32_t lin_start = e->n;
+    put(e, LDR_X(6, 28, HV_CPU_SPILL(0)));
+    inl_guest_addr(e, b, 6, 0, 16);
+    put(e, LDP_X(7, 6, 15, 0)); /* x7 = IMP, x6 = SEL */
+    put(e, SUB_X(15, 6, 1));
+    hit_at[nhit++] = inl_cbz(e, 15); /* SEL matched */
+    inl_bail_if_zero(e, b, 6);        /* empty bucket: uncached */
+    put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
+    inl_sub_imm(e, 15, 15, 16);
+    put(e, STR_X(15, 28, HV_CPU_SPILL(0))); /* advance after loading */
+    put(e, LDR_X(6, 28, HV_CPU_SPILL(1)));
+    inl_cmp_sub(e, 15, 6); /* current >= buckets base? */
+    uint32_t lin_back = inl_bcond(e, 2); /* HS */
+    patch_branch(&e->w[lin_back], (int64_t)lin_start - lin_back);
+    /* Wrap to the last bucket and remember the first bucket as the stop. */
+    put(e, LDR_X(6, 28, HV_CPU_SPILL(1)));
+    put(e, LDR_X(7, 28, HV_CPU_SPILL(2)));
+    put(e, ADD_LSL(15, 6, 7, 4)); /* buckets + mask * 16 */
+    put(e, STR_X(15, 28, HV_CPU_SPILL(0)));
+    put(e, LDR_X(6, 28, HV_CPU_SPILL(1)));
+    put(e, LDR_X(7, 28, HV_CPU_SPILL(3)));
+    put(e, ADD_LSL(6, 6, 7, 4)); /* first bucket address */
+    put(e, STR_X(6, 28, HV_CPU_SPILL(3)));
+
+    /* Second phase: last bucket down to (but not including) the first. */
+    uint32_t wrap_start = e->n;
+    put(e, LDR_X(6, 28, HV_CPU_SPILL(0)));
+    inl_guest_addr(e, b, 6, 0, 16);
+    put(e, LDP_X(7, 6, 15, 0));
+    put(e, SUB_X(15, 6, 1));
+    hit_at[nhit++] = inl_cbz(e, 15);
+    inl_bail_if_zero(e, b, 6);
+    put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
+    inl_sub_imm(e, 15, 15, 16);
+    put(e, STR_X(15, 28, HV_CPU_SPILL(0)));
+    put(e, LDR_X(6, 28, HV_CPU_SPILL(3)));
+    inl_cmp_sub(e, 15, 6);
+    uint32_t wrap_back = inl_bcond(e, 8); /* HI: still above first bucket */
+    patch_branch(&e->w[wrap_back], (int64_t)wrap_start - wrap_back);
+    inl_bail_b(e, b); /* full cache walk: let the guest goto uncached */
+
+    uint32_t hit_idx = e->n;
+    for (int i = 0; i < nhit; i++)
+        patch_branch(&e->w[hit_at[i]], (int64_t)hit_idx - hit_at[i]);
+    put(e, UBFM_X(15, 7, 0, 46)); /* strip IMP signature/tag bits */
+    inl_bail_if_zero(e, b, 15);
+    put(e, UBFM_X(6, 15, 0, 1));
+    inl_bail_if_nonzero(e, b, 6); /* 4-byte aligned IMP */
+    inl_inc_counter(e, HV_CPU_RT_HITS, e->inline_slot);
+    put_ijc_jump(e, 1);
+    return 1;
+}
+
+/* object_getClass: nil returns nil; a tagged pointer goes back to the guest
+   resolver; a positive object reads its isa and returns the class bits.  The
+   guest implementation's first 64 bytes are identical on 27.4 and 24G90. */
+static int inl_object_get_class(Emit *e, InlineBails *b, const uint32_t *code) {
+    if (code[3] != 0xf27dcd10u || code[5] != 0xaa0003f1u || code[6] != 0xf2ed5c31u ||
+        code[7] != 0xdac11a30u)
+        return 0;
+    put(e, 0xf100001fu); /* cmp x0, #0 */
+    uint32_t to_zero = inl_bcond(e, 0); /* EQ: nil */
+    put(e, UBFM_X(6, 0, 63, 63));
+    inl_bail_if_nonzero(e, b, 6); /* tagged: guest resolver */
+    inl_guest_addr(e, b, 0, 0, 8);
+    put(e, LDR_X(15, 15, 0));
+    put(e, UBFM_X(15, 15, 3, 46));
+    inl_lsl_imm(e, 15, 15, 3);
+    uint32_t to_zero2 = inl_cbz(e, 15);
+    put(e, MOV_X(0, 15));
+    put_return(e);
+    uint32_t zero_idx = e->n;
+    patch_branch(&e->w[to_zero], (int64_t)zero_idx - to_zero);
+    patch_branch(&e->w[to_zero2], (int64_t)zero_idx - to_zero2);
+    put(e, MOV_X(0, 31));
+    put_return(e);
+    return 1;
+}
+
+/* ---- Inline mem/string HLE fast paths ---------------------------------------
+   Small, page-resident calls run natively in the entry block and return through
+   the same return table as any translated function.  Every unsupported case
+   (larger length, page crossing, TLB miss, big-endian EL0, or other unusual
+   state) branches to the existing C HLE helper after restoring NZCV and any
+   guest argument registers touched after the last bail check.  If the helper
+   bails too, the original first instruction still runs through the usual HLE
+   fallback.  Scratch registers are the translator's free x6/x7/x15 and the
+   unprotected HvCpu spill slots; guest state is never changed before success. */
+
+static void inl_save_nzcv(Emit *e) {
+    put(e, 0xd53b4207u); /* mrs x7, nzcv */
+    put(e, STR_X(7, 28, HV_CPU_SPILL(3)));
+}
+
+static void inl_restore_nzcv(Emit *e) {
+    put(e, LDR_X(7, 28, HV_CPU_SPILL(3)));
+    put(e, 0xd51b4207u); /* msr nzcv, x7 */
+}
+
+static void inl_cmp_imm(Emit *e, int reg, unsigned imm) {
+    put(e, 0xf100001fu | (imm & 0xfffu) << 10 | (uint32_t)reg << 5); /* cmp xN, #imm */
+}
+
+static void inl_bail_cond(Emit *e, InlineBails *b, unsigned cond) {
+    if (b->n < (int)(sizeof b->at / sizeof b->at[0])) b->at[b->n++] = e->n;
+    else e->overflow = 1;
+    put(e, 0x54000000u | (cond & 0xfu));
+}
+
+static void inl_jump_b(Emit *e, InlineBails *j) {
+    if (j->n < (int)(sizeof j->at / sizeof j->at[0])) j->at[j->n++] = e->n;
+    else e->overflow = 1;
+    put(e, B_OP);
+}
+
+static void inl_jump_if_zero(Emit *e, InlineBails *j, int reg) {
+    if (j->n < (int)(sizeof j->at / sizeof j->at[0])) j->at[j->n++] = e->n;
+    else e->overflow = 1;
+    put(e, CBZ_X(reg));
+}
+
+static uint32_t inl_cbnz(Emit *e, int rt) {
+    uint32_t at = e->n;
+    put(e, CBNZ_X(rt));
+    return at;
+}
+
+static uint32_t inl_emit_b(Emit *e) {
+    uint32_t at = e->n;
+    put(e, B_OP);
+    return at;
+}
+
+/* Count an inline hit in the same per-routine counter the C helper uses.
+   HvCpu.stats_ptr is refreshed by hv_cpu_reset_index. */
+static void inl_hle_hit_counter(Emit *e, uint8_t id) {
+    if (!e->m->stats_interval) return;
+    uint32_t off = (uint32_t)offsetof(HvStats, hle_hits_id) + (uint32_t)id * 8u;
+    _Static_assert(offsetof(HvStats, hle_hits_id) + HV_HLE_COUNT * 8u <= 32760u, "HLE hit counter offset");
+    put(e, LDR_X(6, 28, HV_CPU_STATS_PTR));
+    put(e, LDR_X(7, 6, off));
+    inl_add_imm(e, 7, 7, 1);
+    put(e, STR_X(7, 6, off));
+}
+
+/* HLE memory routines assume little-endian EL0 data accesses.  A guest that
+   enables E0E leaves this prefix for the C helper's own sctlr check. */
+static void inl_hle_mem_guard(Emit *e, InlineBails *b) {
+    put(e, LDR_X(6, 28, HV_CPU_SCTLR_EL1));
+    inl_lsr_imm(e, 6, 6, 24);
+    put(e, UBFM_X(6, 6, 0, 1));
+    inl_bail_if_nonzero(e, b, 6);
+}
+
+/* Host address for the whole [va_reg, va_reg + len_reg) range when it lies in
+   one EL0 page and its TLB entry is the 16-byte L1 kind used by ordinary
+   translated accesses.  Uses x6/x7/x15; result in x15. */
+static void inl_guest_range(Emit *e, InlineBails *b, int va_reg, int len_reg, int write) {
+    put_l1_slot(e, 7, va_reg, 0, write);
+    put(e, LDP_X(7, 15, 7, 0)); /* x7 = tag, x15 = addend */
+    put(e, ADD_LSL(6, va_reg, len_reg, 0));
+    inl_sub_imm(e, 6, 6, 1);
+    put(e, SUB_X(6, 6, 7));
+    inl_lsr_imm(e, 6, 6, HV_TLB_PAGE_BITS);
+    inl_bail_if_nonzero(e, b, 6);
+    put(e, ADD_LSL(15, va_reg, 15, 0));
+}
+
+/* Forward/backward small copy loop and tail.  x6 src, x7 dst, x2 count; x15
+   and x0 are data temporaries (the caller saved guest x0). */
+static void inl_copy_block(Emit *e, int bwd) {
+    uint32_t loop = e->n;
+    inl_cmp_imm(e, 2, 16);
+    uint32_t to_tail = inl_bcond(e, 3); /* LO */
+    if (bwd) {
+        inl_sub_imm(e, 6, 6, 16);
+        inl_sub_imm(e, 7, 7, 16);
+    }
+    put(e, LDP_X(15, 0, 6, 0));
+    put(e, STP_X(15, 0, 7, 0));
+    if (!bwd) {
+        inl_add_imm(e, 6, 6, 16);
+        inl_add_imm(e, 7, 7, 16);
+    }
+    inl_sub_imm(e, 2, 2, 16);
+    uint32_t back = inl_emit_b(e);
+    patch_branch(&e->w[back], (int64_t)loop - back);
+    patch_branch(&e->w[to_tail], (int64_t)e->n - to_tail);
+
+    inl_cmp_imm(e, 2, 8);
+    uint32_t t4 = inl_bcond(e, 3);
+    if (bwd) {
+        inl_sub_imm(e, 6, 6, 8);
+        inl_sub_imm(e, 7, 7, 8);
+    }
+    put(e, LDR_X(15, 6, 0));
+    put(e, STR_X(15, 7, 0));
+    if (!bwd) {
+        inl_add_imm(e, 6, 6, 8);
+        inl_add_imm(e, 7, 7, 8);
+    }
+    inl_sub_imm(e, 2, 2, 8);
+    patch_branch(&e->w[t4], (int64_t)e->n - t4);
+
+    inl_cmp_imm(e, 2, 4);
+    uint32_t t2 = inl_bcond(e, 3);
+    if (bwd) {
+        inl_sub_imm(e, 6, 6, 4);
+        inl_sub_imm(e, 7, 7, 4);
+    }
+    put(e, LDR_W(15, 6, 0));
+    put(e, STR_W(15, 7, 0));
+    if (!bwd) {
+        inl_add_imm(e, 6, 6, 4);
+        inl_add_imm(e, 7, 7, 4);
+    }
+    inl_sub_imm(e, 2, 2, 4);
+    patch_branch(&e->w[t2], (int64_t)e->n - t2);
+
+    inl_cmp_imm(e, 2, 2);
+    uint32_t t1 = inl_bcond(e, 3);
+    if (bwd) {
+        inl_sub_imm(e, 6, 6, 2);
+        inl_sub_imm(e, 7, 7, 2);
+    }
+    put(e, LDRH_X(15, 6, 0));
+    put(e, STRH_X(15, 7, 0));
+    if (!bwd) {
+        inl_add_imm(e, 6, 6, 2);
+        inl_add_imm(e, 7, 7, 2);
+    }
+    inl_sub_imm(e, 2, 2, 2);
+    patch_branch(&e->w[t1], (int64_t)e->n - t1);
+
+    uint32_t skip_byte = inl_cbz(e, 2);
+    if (bwd) {
+        inl_sub_imm(e, 6, 6, 1);
+        inl_sub_imm(e, 7, 7, 1);
+    }
+    put(e, LDRB_X(15, 6, 0));
+    put(e, STRB_X(15, 7, 0));
+    patch_branch(&e->w[skip_byte], (int64_t)e->n - skip_byte);
+}
+
+static int emit_inline_memmove(Emit *e, uint8_t id) {
+    enum { MAX_COPY = 256 }; /* <= HV_HLE_MIN_MAX_BYTES */
+    InlineBails b;
+    InlineBails ok;
+    memset(&b, 0, sizeof b);
+    memset(&ok, 0, sizeof ok);
+    inl_save_nzcv(e);
+    put(e, STR_X(2, 28, HV_CPU_SPILL(2))); /* guest x2 */
+    inl_hle_mem_guard(e, &b);
+    inl_jump_if_zero(e, &ok, 2); /* len == 0 */
+    inl_cmp_imm(e, 2, MAX_COPY);
+    inl_bail_cond(e, &b, 8); /* HI */
+    inl_guest_range(e, &b, 0, 2, 1);
+    put(e, STR_X(15, 28, HV_CPU_SPILL(0))); /* host dst */
+    inl_guest_range(e, &b, 1, 2, 0);
+    put(e, MOV_X(6, 15));                   /* host src */
+    put(e, LDR_X(7, 28, HV_CPU_SPILL(0)));  /* host dst */
+    put(e, STR_X(0, 28, HV_CPU_SPILL(1)));  /* guest dst for x0 */
+    put(e, SUB_X(15, 0, 1));                /* guest dst - src */
+    inl_jump_if_zero(e, &ok, 15);
+    inl_cmp_sub(e, 15, 2);
+    uint32_t to_bwd = inl_bcond(e, 3); /* LO: dst - src < len, copy backward */
+    inl_copy_block(e, 0);
+    uint32_t to_done = inl_emit_b(e);
+    patch_branch(&e->w[to_bwd], (int64_t)e->n - to_bwd);
+    put(e, ADD_LSL(6, 6, 2, 0)); /* end pointers for backward copy */
+    put(e, ADD_LSL(7, 7, 2, 0));
+    inl_copy_block(e, 1);
+    patch_branch(&e->w[to_done], (int64_t)e->n - to_done);
+    put(e, LDR_X(0, 28, HV_CPU_SPILL(1)));
+
+    uint32_t success_at = e->n;
+    inl_patch_bails(e, &ok, success_at);
+    put(e, LDR_X(2, 28, HV_CPU_SPILL(2)));
+    inl_restore_nzcv(e);
+    inl_hle_hit_counter(e, id);
+    put_return(e);
+    uint32_t fail_at = e->n;
+    inl_restore_nzcv(e);
+    inl_patch_bails(e, &b, fail_at);
+    return 1;
+}
+
+static int emit_inline_fill(Emit *e, uint8_t id) {
+    enum { MAX_FILL = 256 }; /* <= HV_HLE_MIN_MAX_BYTES */
+    int bzero = id == HV_HLE_BZERO;
+    int len_reg = bzero ? 1 : 2;
+    InlineBails b;
+    InlineBails ok;
+    memset(&b, 0, sizeof b);
+    memset(&ok, 0, sizeof ok);
+    inl_save_nzcv(e);
+    put(e, STR_X(2, 28, HV_CPU_SPILL(0))); /* guest x2, also the working count */
+    inl_hle_mem_guard(e, &b);
+    inl_jump_if_zero(e, &ok, len_reg);
+    inl_cmp_imm(e, len_reg, MAX_FILL);
+    inl_bail_cond(e, &b, 8); /* HI */
+    inl_guest_range(e, &b, 0, len_reg, 1);
+    put(e, MOV_X(7, 15)); /* host dst */
+    if (bzero) {
+        put(e, MOV_X(2, 1));  /* count */
+        put(e, MOV_X(15, 31)); /* zero word */
+    } else {
+        put(e, UBFM_X(15, 1, 0, 7)); /* memset byte */
+        inl_lsl_imm(e, 6, 15, 8);
+        put(e, ORR_X(15, 15, 6));
+        inl_lsl_imm(e, 6, 15, 16);
+        put(e, ORR_X(15, 15, 6));
+        inl_lsl_imm(e, 6, 15, 32);
+        put(e, ORR_X(15, 15, 6));
+    }
+    uint32_t loop = e->n;
+    inl_cmp_imm(e, 2, 16);
+    uint32_t to_tail = inl_bcond(e, 3);
+    put(e, STP_X(15, 15, 7, 0));
+    inl_add_imm(e, 7, 7, 16);
+    inl_sub_imm(e, 2, 2, 16);
+    uint32_t back = inl_emit_b(e);
+    patch_branch(&e->w[back], (int64_t)loop - back);
+    patch_branch(&e->w[to_tail], (int64_t)e->n - to_tail);
+    inl_cmp_imm(e, 2, 8);
+    uint32_t t4 = inl_bcond(e, 3);
+    put(e, STR_X(15, 7, 0));
+    inl_add_imm(e, 7, 7, 8);
+    inl_sub_imm(e, 2, 2, 8);
+    patch_branch(&e->w[t4], (int64_t)e->n - t4);
+    inl_cmp_imm(e, 2, 4);
+    uint32_t t2 = inl_bcond(e, 3);
+    put(e, STR_W(15, 7, 0));
+    inl_add_imm(e, 7, 7, 4);
+    inl_sub_imm(e, 2, 2, 4);
+    patch_branch(&e->w[t2], (int64_t)e->n - t2);
+    inl_cmp_imm(e, 2, 2);
+    uint32_t t1 = inl_bcond(e, 3);
+    put(e, STRH_X(15, 7, 0));
+    inl_add_imm(e, 7, 7, 2);
+    inl_sub_imm(e, 2, 2, 2);
+    patch_branch(&e->w[t1], (int64_t)e->n - t1);
+    uint32_t skip_byte = inl_cbz(e, 2);
+    put(e, STRB_X(15, 7, 0));
+    patch_branch(&e->w[skip_byte], (int64_t)e->n - skip_byte);
+
+    uint32_t success_at = e->n;
+    inl_patch_bails(e, &ok, success_at);
+    put(e, LDR_X(2, 28, HV_CPU_SPILL(0)));
+    inl_restore_nzcv(e);
+    inl_hle_hit_counter(e, id);
+    put_return(e);
+    uint32_t fail_at = e->n;
+    inl_restore_nzcv(e);
+    inl_patch_bails(e, &b, fail_at);
+    return 1;
+}
+
+static int emit_inline_memcmp(Emit *e, uint8_t id) {
+    enum { MAX_CMP = 256 };
+    InlineBails b;
+    InlineBails ok;
+    memset(&b, 0, sizeof b);
+    memset(&ok, 0, sizeof ok);
+    inl_save_nzcv(e);
+    inl_hle_mem_guard(e, &b);
+    uint32_t to_zero = inl_cbz(e, 2);
+    put(e, STR_X(2, 28, HV_CPU_SPILL(1))); /* guest len */
+    inl_cmp_imm(e, 2, MAX_CMP);
+    inl_bail_cond(e, &b, 8); /* HI */
+    inl_guest_range(e, &b, 0, 2, 0);
+    put(e, STR_X(15, 28, HV_CPU_SPILL(0))); /* host a */
+    inl_guest_range(e, &b, 1, 2, 0);
+    put(e, MOV_X(7, 15));                   /* host b */
+    put(e, LDR_X(6, 28, HV_CPU_SPILL(0)));  /* host a */
+    put(e, STR_X(1, 28, HV_CPU_SPILL(0)));  /* guest x1 */
+    put(e, STR_X(3, 28, HV_CPU_SPILL(2)));  /* guest x3 */
+
+    uint32_t loop = e->n;
+    inl_cmp_imm(e, 2, 16);
+    uint32_t to_tail8 = inl_bcond(e, 3);
+    put(e, LDP_X(15, 0, 6, 0)); /* a0, a1 */
+    put(e, LDP_X(1, 3, 7, 0));  /* b0, b1 */
+    inl_cmp_sub(e, 15, 1);
+    uint32_t to_diff0 = inl_bcond(e, 1); /* NE */
+    inl_cmp_sub(e, 0, 3);
+    uint32_t to_diff8 = inl_bcond(e, 1); /* NE */
+    inl_add_imm(e, 6, 6, 16);
+    inl_add_imm(e, 7, 7, 16);
+    inl_sub_imm(e, 2, 2, 16);
+    uint32_t back = inl_emit_b(e);
+    patch_branch(&e->w[back], (int64_t)loop - back);
+
+    uint32_t diff_calc;
+    uint32_t diff0_at = e->n;
+    patch_branch(&e->w[to_diff0], (int64_t)diff0_at - to_diff0);
+    put(e, EOR_X(15, 15, 1));
+    uint32_t to_calc0 = inl_emit_b(e);
+    uint32_t diff8_at = e->n;
+    patch_branch(&e->w[to_diff8], (int64_t)diff8_at - to_diff8);
+    put(e, EOR_X(15, 0, 3));
+    inl_add_imm(e, 6, 6, 8);
+    inl_add_imm(e, 7, 7, 8);
+    diff_calc = e->n;
+    patch_branch(&e->w[to_calc0], (int64_t)diff_calc - to_calc0);
+    put(e, RBIT_X(15, 15));
+    put(e, CLZ_X(15, 15));
+    inl_lsr_imm(e, 15, 15, 3);
+    put(e, ADD_LSL(6, 6, 15, 0));
+    put(e, ADD_LSL(7, 7, 15, 0));
+    put(e, LDRB_X(15, 6, 0));
+    put(e, LDRB_X(0, 7, 0));
+    put(e, SUB_X(0, 15, 0));
+    inl_jump_b(e, &ok);
+
+    uint32_t tail8_at = e->n;
+    patch_branch(&e->w[to_tail8], (int64_t)tail8_at - to_tail8);
+    inl_cmp_imm(e, 2, 8);
+    uint32_t to_bytes = inl_bcond(e, 3);
+    put(e, LDR_X(15, 6, 0));
+    put(e, LDR_X(0, 7, 0));
+    put(e, EOR_X(15, 15, 0));
+    uint32_t to_diff_tail8 = inl_cbnz(e, 15);
+    patch_branch(&e->w[to_diff_tail8], (int64_t)diff_calc - to_diff_tail8);
+    inl_add_imm(e, 6, 6, 8);
+    inl_add_imm(e, 7, 7, 8);
+    inl_sub_imm(e, 2, 2, 8);
+    patch_branch(&e->w[to_bytes], (int64_t)e->n - to_bytes);
+
+    uint32_t to_equal_end = inl_cbz(e, 2);
+    uint32_t tail_loop = e->n;
+    put(e, LDRB_X(15, 6, 0));
+    put(e, LDRB_X(0, 7, 0));
+    put(e, SUB_X(15, 15, 0));
+    uint32_t tail_advance = inl_cbz(e, 15);
+    put(e, MOV_X(0, 15));
+    inl_jump_b(e, &ok);
+    uint32_t tail_adv_at = e->n;
+    patch_branch(&e->w[tail_advance], (int64_t)tail_adv_at - tail_advance);
+    inl_add_imm(e, 6, 6, 1);
+    inl_add_imm(e, 7, 7, 1);
+    inl_sub_imm(e, 2, 2, 1);
+    uint32_t tail_back = inl_cbnz(e, 2);
+    patch_branch(&e->w[tail_back], (int64_t)tail_loop - tail_back);
+
+    uint32_t equal_at = e->n;
+    patch_branch(&e->w[to_equal_end], (int64_t)equal_at - to_equal_end);
+    put(e, MOV_X(0, 31));
+    uint32_t success_at = e->n;
+    inl_patch_bails(e, &ok, success_at);
+    put(e, LDR_X(1, 28, HV_CPU_SPILL(0)));
+    put(e, LDR_X(3, 28, HV_CPU_SPILL(2)));
+    put(e, LDR_X(2, 28, HV_CPU_SPILL(1)));
+    inl_restore_nzcv(e);
+    inl_hle_hit_counter(e, id);
+    put_return(e);
+    uint32_t zero_at = e->n;
+    patch_branch(&e->w[to_zero], (int64_t)zero_at - to_zero);
+    put(e, MOV_X(0, 31));
+    inl_restore_nzcv(e);
+    inl_hle_hit_counter(e, id);
+    put_return(e);
+    uint32_t fail_at = e->n;
+    inl_restore_nzcv(e);
+    inl_patch_bails(e, &b, fail_at);
+    return 1;
+}
+
+static int emit_inline_strlen(Emit *e, uint8_t id) {
+    enum { SCAN_BYTES = 256 };
+    InlineBails b;
+    memset(&b, 0, sizeof b);
+    inl_save_nzcv(e);
+    put(e, STR_X(0, 28, HV_CPU_SPILL(0))); /* guest s */
+    put(e, STR_X(1, 28, HV_CPU_SPILL(1))); /* guest x1 */
+    put(e, STR_X(2, 28, HV_CPU_SPILL(2))); /* guest x2 */
+    inl_hle_mem_guard(e, &b);
+    put_mov_imm(e, 6, SCAN_BYTES, 1);
+    inl_guest_range(e, &b, 0, 6, 0); /* x15 = host start */
+    put_mov_imm(e, 6, 0x0101010101010101ull, 4);
+    inl_lsl_imm(e, 2, 6, 7); /* 0x8080808080808080 */
+    put_mov_imm(e, 1, SCAN_BYTES, 1);
+    uint32_t loop = e->n;
+    put(e, LDR_X(7, 15, 0));
+    put(e, SUB_X(0, 7, 6));
+    put(e, BIC_X(0, 0, 7));
+    put(e, AND_X(0, 0, 2));
+    uint32_t found = inl_cbnz(e, 0);
+    inl_add_imm(e, 15, 15, 8);
+    inl_sub_imm(e, 1, 1, 8);
+    uint32_t back = inl_cbnz(e, 1);
+    patch_branch(&e->w[back], (int64_t)loop - back);
+    inl_bail_b(e, &b); /* no NUL in the window */
+    uint32_t found_at = e->n;
+    patch_branch(&e->w[found], (int64_t)found_at - found);
+    put(e, RBIT_X(0, 0));
+    put(e, CLZ_X(0, 0));
+    inl_lsr_imm(e, 0, 0, 3);
+    put_mov_imm(e, 7, SCAN_BYTES, 1);
+    put(e, SUB_X(7, 7, 1)); /* scanned bytes so far */
+    put(e, ADD_LSL(0, 0, 7, 0));
+    put(e, LDR_X(1, 28, HV_CPU_SPILL(1)));
+    put(e, LDR_X(2, 28, HV_CPU_SPILL(2)));
+    inl_restore_nzcv(e);
+    inl_hle_hit_counter(e, id);
+    put_return(e);
+    uint32_t fail_at = e->n;
+    put(e, LDR_X(0, 28, HV_CPU_SPILL(0)));
+    put(e, LDR_X(1, 28, HV_CPU_SPILL(1)));
+    put(e, LDR_X(2, 28, HV_CPU_SPILL(2)));
+    inl_restore_nzcv(e);
+    inl_patch_bails(e, &b, fail_at);
+    return 1;
+}
+
+static int emit_inline_mem_hle(Emit *e, uint8_t id) {
+    switch (id) {
+    case HV_HLE_MEMMOVE: return emit_inline_memmove(e, id);
+    case HV_HLE_BZERO:
+    case HV_HLE_MEMSET: return emit_inline_fill(e, id);
+    case HV_HLE_MEMCMP: return emit_inline_memcmp(e, id);
+    case HV_HLE_STRLEN: return emit_inline_strlen(e, id);
+    default: return 0;
+    }
+}
+
+static int emit_inline_hle(Emit *e, uint8_t id, const uint32_t *code, uint64_t va) {
+    if (!e->m->hle_rt) return 0;
+    InlineBails b;
+    memset(&b, 0, sizeof b);
+    e->inline_slot = (int)id - (int)HV_HLE_OBJC_MSGSEND;
+    switch (id) {
+    case HV_HLE_OBJC_MSGSEND:
+        if (!inl_objc_msgsend(e, &b, code)) return 0;
+        break;
+    case HV_HLE_OBJC_RETAIN: inl_objc_retain(e, &b); break;
+    case HV_HLE_OBJC_RELEASE: inl_objc_release(e, &b); break;
+    case HV_HLE_SWIFT_RETAIN:
+        if (!inl_swift_retain(e, &b, code, va)) return 0;
+        break;
+    case HV_HLE_SWIFT_RELEASE:
+        if (!inl_swift_release(e, &b, code, va)) return 0;
+        break;
+    case HV_HLE_OBJECT_GET_CLASS:
+        if (!inl_object_get_class(e, &b, code)) return 0;
+        break;
+    default: return 0;
+    }
+    uint32_t fail_at = e->n;
+    if (e->m->hle_rt_stats) inl_inc_counter(e, HV_CPU_RT_BAILS, e->inline_slot);
+    inl_patch_bails(e, &b, fail_at);
+    return 1;
 }
 
 /* Loads and stores. A, T and U are borrowed host registers: A holds the guest
@@ -2341,6 +3253,25 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
 
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup);
 
+/* Emit the existing C HLE helper followed by the ordinary first-instruction
+   fallback.  Used both as the slow path after an inline mem/string prefix and
+   as the whole HLE block for routines without an inline fast path. */
+static void emit_hle_helper_block(Emit *e, const uint32_t *code, uint64_t va, uint8_t hle_id,
+                                  uint32_t *inline_words) {
+    put_helper(e, va, code[0], HV_OP_HLE | ((HV_HLE_TAG_BASE + (uint32_t)hle_id) << 8));
+    /* On status == 1 (bail), enter.S resumes at `b bail` with guest state untouched.
+       On status == 0 (handled), enter.S skips this 1 word into put_return. */
+    uint32_t to_bail = e->n;
+    put(e, B_OP);
+    put_return(e);
+    *inline_words = e->n;
+    if (!e->flat) cold_on(e);
+    link_here(e, to_bail, 0);
+    int bail_ended = translate_one(e, code[0], va);
+    if (!bail_ended) put_branch_exit(e, va + 4, 1);
+    if (!e->flat) cold_off(e);
+}
+
 int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
     /* HV_GROUPS=1: group accesses (off by default: measured no faster, and the
        plain copies make the code about 15% bigger, so the JIT region fills sooner). */
@@ -2379,24 +3310,36 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         int blocked = (m->stop_pc && m->stop_pc >= b->va && m->stop_pc < end_va) ||
                       (m->stop_pc2 && m->stop_pc2 >= b->va && m->stop_pc2 < end_va);
         if (!blocked) {
-            __atomic_add_fetch(&m->stats.hle_matched, 1, __ATOMIC_RELAXED);
-            e->cur_pc = b->va;
-            e->cur_i = 0;
-            put_helper(e, b->va, code[0], HV_OP_HLE | ((HV_HLE_TAG_BASE + (uint32_t)hle_id) << 8));
-            /* On status == 1 (bail), enter.S resumes at `b bail` with guest state untouched.
-               On status == 0 (handled), enter.S skips this 1 word into put_return. */
-            uint32_t to_bail = e->n;
-            put(e, B_OP);
-            put_return(e);
-            inline_words = e->n;
-            if (!e->flat) cold_on(e);
-            link_here(e, to_bail, 0);
-            int bail_ended = translate_one(e, code[0], b->va);
-            if (!bail_ended) put_branch_exit(e, b->va + 4, 1);
-            if (!e->flat) cold_off(e);
-            b->ninsns = 1;
-            __atomic_add_fetch(&m->stats.hle_installed, 1, __ATOMIC_RELAXED);
-            goto finish_block;
+            if (hv_hle_is_mem_inline(hle_id) && m->hle_rt && m->hle_rt_mem) {
+                e->cur_pc = b->va;
+                e->cur_i = 0;
+                emit_inline_mem_hle(e, hle_id);
+                __atomic_add_fetch(&m->stats.hle_matched, 1, __ATOMIC_RELAXED);
+                emit_hle_helper_block(e, code, b->va, hle_id, &inline_words);
+                b->ninsns = 1;
+                __atomic_add_fetch(&m->stats.hle_installed, 1, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&m->stats.hle_rt_mem_installed[hle_id], 1, __ATOMIC_RELAXED);
+                goto finish_block;
+            }
+            if (hv_hle_is_inline(hle_id)) {
+                e->cur_pc = b->va;
+                e->cur_i = 0;
+                if (emit_inline_hle(e, hle_id, code, b->va)) {
+                    __atomic_add_fetch(&m->stats.hle_matched, 1, __ATOMIC_RELAXED);
+                    __atomic_add_fetch(&m->stats.hle_installed, 1, __ATOMIC_RELAXED);
+                    if (hle_id >= HV_HLE_OBJC_MSGSEND && hle_id <= HV_HLE_SWIFT_RELEASE)
+                        __atomic_add_fetch(&m->stats.hle_rt_installed[hle_id - HV_HLE_OBJC_MSGSEND], 1, __ATOMIC_RELAXED);
+                    /* Fall through: the prefix bails into the ordinary translation of the function. */
+                }
+            } else {
+                __atomic_add_fetch(&m->stats.hle_matched, 1, __ATOMIC_RELAXED);
+                e->cur_pc = b->va;
+                e->cur_i = 0;
+                emit_hle_helper_block(e, code, b->va, hle_id, &inline_words);
+                b->ninsns = 1;
+                __atomic_add_fetch(&m->stats.hle_installed, 1, __ATOMIC_RELAXED);
+                goto finish_block;
+            }
         }
     }
     plan_groups(e, code, max, b->va);
@@ -2473,13 +3416,14 @@ int hv_branch_retarget(uint32_t *w, int64_t off) {
 /* Each CPU places code in its own 1 MB at a time, with a 10-word thunk trampoline table at the start. */
 static __thread struct {
     HvMachine *m;
-    uint64_t gen;
+    uint64_t instance_id, gen;
     uint32_t *tramp, *hot, *cold;
 } chunk;
 
 static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_at, uint32_t **cold_at, uint32_t **tramp_at) {
     uint64_t gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
-    if (chunk.m != m || chunk.gen != gen || !chunk.hot || (size_t)(chunk.cold - chunk.hot) < (size_t)hot + cold) {
+    if (chunk.m != m || chunk.instance_id != m->instance_id || chunk.gen != gen || !chunk.hot ||
+        (size_t)(chunk.cold - chunk.hot) < (size_t)hot + cold) {
         size_t need = (size_t)hot + cold + TRAMP_WORDS;
         size_t want = JIT_CHUNK_WORDS;
         if (want > m->jit.capacity) want = m->jit.capacity;
@@ -2498,7 +3442,8 @@ static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_
         };
         hv_jit_write(&m->jit, p, tramp, sizeof tramp);
         hv_jit_finish(&m->jit, p, TRAMP_WORDS);
-        chunk.m = m, chunk.gen = gen, chunk.tramp = p, chunk.hot = p + TRAMP_WORDS, chunk.cold = p + ((want + 1) & ~(size_t)1);
+        chunk.m = m, chunk.instance_id = m->instance_id, chunk.gen = gen;
+        chunk.tramp = p, chunk.hot = p + TRAMP_WORDS, chunk.cold = p + ((want + 1) & ~(size_t)1);
     }
     *hot_at = chunk.hot;
     chunk.hot += hot;
@@ -2558,9 +3503,11 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     hv_jit_finish2(&m->jit, dst, e->nhot, e->flat ? NULL : cold, e->flat ? 0 : e->ncold); /* one wait for both parts */
     b->code = dst;
     for (uint32_t k = 0; k < e->nsite; k++) {
-        m->slot_site[e->site[k].slot] = (e->site[k].cold ? cold : dst) + e->site[k].at;
-        m->slot_stub[e->site[k].slot] = (e->site[k].stub_cold ? cold : dst) + e->site[k].stub;
-        m->slot_cond[e->site[k].slot] = e->site[k].has_cond ? dst + e->site[k].cond_at : NULL;
+        uint32_t slot = e->site[k].slot;
+        if (hv_jit_metadata_set(m, &m->slot_site, slot, (e->site[k].cold ? cold : dst) + e->site[k].at) != 0 ||
+            hv_jit_metadata_set(m, &m->slot_stub, slot, (e->site[k].stub_cold ? cold : dst) + e->site[k].stub) != 0 ||
+            hv_jit_metadata_set(m, &m->slot_cond, slot, e->site[k].has_cond ? dst + e->site[k].cond_at : NULL) != 0)
+            return -1;
     }
     return 0;
 }

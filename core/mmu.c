@@ -281,8 +281,12 @@ static uint32_t hint_slot(uint64_t key) {
 static void ijc_clear(HvCpu *cpu, int kernel) {
     if (!cpu->pc_state) return;
     memset(cpu->pc_state->ijc_hint[kernel], 0, sizeof cpu->pc_state->ijc_hint[kernel]);
-    for (int t = kernel; t < HV_IJC_TABLES; t += 2)
+    uint32_t used = cpu->pc_state->ijc_tables_used;
+    for (int t = kernel; t < HV_IJC_TABLES; t += 2) {
+        if (!(used >> t & 1)) continue;
         memset(cpu->pc_state->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8), 0, HV_IJC_TABLE_BYTES);
+        cpu->pc_state->ijc_tables_used &= ~(1u << t);
+    }
 }
 
 /* ASIDs live in TTBR0 unless TCR.A1 puts them in TTBR1; then every process looks alike to us. */
@@ -1920,7 +1924,7 @@ void *hv_chain_resolve(HvCpu *cpu, uint32_t idx, uint64_t target) {
         pcs->jc[j].va = target, pcs->jc[j].b = b;
     }
     __atomic_store_n(&m->slots[idx], (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
-    uint32_t *site = m->slot_site[idx];
+    uint32_t *site = hv_jit_metadata_peek(m, &m->slot_site, idx);
     if (site) {
         int64_t off = b->code - site;
         if (off >= -(1 << 25) && off < (1 << 25)) {
@@ -1934,7 +1938,7 @@ void *hv_chain_resolve(HvCpu *cpu, uint32_t idx, uint64_t target) {
             }
         }
     }
-    uint32_t *cond = m->slot_cond[idx];
+    uint32_t *cond = hv_jit_metadata_peek(m, &m->slot_cond, idx);
     if (cond) {
         uint32_t op = *cond;
         int64_t off = b->code - cond;
@@ -1983,7 +1987,7 @@ int hv_cntv_tval_fast(HvCpu *cpu, uint64_t val) {
     if (__atomic_load_n(pcs->vtimer_level, __ATOMIC_RELAXED) != 0) return 1; /* deassert PPI via full helper */
     uint64_t cval = now - cpu->cntvoff + (uint64_t)(int64_t)tval;
     cpu->cntv_cval = cval;
-    cpu->timer_due = enabled ? cval + cpu->cntvoff : 0;
+    __atomic_store_n(&cpu->timer_due, enabled ? cval + cpu->cntvoff : 0, __ATOMIC_RELAXED);
     if ((pcs->irq_line && !(cpu->daif & HV_PSTATE_I)) || (pcs->fiq_line && !(cpu->daif & HV_PSTATE_F)))
         __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_RELEASE);
     return 0;
@@ -2126,9 +2130,9 @@ void *hv_svc_fast(HvCpu *cpu, const HvHelperInfo *info) {
     if (__atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED) || __atomic_load_n(&m->flush_pending, __ATOMIC_RELAXED) ||
         __atomic_load_n(&m->stw_active, __ATOMIC_RELAXED))
         return NULL;
-    if (cpu->timer_due) {
+    if (__atomic_load_n(&cpu->timer_due, __ATOMIC_RELAXED)) {
         uint64_t now = fast_host_counter();
-        if (!now || now >= cpu->timer_due) return NULL;
+        if (!now || now >= __atomic_load_n(&cpu->timer_due, __ATOMIC_RELAXED)) return NULL;
     }
     uint64_t va = (cpu->vbar_el1 & ~0x7ffull) + 0x400;
     if (va == m->stop_pc || va == m->stop_pc2 || !((va >> 55) & 1) || (va & 3)) return NULL;
@@ -2179,9 +2183,9 @@ void *hv_eret_fast(HvCpu *cpu) {
     if (__atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED) || __atomic_load_n(&m->flush_pending, __ATOMIC_RELAXED) ||
         __atomic_load_n(&m->stw_active, __ATOMIC_RELAXED))
         return NULL;
-    if (cpu->timer_due) {
+    if (__atomic_load_n(&cpu->timer_due, __ATOMIC_RELAXED)) {
         uint64_t now = fast_host_counter();
-        if (!now || now >= cpu->timer_due) return NULL;
+        if (!now || now >= __atomic_load_n(&cpu->timer_due, __ATOMIC_RELAXED)) return NULL;
     }
     uint64_t spsr = cpu->spsr_el1;
     uint32_t sm = spsr & 0x1f;

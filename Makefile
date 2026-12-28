@@ -4,7 +4,8 @@ CFLAGS = -std=c11 -Wall -Wextra -O3 -g -Icore -Ihost -Idevices
 B = build
 
 CORE = $(B)/classify.o $(B)/operands.o $(B)/translate.o $(B)/dispatch.o $(B)/mmu.o $(B)/memop.o \
-       $(B)/exception.o $(B)/sysreg.o $(B)/machine.o $(B)/hle.o $(B)/hle_fast.o
+       $(B)/exception.o $(B)/sysreg.o $(B)/machine.o $(B)/hle.o $(B)/hle_fast.o $(B)/hle_fp.o
+HLE_LIBS = -lz -lcompression
 HOST = $(B)/jit_region.o $(B)/enter.o $(B)/disk.o $(B)/legacy_vmm.o $(B)/legacy_vmm_policy.o
 DEV = $(B)/pvg_lite.o $(B)/pvg_metal.o $(B)/pvg_hash.o $(B)/pvg_surface.o $(B)/platform.o $(B)/serial.o $(B)/gicv3.o $(B)/timer.o $(B)/pl011.o $(B)/pl031.o $(B)/cfg.o $(B)/bdif.o $(B)/pcie.o \
       $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_net.o $(B)/virtio_input.o $(B)/virtio_snd.o $(B)/virtio_usb.o $(B)/virtio_balloon.o $(B)/xhci.o $(B)/vmapple.o $(B)/aes.o $(B)/pl061.o $(B)/metallib.o \
@@ -15,13 +16,14 @@ METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -frame
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_pvg_hash \
-        $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm $(B)/test_pvg_compute_dispatch $(B)/test_usb_touchscreen $(B)/test_vtdec $(B)/test_pvg_video $(B)/test_hle
+        $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm $(B)/test_pvg_compute_dispatch $(B)/test_pvg_sched $(B)/test_usb_touchscreen $(B)/test_vtdec $(B)/test_pvg_video $(B)/test_hle \
+        $(B)/test_jit_metadata
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
 # Mac-only test tool: the same machine with the CPU on Hypervisor.framework, for comparing runs.
 $(B)/hengevm-ref: host/hvf_ref.c host/hvf_ref.entitlements $(ENGINE) $(DEV)
-	$(CC) $(CFLAGS) host/hvf_ref.c $(ENGINE) $(DEV) -framework Hypervisor $(METAL_LIBS) -o $@
+	$(CC) $(CFLAGS) host/hvf_ref.c $(ENGINE) $(DEV) $(HLE_LIBS) -framework Hypervisor $(METAL_LIBS) -o $@
 	codesign -s - -f --entitlements host/hvf_ref.entitlements $@
 
 # Mac-only graphics device (ParavirtualizedGraphics.framework, as QEMU uses it).
@@ -107,17 +109,17 @@ $(B)/test_jit_region: tests/test_jit_region.c $(B)/jit_region.o
 $(B)/test_operands: tests/test_operands.c tests/operand_cases.s $(B)/operands.o
 	$(CC) $(CFLAGS) $^ -o $@
 $(B)/test_mmu: tests/test_mmu.c $(ENGINE)
-	$(CC) $(CFLAGS) tests/test_mmu.c $(ENGINE) -o $@
+	$(CC) $(CFLAGS) tests/test_mmu.c $(ENGINE) $(HLE_LIBS) -o $@
 
 $(B)/test_shutdown: tests/test_shutdown.c $(ENGINE)
-	$(CC) $(CFLAGS) $^ -o $@
+	$(CC) $(CFLAGS) $^ $(HLE_LIBS) -o $@
 
 # Native app lifecycle with real devices and networking; no restore assets.
 $(B)/test_dns_lifecycle: tests/test_dns_lifecycle.c $(B)/dns_proxy.o
 	$(CC) $(CFLAGS) $^ -o $@
 
 $(B)/test_vm_lifecycle: tests/test_vm_lifecycle.c ios/Henge/Native/henge-vm.c $(ENGINE) $(DEV) $(B)/vm.o $(B)/snapshot.o $(B)/audio_mac.o $(B)/net_slirp.o $(B)/dns_proxy.o $(B)/share.o $(B)/native_touch.o $(B)/usb_host.o $(B)/dt_fixup.o
-	$(CC) $(CFLAGS) -Iios/Henge/Native $^ $(SLIRP_LIBS) $(METAL_LIBS) -framework AudioToolbox -lcompression -o $@
+	$(CC) $(CFLAGS) -Iios/Henge/Native $^ $(SLIRP_LIBS) $(METAL_LIBS) -framework AudioToolbox -lcompression -lz -o $@
 
 test-vm-lifecycle: $(B)/test_vm_lifecycle
 	$(B)/test_vm_lifecycle
@@ -125,20 +127,23 @@ test-vm-lifecycle: $(B)/test_vm_lifecycle
 
 # The test includes the private replay implementation to drive its command decoder.
 $(B)/test_pvg_compute_dispatch: tests/test_pvg_compute_dispatch.m devices/pvg_metal.m devices/*.h $(ENGINE) $(filter-out $(B)/pvg_metal.o,$(DEV))
-	$(CC) $(CFLAGS) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations $< $(filter %.o,$^) $(METAL_LIBS) -o $@
+	$(CC) $(CFLAGS) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations $< $(filter %.o,$^) $(HLE_LIBS) $(METAL_LIBS) -o $@
 
 $(B)/test_pvg_video: tests/test_pvg_video.m devices/pvg_metal.m devices/*.h $(ENGINE) $(filter-out $(B)/pvg_metal.o,$(DEV))
-	$(CC) $(CFLAGS) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations $< $(filter %.o,$^) $(METAL_LIBS) -o $@
+	$(CC) $(CFLAGS) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations $< $(filter %.o,$^) $(HLE_LIBS) $(METAL_LIBS) -o $@
+
+$(B)/test_pvg_sched: tests/test_pvg_sched.m devices/pvg_metal.m devices/*.h $(ENGINE) $(filter-out $(B)/pvg_metal.o,$(DEV))
+	$(CC) $(CFLAGS) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations $< $(filter %.o,$^) $(HLE_LIBS) $(METAL_LIBS) -o $@
 
 $(B)/test_pvg_lifecycle: tests/test_pvg_lifecycle.m $(ENGINE) $(DEV)
-	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -o $@
+	$(CC) $(CFLAGS) -fobjc-arc $^ $(HLE_LIBS) $(METAL_LIBS) -o $@
 
 $(B)/hvsparse: tools/hvsparse_main.c host/hvsparse.c host/hvsparse.h | $(B)
 	$(CC) $(CFLAGS) tools/hvsparse_main.c host/hvsparse.c -o $@
 
 # Block-level tests: test_X.c plus X_programs.S, run natively and through the JIT.
 $(B)/test_devices: tests/test_devices.c tests/devices_programs.S tests/harness.S tests/harness.h $(ENGINE) $(DEV)
-	$(CC) $(CFLAGS) -Itests tests/test_devices.c tests/devices_programs.S tests/harness.S $(ENGINE) $(DEV) $(METAL_LIBS) -o $@
+	$(CC) $(CFLAGS) -Itests tests/test_devices.c tests/devices_programs.S tests/harness.S $(ENGINE) $(DEV) $(HLE_LIBS) $(METAL_LIBS) -o $@
 # The device-tree identity rewrite, on crafted blobs (no machine needed).
 $(B)/test_pvg_hash: tests/test_pvg_hash.c $(B)/pvg_hash.o | $(B)
 	$(CC) $(CFLAGS) tests/test_pvg_hash.c $(B)/pvg_hash.o -o $@
@@ -152,15 +157,17 @@ $(B)/test_serial: tests/test_serial.c devices/serial.c devices/serial.h | $(B)
 	$(CC) $(CFLAGS) tests/test_serial.c devices/serial.c -o $@
 
 $(B)/test_legacy_vmm: tests/test_legacy_vmm.c host/legacy_vmm.h $(ENGINE) | $(B)
-	$(CC) $(CFLAGS) tests/test_legacy_vmm.c $(ENGINE) -o $@
+	$(CC) $(CFLAGS) tests/test_legacy_vmm.c $(ENGINE) $(HLE_LIBS) -o $@
 $(B)/test_hle: tests/test_hle.c core/hle.h $(ENGINE) | $(B)
-	$(CC) $(CFLAGS) tests/test_hle.c $(ENGINE) -o $@
+	$(CC) $(CFLAGS) tests/test_hle.c $(ENGINE) $(HLE_LIBS) -o $@
+$(B)/test_jit_metadata: tests/test_jit_metadata.c tests/bench_programs.S tests/harness.S tests/harness.h tests/jit_loop_fixture.h $(ENGINE)
+	$(CC) $(CFLAGS) -Itests tests/test_jit_metadata.c tests/bench_programs.S tests/harness.S $(ENGINE) $(HLE_LIBS) -o $@
 $(B)/test_vtdec: tests/test_vtdec.c devices/vtdec_decode.c devices/vtdec_decode.h devices/vtdec_wire.c \
                  devices/vtdec_plist.c devices/vtdec.h devices/vtdec_wire.h devices/vtdec_plist.h | $(B)
 	$(CC) $(CFLAGS) tests/test_vtdec.c devices/vtdec_decode.c devices/vtdec_wire.c devices/vtdec_plist.c \
 	      -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation -o $@
 $(B)/test_%: tests/test_%.c tests/%_programs.S tests/harness.S tests/harness.h $(ENGINE)
-	$(CC) $(CFLAGS) -Itests tests/test_$*.c tests/$*_programs.S tests/harness.S $(ENGINE) -o $@
+	$(CC) $(CFLAGS) -Itests tests/test_$*.c tests/$*_programs.S tests/harness.S $(ENGINE) $(HLE_LIBS) -o $@
 
 test: all
 	@ulimit -s 65520; for t in $(TESTS); do echo "== $$t"; $$t || exit 1; done # a test keeps a whole HvCpu (2 MB of TLB and more) on its stack
@@ -354,7 +361,7 @@ $(B)/test_pvg_replay_cost: tests/test_pvg_replay_cost.m $(ENGINE) $(DEV)
 
 # Guest USB touchscreen research: protocol checks need no macOS image.
 $(B)/test_usb_touchscreen: tests/test_usb_touchscreen.c $(ENGINE) $(DEV)
-	$(CC) $(CFLAGS) $^ $(METAL_LIBS) -o $@
+	$(CC) $(CFLAGS) $^ $(HLE_LIBS) $(METAL_LIBS) -o $@
 
 test-usb-touchscreen: $(B)/test_usb_touchscreen
 	@mkdir -p $(B)/usb-touch-research

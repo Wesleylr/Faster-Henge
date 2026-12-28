@@ -48,6 +48,10 @@ static int cursor_scale(void) {
 #include "pvg_lite.h"
 #include "metallib.h"
 #include "pvg_hash.h"
+#include "pvg_page_runs.h"
+#include "pvg_command_copy.h"
+#define HV_PVG_DEFINE_OBJECT_TABLE
+#include "pvg_object_table.h"
 
 #if !TARGET_OS_IPHONE
 #import <CoreGraphics/CoreGraphics.h>
@@ -78,6 +82,13 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     NSMutableDictionary<NSNumber *, id<MTLComputePipelineState>> *compute_variants;
     MTLTileRenderPipelineDescriptor *tile_descriptor;
     NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *tile_variants;
+    /* A pipeline being compiled on the compile queue (tag 0xe render, 0x33 tile, 0xb compute).
+       `pipeline_state` is 0 for other objects, 1 while queued/running, 2 when done, 3 on failure.
+       object: waits on pipeline_gate before anyone reads the result. */
+    id pipeline_descriptor;
+    uint32_t pipeline_tag;
+    _Atomic int pipeline_state;
+    dispatch_semaphore_t pipeline_gate;
     uint32_t entry[3];
     /* A buffer's guest pages, mapped contiguously. */
     uint8_t *mapped;
@@ -168,6 +179,31 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
 }
 @end
 
+/* One guest-queue stamp on its way back. Every command's completion is put in one list in
+   commit order; a later stamp cannot be given back before an earlier one that is still
+   waiting for an async pipeline compile, which would tell the guest that work it has not
+   seen finish is done. remaining counts the GPU completion and any compile jobs the command
+   started. */
+@interface HvStampGate : NSObject {
+@public
+    _Atomic int remaining;
+    uint32_t channel, stamp;
+    uint64_t seq;
+    BOOL complete, ready;
+}
+@end
+@implementation HvStampGate
+@end
+
+/* Diagnostics attached to one committed command buffer, printed only when it stalls.
+   Worker-only until commit:, which captures a copy for the completion handler. */
+typedef struct {
+    uint64_t submit_seq;
+    uint32_t task, nres, nbuf;
+    uint32_t draws, computes, blits, passes, rt_w, rt_h;
+    uint32_t new_surf, remaps, compiled, hit, new_obj;
+} HvCbStats;
+
 @class HvContext;
 
 @interface HvReplay : NSObject {
@@ -175,10 +211,18 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     HvPvgLite *lite;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
+    id<MTLCommandQueue> present_queue; /* the presenter's own queue: never behind guest work */
     dispatch_queue_t worker;
-    NSMutableDictionary<NSNumber *, NSMutableDictionary<NSNumber *, HvObject *> *> *tasks;
+    dispatch_queue_t display;  /* swap/cursor control: never behind GPU encoding */
+    dispatch_queue_t compile;  /* pipeline compile jobs, one at a time, archive I/O ordered with them */
+    HvTaskObjectTable *task_tables[512];
+    NSMutableDictionary<NSNumber *, HvTaskObjectTable *> *extra_tasks;
+    NSMutableData *command_cache; /* serial worker only */
     NSMutableDictionary<NSNumber *, id<MTLTexture>> *mapped_textures;
     NSMutableDictionary<NSNumber *, HvObject *> *surfaces;
+    /* The display queue's snapshot of surfaces the worker has made, guarded by screen_lock.
+       It never touches the worker's `surfaces` dictionary itself. */
+    NSMutableDictionary<NSNumber *, HvObject *> *display_surfaces;
     /* Multi-plane surfaces' host IOSurfaces by the guest memory they stand for: each process maps a surface
        under its own mapping id, and what one draws (macOS 27's WebKit draws pages into b3a8 tiles in its GPU
        process) has to be what another reads (WindowServer). */
@@ -195,11 +239,34 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     uint64_t video_epoch;
     double video_import_seconds, video_validate_seconds;
     uint64_t execs, draws, failed, skipped_compute, heap_bytes, synced, remaps, surfaces_created;
+    uint64_t objects_created;
     double stall_ms;
+    BOOL lazy_scanout; /* HV_PVG_LAZY_SCANOUT=0: make scanout views eagerly as before */
+    HvCbStats pending_cb_stats; /* worker: set just before commit: */
+    uint32_t exec_computes, exec_blits, exec_passes, exec_rt_w, exec_rt_h; /* worker: current exec diagnostics */
+    _Atomic uint64_t scanout_views_created, scanout_lazy_created, mapper_idle, mapper_fences;
+    double stats_t0, stats_t_last; /* exec statistics: start of the run and of the current report span */
+    /* Cache the diagnostic switches read on hot paths: getenv() in every draw/resource is
+       a linear scan of the environment. HV_PVG_DETAIL turns on the per-resource and
+       per-command timers; HV_STALL_MS alone only times the exec as a whole. */
+    BOOL tally, detail_timing, gpu_test;
     double last_swap_t;
     /* Work the GPU has not finished. Stamps are given back in the order they came: the
        GPU's completion handlers run in the order of commit. */
     _Atomic int inflight;
+    _Atomic int inflight_limit; /* HV_PVG_MAX_INFLIGHT: most guest command buffers in flight at once */
+    dispatch_semaphore_t inflight_wake;
+    /* Stamps in commit order, and the lock protecting the list and its ready prefix. */
+    os_unfair_lock stamp_lock;
+    NSMutableArray<HvStampGate *> *stamp_gates;
+    NSUInteger stamp_head; /* first ungiven stamp in stamp_gates; compacted when it gets large */
+    HvStampGate *open_gate; /* on worker: the exec being encoded; new pipelines count against its stamp */
+    os_unfair_lock complaint_lock;
+    /* Every guest submit gets a monotonically increasing number. Commits signal gpu_event
+       with it; the presenter waits on it so its separate queue still samples after the
+       drawing that came before the swap. */
+    _Atomic uint64_t submit_seq;
+    id<MTLSharedEvent> gpu_event;
     _Atomic int stopping;
     dispatch_group_t completions;
     id<MTLCommandBuffer> last_cb;
@@ -231,7 +298,8 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     CAMetalLayer *layer; /* screen_lock protects the target and its generation */
     uint64_t layer_generation;
     __weak CAMetalLayer *prepared_layer; /* presenter only: each target needs its own setup */
-    id<MTLRenderPipelineState> screen_pipe, linear_pipe, cursor_pipe;
+    id<MTLRenderPipelineState> screen_pipe, linear_pipe, linear_pow_pipe, cursor_pipe;
+    id<MTLTexture> srgb_lut;
     id<MTLFunction> stand_in; /* computeStandIn */
     /* Compiled pipelines kept across sessions (pipelineState:descriptor:). iOS clears its own shader cache between
        launches, so without this every boot compiles each of macOS's pipelines again, about half a second apiece. */
@@ -244,7 +312,8 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     unsigned long long archive_bytes;
     BOOL archive_dirty, archive_full;
     uint32_t archive_save_seq; /* the save scheduled last: earlier ones see a newer one and leave it to that */
-    uint64_t pipes_hit, pipes_compiled, pipes_unsaved, pipes_unsaveable;
+    _Atomic uint64_t pipes_hit, pipes_compiled, pipes_unsaved, pipes_unsaveable;
+    _Atomic uint64_t pipelines_queued; /* async compiles started, for diagnostics */
     double compile_ms, hit_ms;
     id<MTLTexture> cursor_tex;
     id<MTLSamplerState> screen_sampler, cursor_sampler;
@@ -278,6 +347,19 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     _Atomic uint64_t probe_seq, probe_count, probe_inflight;
     _Atomic uint64_t probe_last_submit_ns, probe_last_done_ns;
     _Atomic uint64_t probe_last_wait_us, probe_max_wait_us, probe_last_gpu_us;
+    _Atomic uint64_t gpu_busy_ns; /* sum of guest command buffers' GPU run time, for utilisation */
+    /* HV_PVG_KEEPWARM_MS: when the guest queue is idle, submit a tiny blit on its own
+       queue so the iPad GPU does not go cold between UI input and the first guest frame. */
+    int keepwarm_ms;
+    id<MTLCommandQueue> keep_queue;
+    id<MTLBuffer> keep_buf;
+    dispatch_queue_t keep_timer_q;
+    dispatch_source_t keep_timer;
+    _Atomic int keep_inflight;
+    _Atomic uint64_t keep_fired;
+    /* screen_lock: the newest swap seq applied, and the guest submit seq the presenter must
+       let finish before sampling that screen. */
+    uint64_t screen_swap_seq, screen_wait_seq;
 }
 - (void)complain:(NSString *)what;
 - (HvObject *)object:(uint32_t)ref task:(uint32_t)task;
@@ -285,6 +367,16 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
 - (BOOL)hasDisplayLayer;
 - (void)kickPresenter:(BOOL)fresh;
 - (void)present:(uint64_t)mapping;
+- (void)present:(uint64_t)mapping waitSeq:(uint64_t)seq;
+- (void)displaySwap:(uint64_t)mapping seq:(uint64_t)seq;
+- (id<MTLTexture>)makeScanoutForSurface:(HvObject *)surface;
+- (void)publishSurface:(HvObject *)surface mapping:(uint64_t)mapping;
+- (void)showOnLayer:(uint64_t)mapping waitSeq:(uint64_t)seq;
+- (void)waitForPipeline:(HvObject *)o;
+- (void)finishChannel:(uint32_t)ch stamp:(uint32_t)stamp seq:(uint64_t)seq signal:(BOOL)signalEvent;
+- (void)gateDone:(HvStampGate *)gate;
+- (void)registerGate:(HvStampGate *)gate ready:(BOOL)readyNow;
+- (void)drainStamps;
 - (void)screenChanged;
 @end
 
@@ -393,22 +485,28 @@ static BOOL map_pages(HvReplay *r, uint32_t task, HvObject *o) {
     vm_address_t base = 0;
     if (vm_allocate(mach_task_self(), &base, n << 14, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return NO;
     uint32_t *pages = calloc(n, 4);
+    if (!pages) {
+        vm_deallocate(mach_task_self(), base, n << 14);
+        return NO;
+    }
     hv_pvg_lite_task_pages(r->lite, task, o->vpage, n, pages);
+    HvPvgPageRun run = {0};
+    kern_return_t kr = KERN_SUCCESS;
     for (uint64_t i = 0; i < n; i++) {
         uint8_t *src = pages[i] ? hv_pvg_lite_page(r->lite, pages[i]) : NULL;
         if (!src) {
             pages[i] = 0;
             continue;
         }
-        vm_address_t to = base + (i << 14);
-        vm_prot_t cur, max;
-        kern_return_t kr = vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
-        if (kr != KERN_SUCCESS) {
-            fprintf(stderr, "hengevm: pvg-metal: vm_remap failed: %d\n", kr);
-            vm_deallocate(mach_task_self(), base, n << 14);
-            free(pages);
-            return NO;
-        }
+        kr = hv_pvg_queue_page(&run, base + (i << 14), (vm_address_t)src, hv_pvg_remap);
+        if (kr != KERN_SUCCESS) break;
+    }
+    if (kr == KERN_SUCCESS) kr = hv_pvg_flush_run(&run, hv_pvg_remap);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "hengevm: pvg-metal: vm_remap failed: %d\n", kr);
+        vm_deallocate(mach_task_self(), base, n << 14);
+        free(pages);
+        return NO;
     }
     free(o->pages);
     o->pages = pages;
@@ -430,12 +528,7 @@ static id<MTLBuffer> buffer_over_mapping(HvReplay *r, HvObject *o) {
 static void refresh_pages(HvReplay *r, uint32_t task, HvObject *o) {
     if (!o->mapped) return;
     uint64_t n = (o->length + 0x3fff) >> 14;
-    uint32_t stack[256];
-    uint32_t *now = n <= 256 ? stack : malloc(n * 4);
-    hv_pvg_lite_task_pages(r->lite, task, o->vpage, n, now);
-    BOOL same = memcmp(now, o->pages, n * 4) == 0;
-    if (now != stack) free(now);
-    if (same) return;
+    if (hv_pvg_lite_pages_match(r->lite, task, o->vpage, n, o->pages)) return;
     double t0 = r->stall_ms > 0 ? now_seconds() : 0;
     uint8_t *old = o->mapped;
     BOOL old_in_buffer = o->mapping_in_buffer;
@@ -549,8 +642,10 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
 @implementation HvReplay
 
 - (void)complain:(NSString *)what {
-    if ([complaints containsObject:what]) return;
+    os_unfair_lock_lock(&complaint_lock);
+    if ([complaints containsObject:what]) { os_unfair_lock_unlock(&complaint_lock); return; }
     [complaints addObject:what];
+    os_unfair_lock_unlock(&complaint_lock);
     fprintf(stderr, "hengevm: pvg-metal: %s\n", what.UTF8String);
 }
 
@@ -675,9 +770,9 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
    made it, and archives from another build are removed rather than loaded.
    Each save writes a new file holding only the pipelines added since the last save, and every file is loaded at start:
    on the Duo, serializing an archive that was loaded from a file wrote only what had been added to it, so one file
-   rewritten in place kept losing the earlier boots' pipelines. Past 32 files or the size cap nothing more is added.
+   rewritten in place kept losing the earlier boots' pipelines. Past 512 files or the size cap nothing more is added.
    HV_PVG_ARCHIVE=0: none (for A/B); HV_PVG_ARCHIVE=reset: start again. HV_PVG_ARCHIVE_MB: the cap (default 768). */
-#define HV_PVG_ARCHIVE_MAX_FILES 128
+#define HV_PVG_ARCHIVE_MAX_FILES 512
 
 static unsigned long long archive_cap(void) {
     const char *mb = getenv("HV_PVG_ARCHIVE_MB");
@@ -767,14 +862,14 @@ static unsigned long long archive_cap(void) {
         id state = [self newState:tag descriptor:descriptor options:MTLPipelineOptionFailOnBinaryArchiveMiss error:nil];
         if (state) {
             double dt = (now_seconds() - t0) * 1e3;
-            pipes_hit++;
+            atomic_fetch_add(&pipes_hit, 1);
             hit_ms += dt;
             if (stall_ms > 0 && dt >= stall_ms)
                 pvg_stall_log("pvg-pipeline %.1f ms tag=%#x archive-hit", dt, tag);
             return state;
         }
         if (tag == 0xe && ![(MTLRenderPipelineDescriptor *)descriptor fragmentFunction]) {
-            pipes_unsaveable++;
+            atomic_fetch_add(&pipes_unsaveable, 1);
         } else if (!archive_full) {
             NSError *e = nil;
             BOOL added = tag == 0xe    ? [archive addRenderPipelineFunctionsWithDescriptor:descriptor error:&e]
@@ -782,10 +877,10 @@ static unsigned long long archive_cap(void) {
                                        : [archive addComputePipelineFunctionsWithDescriptor:descriptor error:&e];
             if (added) {
                 archive_dirty = YES;
-                pipes_unsaved++;
+                atomic_fetch_add(&pipes_unsaved, 1);
                 [self scheduleArchiveSave];
             } else {
-                pipes_unsaveable++;
+                atomic_fetch_add(&pipes_unsaveable, 1);
                 [self complain:[NSString stringWithFormat:@"saved pipelines: pipeline %u not added: %@", tag, e.localizedDescription]];
             }
         }
@@ -793,29 +888,97 @@ static unsigned long long archive_cap(void) {
     id state = [self newState:tag descriptor:descriptor options:MTLPipelineOptionNone error:err];
     if (state) {
         double dt = (now_seconds() - t0) * 1e3;
-        pipes_compiled++;
+        uint64_t compiled = atomic_fetch_add(&pipes_compiled, 1) + 1;
         compile_ms += dt;
         if (stall_ms > 0 && dt >= stall_ms)
-            pvg_stall_log("pvg-pipeline %.1f ms tag=%#x compiled unsaved=%llu", dt, tag, (unsigned long long)pipes_unsaved);
-        if (pipes_compiled == 1 || pipes_compiled % 100 == 0)
+            pvg_stall_log("pvg-pipeline %.1f ms tag=%#x compiled unsaved=%llu", dt, tag,
+                          (unsigned long long)atomic_load(&pipes_unsaved));
+        if (compiled == 1 || compiled % 100 == 0)
             fprintf(stderr, "hengevm: pvg-metal: pipelines: %llu compiled (%.0f ms each), %llu from the saved archives (%.1f ms each), %llu not saveable\n",
-                    pipes_compiled, compile_ms / pipes_compiled, pipes_hit, pipes_hit ? hit_ms / pipes_hit : 0.0, pipes_unsaveable);
+                    (unsigned long long)compiled, compile_ms / (double)compiled,
+                    (unsigned long long)atomic_load(&pipes_hit),
+                    atomic_load(&pipes_hit) ? hit_ms / (double)atomic_load(&pipes_hit) : 0.0,
+                    (unsigned long long)atomic_load(&pipes_unsaveable));
     }
     return state;
 }
 
+/* Start a render, tile or compute pipeline on the compile queue. The worker only made the
+   descriptor (which reads the task's object list, so it has to stay on the worker); the
+   archive lookup and the Metal compile itself take hundreds of milliseconds on a miss and
+   must not hold up the other channels' submits. The exec's stamp waits for the job through
+   its HvStampGate; a later command that uses the pipeline waits on pipeline_gate in object:. */
+- (void)startPipeline:(HvObject *)o tag:(uint32_t)tag descriptor:(id)descriptor {
+    o->pipeline_descriptor = descriptor;
+    o->pipeline_tag = tag;
+    o->pipeline_gate = dispatch_semaphore_create(0);
+    atomic_store(&o->pipeline_state, 1);
+    HvStampGate *gate = open_gate;
+    if (gate) atomic_fetch_add(&gate->remaining, 1);
+    atomic_fetch_add(&pipelines_queued, 1);
+    if (completions) dispatch_group_enter(completions);
+    HvReplay *keep = self; /* the job keeps the replay alive until it has signalled */
+    double queuedAt = stall_ms > 0 ? now_seconds() : 0;
+    dispatch_async(compile, ^{ @autoreleasepool {
+        if (queuedAt) {
+            double qw = (now_seconds() - queuedAt) * 1e3;
+            if (qw >= keep->stall_ms)
+                pvg_stall_log("pvg-pipeline-queue %.1f ms tag=%#x", qw, tag);
+        }
+        NSError *err = nil;
+        id state = [keep pipelineState:tag descriptor:descriptor error:&err];
+        if (state) {
+            if (tag == 0xe) {
+                if (getenv("HV_PVG_TRACE_FILE")) {
+                    MTLRenderPipelineDescriptor *rp = descriptor;
+                    objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"%@ / %@ -> fmt %lu blend %d", rp.vertexFunction.name,
+                                                               rp.fragmentFunction.name, (unsigned long)rp.colorAttachments[0].pixelFormat,
+                                                               (int)rp.colorAttachments[0].blendingEnabled], OBJC_ASSOCIATION_RETAIN);
+                }
+            } else if (tag == 0x33) {
+                o->tile_descriptor = descriptor;
+            } else {
+                o->compute_descriptor = descriptor;
+                objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"compute %@", [(MTLComputePipelineDescriptor *)descriptor computeFunction].name],
+                                         OBJC_ASSOCIATION_RETAIN);
+            }
+            o->object = state;
+        } else if (tag == 0xb) {
+            [keep complain:[NSString stringWithFormat:@"compute pipeline: %@", err.localizedDescription]];
+        } else {
+            [keep complain:[NSString stringWithFormat:@"pipeline %u: %@", tag, err.localizedDescription]];
+        }
+        atomic_store(&o->pipeline_state, state ? 2 : 3);
+        dispatch_semaphore_signal(o->pipeline_gate);
+        if (gate) [keep gateDone:gate];
+        if (keep->completions) dispatch_group_leave(keep->completions);
+    } });
+}
+
+- (void)waitForPipeline:(HvObject *)o {
+    if (atomic_load(&o->pipeline_state) != 1) return;
+    double t0 = stall_ms > 0 ? now_seconds() : 0;
+    dispatch_semaphore_wait(o->pipeline_gate, DISPATCH_TIME_FOREVER);
+    if (stall_ms > 0) {
+        double dt = (now_seconds() - t0) * 1e3;
+        if (dt >= stall_ms) pvg_stall_log("pvg-pipeline-wait %.1f ms tag=%#x", dt, o->pipeline_tag);
+    }
+}
+
 /* Written once compiling has been quiet for a few seconds (a boot or an app launch compiles in bursts), or after 400
-   new ones in a long burst, and when the Mac stops or is suspended. Always called on worker; runtime saves swap in a
-   fresh archive immediately (< 0.1 ms) and serialize on archive_io so GPU replay never stalls for 200-300 ms. */
+   new ones in a long burst, and when the Mac stops or is suspended. Called on the compile queue (all archive state
+   lives there now); runtime saves swap in a fresh archive immediately (< 0.1 ms) and serialize on archive_io so GPU
+   replay never stalls for 200-300 ms. */
 - (void)scheduleArchiveSave {
-    if (pipes_unsaved >= 400) {
+    uint64_t unsaved = atomic_load(&pipes_unsaved);
+    if (unsaved >= 400) {
         [self saveArchiveSync:NO];
         return;
     }
     uint32_t seq = ++archive_save_seq;
-    int64_t delay_s = pipes_unsaved >= 32 ? 8 : 30;
+    int64_t delay_s = unsaved >= 32 ? 8 : 30;
     HvReplay *__weak weak = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_s * (int64_t)NSEC_PER_SEC), worker, ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_s * (int64_t)NSEC_PER_SEC), compile, ^{
         HvReplay *r = weak;
         if (r && r->archive_save_seq == seq && !atomic_load(&r->stopping)) [r saveArchiveSync:NO];
     });
@@ -836,8 +999,7 @@ static unsigned long long archive_cap(void) {
     archive = next;
     archive_dirty = NO;
     int file_no = archive_next++;
-    uint64_t added = pipes_unsaved;
-    pipes_unsaved = 0;
+    uint64_t added = atomic_exchange(&pipes_unsaved, 0);
     NSURL *to = [archive_dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@%d.bin", archive_prefix, file_no]];
     NSURL *tmp = [to URLByAppendingPathExtension:@"new"];
     double t0 = now_seconds();
@@ -870,9 +1032,12 @@ static unsigned long long archive_cap(void) {
         fprintf(stderr, "hengevm: pvg-metal: saved pipelines: %llu added in file %d (%.1f MB, %.1f MB in %lu files) in %.0f ms%s; this session %llu from the "
                         "archives (%.1f ms each), %llu compiled (%.0f ms each), %llu not saveable\n",
                 added, file_no, bytes / 1048576.0, r->archive_bytes / 1048576.0, (unsigned long)r->archives.count,
-                (now_seconds() - t0) * 1e3, r->archive_full ? " (now full)" : "", r->pipes_hit,
-                r->pipes_hit ? r->hit_ms / r->pipes_hit : 0.0, r->pipes_compiled,
-                r->pipes_compiled ? r->compile_ms / r->pipes_compiled : 0.0, r->pipes_unsaveable);
+                (now_seconds() - t0) * 1e3, r->archive_full ? " (now full)" : "",
+                (unsigned long long)atomic_load(&r->pipes_hit),
+                atomic_load(&r->pipes_hit) ? r->hit_ms / (double)atomic_load(&r->pipes_hit) : 0.0,
+                (unsigned long long)atomic_load(&r->pipes_compiled),
+                atomic_load(&r->pipes_compiled) ? r->compile_ms / (double)atomic_load(&r->pipes_compiled) : 0.0,
+                (unsigned long long)atomic_load(&r->pipes_unsaveable));
     };
 
     if (sync || !archive_io) {
@@ -881,10 +1046,9 @@ static unsigned long long archive_cap(void) {
         finishOnWorker(self);
     } else {
         HvReplay *__weak weak = self;
-        dispatch_queue_t wq = worker;
         dispatch_async(archive_io, ^{
             writeBlock();
-            dispatch_async(wq, ^{
+            dispatch_async(compile, ^{
                 HvReplay *r = weak;
                 if (r && !atomic_load(&r->stopping)) finishOnWorker(r);
             });
@@ -904,9 +1068,6 @@ static unsigned long long archive_cap(void) {
     if (tag == 0xe || tag == 0x33) { /* render or tile pipeline: {tag, size, ref, length, data} */
         id descriptor = [self pipelineDescriptor:tag data:all task:task];
         if (!descriptor) return nil;
-        NSError *err = nil;
-        id state = [self pipelineState:tag descriptor:descriptor error:&err];
-        if (!state) [self complain:[NSString stringWithFormat:@"pipeline %u: %@", tag, err.localizedDescription]];
         if (tag == 0xe && getenv("HV_SHADER_DUMP") && atoi(getenv("HV_SHADER_DUMP"))) { /* m4 fork: blend state as this iOS read it */
             MTLRenderPipelineDescriptor *rp = descriptor;
             for (int i = 0; i < 4; i++) {
@@ -919,24 +1080,14 @@ static unsigned long long archive_cap(void) {
                         (unsigned long)c.writeMask);
             }
         }
-        if (state && tag == 0xe && getenv("HV_PVG_TRACE_FILE")) {
-            MTLRenderPipelineDescriptor *rp = descriptor;
-            objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"%@ / %@ -> fmt %lu blend %d", rp.vertexFunction.name, rp.fragmentFunction.name, (unsigned long)rp.colorAttachments[0].pixelFormat, (int)rp.colorAttachments[0].blendingEnabled], OBJC_ASSOCIATION_RETAIN);
-        }
-        if (state && tag == 0x33) o->tile_descriptor = descriptor;
-        return state;
+        [self startPipeline:o tag:tag descriptor:descriptor];
+        return nil; /* the compile queue fills o->object; object: waits for it */
     }
     if (tag == 0xb) { /* compute pipeline: {tag, size, ref, length, data} */
         id descriptor = [self pipelineDescriptor:tag data:all task:task];
         if (!descriptor) return nil;
-        NSError *err = nil;
-        id state = [self pipelineState:tag descriptor:descriptor error:&err];
-        if (!state) [self complain:[NSString stringWithFormat:@"compute pipeline: %@", err.localizedDescription]];
-        else {
-            o->compute_descriptor = descriptor;
-            objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"compute %@", [[descriptor computeFunction] name]], OBJC_ASSOCIATION_RETAIN);
-        }
-        return state;
+        [self startPipeline:o tag:tag descriptor:descriptor];
+        return nil;
     }
     if (tag == 3) { /* sampler: {tag, size, ref, bits, lod min, lod max, ...} */
         uint64_t bits;
@@ -1239,8 +1390,9 @@ static uint64_t plane_bytes(HvObject *s, uint32_t i) {
     return row * s->plane_h[i];
 }
 
-/* Guest pixels into its IOSurface, when they changed. */
-static void sync_iosurface(HvObject *s) {
+/* Guest pixels into its IOSurface, when they changed. Optionally says how much went into
+   hashing and how much into the copy, for pvg-newSurface's breakdown. */
+static void sync_iosurface_timed(HvObject *s, double *hash_s, double *copy_s) {
     if (!s->iosurface) return;
     const uint8_t *from = s->mapped + s->first;
     BOOL by_plane = s->plane_count && IOSurfaceGetPlaneCount(s->iosurface) >= s->plane_count;
@@ -1248,17 +1400,20 @@ static void sync_iosurface(HvObject *s) {
     uint32_t changed = 0;
     uint64_t *have = s->plane_state ? s->plane_state->hashes : s->plane_hash;
     if (s->plane_state) s->plane_state->video_pending = NO;
+    double th0 = hash_s ? now_seconds() : 0;
     if (by_plane) {
         for (uint32_t i = 0; i < s->plane_count && i < 4; i++) {
             hashes[i] = hv_pvg_hash_bytes(from + s->plane_from[i], plane_bytes(s, i));
             if (hashes[i] != have[i]) changed |= 1u << i;
         }
-        if (!changed) return;
+        if (!changed) { if (hash_s) *hash_s += now_seconds() - th0; return; }
     } else {
         uint64_t hash = guest_hash(s);
-        if (hash == s->content_hash) return;
+        if (hash == s->content_hash) { if (hash_s) *hash_s += now_seconds() - th0; return; }
         s->content_hash = hash;
     }
+    if (hash_s) *hash_s += now_seconds() - th0;
+    double tc0 = copy_s ? now_seconds() : 0;
     IOSurfaceLock(s->iosurface, 0, NULL);
     /* HV_PVG_HOST_DUMP=prefix (debugging): the host surface as it is just before the guest's pixels go over it,
        for the first few multi-plane surfaces, with its layout in a .txt beside it: did the GPU draw something here
@@ -1303,6 +1458,7 @@ static void sync_iosurface(HvObject *s) {
         memcpy(base, from, MIN(s->alloc, IOSurfaceGetAllocSize(s->iosurface)));
     }
     IOSurfaceUnlock(s->iosurface, 0, NULL);
+    if (copy_s) *copy_s += now_seconds() - tc0;
     const char *dump = getenv("HV_PVG_SURFACE_DUMP");
     static int dumped;
     if (dump && s->plane_count && dumped < 6) {
@@ -1312,6 +1468,7 @@ static void sync_iosurface(HvObject *s) {
         if (f) fwrite(from, 1, s->alloc, f), fclose(f);
     }
 }
+static void sync_iosurface(HvObject *s) { sync_iosurface_timed(s, NULL, NULL); }
 
 static const size_t video_total_limit = 96u << 20, video_cache_limit = 48u << 20;
 
@@ -1510,6 +1667,18 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
     return out;
 }
 
+/* How far the contiguous run of guest pages starting at entry i reaches. Each list entry is
+   a 4 KB page frame (PA >> 12, bit0 present) that names the start of a 16 KB surface chunk,
+   so a 16 KB-aligned contiguous run advances by 4 per entry. Non-aligned entries are never
+   merged: one page at a time keeps the old behaviour for them. */
+static uint64_t surface_page_run(const uint32_t *pages, uint64_t n, uint64_t i) {
+    uint32_t start = pages[i] & ~1u;
+    uint64_t j = i + 1;
+    if (!(start & 3u))
+        while (j < n && (pages[j] & 1) && (pages[j] & ~1u) == start + (uint32_t)(4 * (j - i))) j++;
+    return j;
+}
+
 static NSString *video_backing_key(uint32_t page, uint32_t format, uint64_t w, uint64_t h, uint64_t bytes) {
     if (!(page & 1)) return nil;
     return [NSString stringWithFormat:@"%x/%08x/%llux%llu/%llu", page & ~1u, format,
@@ -1551,6 +1720,7 @@ static NSString *video_mapping_key(HvPvgLite *lite, uint32_t mapping, CVPixelBuf
 /* A guest surface (IOSurface) from its description: its pages in one host buffer (or a real IOSurface for planes). */
 - (HvObject *)newSurface:(uint64_t)mapping {
     double t0 = stall_ms > 0 ? now_seconds() : 0;
+    double t_desc = 0, t_pages = 0, t_remap = 0, t_buf = 0, t_io = 0, t_hash = 0, t_copy = 0, t_import = 0, t_scan = 0;
     NSNumber *key = @(mapping);
     HvObject *surface = nil;
     const uint8_t *desc = hv_pvg_lite_surface(lite, (uint32_t)mapping);
@@ -1588,30 +1758,63 @@ static NSString *video_mapping_key(HvPvgLite *lite, uint32_t mapping, CVPixelBuf
         sw = w32 >> 8, sh = h32 >> 8;
     }
     surface->surface_w = (uint32_t)sw, surface->surface_h = (uint32_t)sh;
+    if (stall_ms > 0) t_desc = now_seconds() - t0;
     uint64_t n = surface->length >> 14;
-    vm_address_t base = 0;
+    vm_address_t base_addr = 0;
+    double p0 = stall_ms > 0 ? now_seconds() : 0;
     uint32_t *pages = surface_pages(lite, list, n);
-    if (!pages || vm_allocate(mach_task_self(), &base, surface->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+    if (!pages || vm_allocate(mach_task_self(), &base_addr, surface->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
         free(pages);
         [self complain:[NSString stringWithFormat:@"surface %llu has no pages", mapping]];
         return nil;
     }
-    surface->mapped = (uint8_t *)base;
-    for (uint64_t i = 0; i < n; i++) {
-        if (!(pages[i] & 1)) continue;
-        uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[i] & ~1u) << 12, 0x4000);
-        if (!src) continue;
-        vm_address_t to = base + (i << 14);
-        vm_prot_t cur, max;
-        vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+    if (stall_ms > 0) t_pages = now_seconds() - p0;
+    surface->mapped = (uint8_t *)base_addr;
+    double m0 = stall_ms > 0 ? now_seconds() : 0;
+    /* Guest surfaces usually come from one contiguous allocator run: remap each run of
+       consecutive guest pages in one call instead of one vm_remap per 16 KB page. A large
+       surface is thousands of pages. Each list entry is a 4 KB page frame (PA >> 12) naming
+       the start of a 16 KB chunk, so consecutive chunks differ by 4, not 1. Runs that cross
+       a RAM region fall back to page by page. */
+    for (uint64_t i = 0; i < n; ) {
+        if (!(pages[i] & 1)) { i++; continue; }
+        uint32_t start = pages[i] & ~1u;
+        uint64_t j = surface_page_run(pages, n, i);
+        BOOL done = NO;
+        uint64_t run = j - i;
+        if (run > 1) {
+            uint64_t bytes = run << 14;
+            uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)start << 12, bytes);
+            if (src) {
+                vm_address_t to = base_addr + (i << 14);
+                vm_prot_t cur, max;
+                if (vm_remap(mach_task_self(), &to, bytes, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src,
+                             FALSE, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS) done = YES;
+            }
+        }
+        if (!done) {
+            for (uint64_t k = i; k < j; k++) {
+                uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[k] & ~1u) << 12, 0x4000);
+                if (!src) continue;
+                vm_address_t to = base_addr + (k << 14);
+                vm_prot_t cur, max;
+                vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+            }
+        }
+        i = j;
     }
+    if (stall_ms > 0) t_remap = now_seconds() - m0;
+    double b0 = stall_ms > 0 ? now_seconds() : 0;
     surface->object = [device newBufferWithBytesNoCopy:surface->mapped length:surface->length options:MTLResourceStorageModeShared
                                            deallocator:^(void *at, NSUInteger size) { vm_deallocate(mach_task_self(), (vm_address_t)at, size); }];
+    if (stall_ms > 0) t_buf = now_seconds() - b0;
     surface->mapping_in_buffer = surface->object != nil;
     surfaces[key] = surface;
     if (planes >= 2) {
         surface->alloc = alloc;
+        double io0 = stall_ms > 0 ? now_seconds() : 0;
         IOSurfaceRef made = make_iosurface(surface, desc, alloc, compact);
+        if (stall_ms > 0) t_io = now_seconds() - io0;
         /* The same guest memory, format and size under another mapping id (another process): the same host
            IOSurface, or what that process drew is not what this one sees. Whether its pixels are there is in
            the hashes it shares: a video decoder's process writes frames with the CPU and never uses the GPU, so
@@ -1623,7 +1826,9 @@ static NSString *video_mapping_key(HvPvgLite *lite, uint32_t mapping, CVPixelBuf
         if (shared && made) {
             CFRelease(made);
             surface->iosurface = (IOSurfaceRef)CFRetain((__bridge CFTypeRef)shared);
+            double h0 = stall_ms > 0 ? now_seconds() : 0;
             surface->content_hash = guest_hash(surface);
+            if (stall_ms > 0) t_hash += now_seconds() - h0;
             surface->plane_state = planar_hashes[pk];
             surface->planar_key = pk;
             planar_uses[pk] = @(planar_uses[pk].unsignedIntValue + 1);
@@ -1645,25 +1850,67 @@ static NSString *video_mapping_key(HvPvgLite *lite, uint32_t mapping, CVPixelBuf
                 [self complain:m];
             }
         }
+        double vi0 = stall_ms > 0 ? now_seconds() : 0;
         HvVideoFrame *pending = video_frames.count ? pending_video_frame(self, pk) : nil;
         BOOL imported = pending && import_video_frame(self, pending, surface);
         if (pending && !imported) {
             [video_frames removeObjectIdenticalTo:pending];
             video_fallback++;
         }
-        if (!imported && (!shared || pending)) sync_iosurface(surface);
+        if (stall_ms > 0) t_import = now_seconds() - vi0;
+        if (!imported && (!shared || pending)) {
+            double hs = 0, cp = 0;
+            sync_iosurface_timed(surface, stall_ms > 0 ? &hs : NULL, stall_ms > 0 ? &cp : NULL);
+            t_hash += hs, t_copy += cp;
+        }
     }
     free(pages);
     surfaces_created++;
+    double sc0 = stall_ms > 0 ? now_seconds() : 0;
+    [self publishSurface:surface mapping:mapping];
+    if (stall_ms > 0) t_scan = now_seconds() - sc0;
     if (stall_ms > 0) {
         double dt = (now_seconds() - t0) * 1e3;
         if (dt >= stall_ms)
-            pvg_stall_log("pvg-newSurface %.1f ms id=%llu %llux%llu alloc=%lluKB pages=%llu fourcc=%c%c%c%c planes=%u",
+            pvg_stall_log("pvg-newSurface %.1f ms id=%llu %llux%llu alloc=%lluKB pages=%llu fourcc=%c%c%c%c planes=%u: desc=%.1f pages=%.1f remap=%.1f buf=%.1f io=%.1f hash=%.1f copy=%.1f import=%.1f publish=%.1f",
                           dt, mapping, (unsigned long long)sw, (unsigned long long)sh, alloc >> 10,
-                          (unsigned long long)n, desc[7], desc[6], desc[5], desc[4], planes);
+                          (unsigned long long)n, desc[7], desc[6], desc[5], desc[4], planes,
+                          t_desc * 1e3, t_pages * 1e3, t_remap * 1e3, t_buf * 1e3, t_io * 1e3,
+                          t_hash * 1e3, t_copy * 1e3, t_import * 1e3, t_scan * 1e3);
     }
     fprintf(stderr, "hengevm: pvg-metal: surface %llu: %llux%llu, row %llu, %llu KB, fourcc %c%c%c%c planes %u\n", mapping, (unsigned long long)sw, (unsigned long long)sh, row, alloc >> 10, desc[7], desc[6], desc[5], desc[4], planes);
         return surface;
+}
+
+/* A BGRA8/RGhA surface's view for the display, made on first use unless eager scanouts are asked for. */
+- (id<MTLTexture>)makeScanoutForSurface:(HvObject *)surface {
+    if (!surface || !surface->object || (surface->fourcc != 'BGRA' && surface->fourcc != 'RGhA')) return nil;
+    BOOL half = surface->fourcc == 'RGhA';
+    MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:half ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm
+                                                                                 width:surface->surface_w height:surface->surface_h mipmapped:NO];
+    t.storageMode = MTLStorageModeShared;
+    t.usage = MTLTextureUsageShaderRead;
+    if (!linear_texture_fits(device, t, surface->first, surface->row, ((id<MTLBuffer>)surface->object).length)) return nil;
+    return [(id<MTLBuffer>)surface->object newTextureWithDescriptor:t offset:surface->first bytesPerRow:surface->row];
+}
+
+/* Worker: publish the surface for the display queue's swap path. The display queue never
+   reads the worker's surfaces dictionary; it only looks at this snapshot under screen_lock.
+   The scanout view is made lazily on the first swap (displaySwap:) unless HV_PVG_LAZY_SCANOUT=0
+   restores the eager views, so surfaces that are never displayed do not make Metal textures. */
+- (void)publishSurface:(HvObject *)surface mapping:(uint64_t)mapping {
+    if (!surface) return;
+    if (!lazy_scanout && !surface->scanout) {
+        id<MTLTexture> view = [self makeScanoutForSurface:surface];
+        if (view) {
+            surface->scanout = view;
+            atomic_fetch_add(&scanout_views_created, 1);
+        }
+    }
+    os_unfair_lock_lock(&screen_lock);
+    if (!display_surfaces) display_surfaces = [NSMutableDictionary new];
+    display_surfaces[@(mapping)] = surface;
+    os_unfair_lock_unlock(&screen_lock);
 }
 
 /* The surface under a mapping id as the guest describes it now. macOS 14's driver reuses ids for new surfaces
@@ -1675,6 +1922,9 @@ static NSString *video_mapping_key(HvPvgLite *lite, uint32_t mapping, CVPixelBuf
         const uint8_t *now = hv_pvg_lite_surface(lite, (uint32_t)mapping);
         if (now && (now[0] | now[0x10]) && memcmp(surface->described, now, sizeof surface->described)) {
             [surfaces removeObjectForKey:@(mapping)];
+            os_unfair_lock_lock(&screen_lock);
+            [display_surfaces removeObjectForKey:@(mapping)];
+            os_unfair_lock_unlock(&screen_lock);
             surface = nil;
         }
     }
@@ -1754,14 +2004,40 @@ static NSString *video_mapping_key(HvPvgLite *lite, uint32_t mapping, CVPixelBuf
     if (!plane) mapped_textures[@(h.mapping)] = o->object;
 }
 
+- (HvTaskObjectTable *)taskTable:(uint32_t)task {
+    if (task < 512) {
+        HvTaskObjectTable *t = task_tables[task];
+        if (!t) task_tables[task] = t = [HvTaskObjectTable new];
+        return t;
+    }
+    if (!extra_tasks) extra_tasks = [NSMutableDictionary new];
+    NSNumber *key = @(task);
+    HvTaskObjectTable *t = extra_tasks[key];
+    if (!t) extra_tasks[key] = t = [HvTaskObjectTable new];
+    return t;
+}
+
+- (HvTaskObjectTable *)existingTaskTable:(uint32_t)task {
+    return task < 512 ? task_tables[task] : extra_tasks[@(task)];
+}
+
+- (void)removeTask:(uint32_t)task {
+    if (task < 512) {
+        [task_tables[task] removeAllObjects];
+        task_tables[task] = nil;
+    } else {
+        [extra_tasks[@(task)] removeAllObjects];
+        [extra_tasks removeObjectForKey:@(task)];
+    }
+}
+
 - (HvObject *)object:(uint32_t)ref task:(uint32_t)task {
     if (!ref) return nil;
     uint64_t list = hv_pvg_lite_task_objects(lite, task);
     uint32_t e[3];
     if (!list || hv_pvg_lite_task_read(lite, task, list + (uint64_t)ref * 12, e, 12)) return nil;
-    NSMutableDictionary *objs = tasks[@(task)];
-    if (!objs) tasks[@(task)] = objs = [NSMutableDictionary new];
-    HvObject *o = objs[@(ref)];
+    HvTaskObjectTable *objs = [self taskTable:task];
+    HvObject *o = [objs objectForRef:ref];
     if (o && !memcmp(o->entry, e, 12)) {
         /* macOS 14's driver names a surface before it writes the surface's description: try again a while.
            And it reuses surface ids: a texture over a surface that has since been replaced is made again. */
@@ -1772,30 +2048,45 @@ static NSString *video_mapping_key(HvPvgLite *lite, uint32_t mapping, CVPixelBuf
             uint32_t tries = o->retries + 1;
             o = nil;
             HvObject *again = [HvObject new];
+            objects_created++;
             memcpy(again->entry, e, 12);
             again->retries = tries;
-            objs[@(ref)] = again;
+            [objs setObject:again forRef:ref];
             uint64_t at = (uint64_t)e[2] << 32 | e[1];
+            double c0 = stall_ms > 0 ? now_seconds() : 0;
             [self makeMappedTexture:again at:at task:task];
+            if (stall_ms > 0) {
+                double dt = (now_seconds() - c0) * 1e3;
+                if (dt >= stall_ms)
+                    pvg_stall_log("pvg-newObj %.1f ms task=%u ref=%u type=%u size=%u at=%llu retry=%u",
+                                  dt, task, ref, e[0] & 0xff, e[0] >> 8, (unsigned long long)at, tries);
+            }
             static int told;
             if (again->object && told++ < 30) fprintf(stderr, "hengevm: pvg-metal: task %u ref %u: texture made on try %u%s\n", task, ref, tries, replaced ? " (surface replaced)" : "");
             return again;
         }
+        if (atomic_load(&o->pipeline_state) == 1) [self waitForPipeline:o];
         if (!o->follows) return o;
         if (o->follows->mapped) refresh_pages(self, task, o->follows);
         if (o->follows->generation == o->follows_generation) return o;
     }
     o = [HvObject new];
+    objects_created++;
     memcpy(o->entry, e, 12);
-    objs[@(ref)] = o;
+    [objs setObject:o forRef:ref];
     uint32_t type = e[0] & 0xff, size = e[0] >> 8;
     uint64_t at = (uint64_t)e[2] << 32 | e[1];
+    double c0 = stall_ms > 0 ? now_seconds() : 0;
     switch (type) {
     case OBJ_BUFFER: [self makeBuffer:o at:at task:task]; break;
     case OBJ_TEXTURE: case 3: /* 3: macOS 13's driver, the same {length, page, layout, mips, record} entry */
         [self makeTexture:o at:at size:size task:task]; break;
     case OBJ_FUNCTION: o->object = [self makeFunction:at task:task]; break;
-    case OBJ_SERIALIZED: o->object = [self makeSerialized:at length:size task:task object:o]; break;
+    case OBJ_SERIALIZED: {
+        id made = [self makeSerialized:at length:size task:task object:o];
+        if (atomic_load(&o->pipeline_state) == 0) o->object = made; /* a pipeline job fills it in later */
+        break;
+    }
     case OBJ_LINEAR_TEXTURE: case 9: [self makeLinearTexture:o at:at size:size task:task]; break;
     case 12: [self makeDualPlaneTexture:o at:at size:size task:task]; break;
     case 13: [self makeHeap:o at:at task:task]; break;
@@ -1826,11 +2117,19 @@ static NSString *video_mapping_key(HvPvgLite *lite, uint32_t mapping, CVPixelBuf
         break;
     }
     }
+    if (stall_ms > 0) {
+        double dt = (now_seconds() - c0) * 1e3;
+        if (dt >= stall_ms)
+            pvg_stall_log("pvg-newObj %.1f ms task=%u ref=%u type=%u size=%u at=%llu",
+                          dt, task, ref, type, size, (unsigned long long)at);
+    }
     return o;
 }
 
 - (id)get:(uint32_t)ref task:(uint32_t)task {
     HvObject *o = [self object:ref task:task];
+    /* First use of an asynchronously compiled pipeline: object: only waits on a cache hit. */
+    if (o && atomic_load(&o->pipeline_state) == 1) [self waitForPipeline:o];
     if (video_budget && o && o->surface) materialize_video_frame(self, o->surface);
     return o ? o->object : nil;
 }
@@ -1900,11 +2199,12 @@ static BOOL has_guest_pages(HvObject *o) {
     double t0 = stall_ms > 0 ? now_seconds() : 0;
     uint32_t task = a[0], count = a[1];
     if (n < 8 + count * 4ull) return;
-    NSMutableDictionary *objs = tasks[@(task)];
+    HvTaskObjectTable *objs = [self existingTaskTable:task];
+    if (!objs) return;
     id<MTLCommandBuffer> cb = nil;
     id<MTLBlitCommandEncoder> blit = nil;
     for (uint32_t i = 0; i < count; i++) {
-        HvObject *o = objs[@(a[2 + i])];
+        HvObject *o = [objs objectForRef:a[2 + i]];
         if (!o || !o->guest_backed || !o->host_valid) continue;
         if (!cb) cb = [queue commandBuffer];
         [self page:o toGuest:YES task:task blit:&blit commandBuffer:cb];
@@ -1912,7 +2212,12 @@ static BOOL has_guest_pages(HvObject *o) {
     }
     [blit endEncoding];
     if (cb) {
-        [self commit:cb channel:0 stamp:0 complete:NO];
+        HvStampGate *gate = [HvStampGate new];
+        atomic_store(&gate->remaining, 1);
+        HvCbStats cs = {0};
+        cs.task = 0xfffffffeu; /* synchronize readback */
+        pending_cb_stats = cs;
+        [self commit:cb channel:0 stamp:0 complete:NO gate:gate seq:0 signal:NO];
         synced++;
     }
     if (stall_ms > 0) {
@@ -1924,10 +2229,11 @@ static BOOL has_guest_pages(HvObject *o) {
 /* {task, count, {ref, host invalid, host valid, guest invalid, guest valid}}. */
 - (void)invalidate:(const uint32_t *)a length:(uint32_t)n {
     if (n < 8 || n < 8 + a[1] * 8ull) return;
-    NSMutableDictionary *objs = tasks[@(a[0])];
+    HvTaskObjectTable *objs = [self existingTaskTable:a[0]];
+    if (!objs) return;
     const uint8_t *e = (const uint8_t *)(a + 2);
     for (uint32_t i = 0; i < a[1]; i++, e += 8) {
-        HvObject *o = objs[@(*(const uint32_t *)e)];
+        HvObject *o = [objs objectForRef:*(const uint32_t *)e];
         if (!o) continue;
         if (e[6]) o->guest_stale = YES;
         if (e[7]) o->guest_stale = NO;
@@ -2038,11 +2344,21 @@ typedef struct {
     /* An attachment the guest names but Henge never made (a texture from a record it doesn't know) leaves a pass with
        no attachments; with a render size and no sample count, the GPU driver aborts the whole app building it. Skip it. */
     int named = 0, made = 0;
+    uint32_t rt_w = (uint32_t)d.renderTargetWidth, rt_h = (uint32_t)d.renderTargetHeight;
     for (int i = -2; i < 8; i++) {
         uint32_t o = i == -2 ? 0 : i == -1 ? 0x28 : 0x4c + (uint32_t)i * 0x3c;
         if (o + 4 > r.size || !U32(o)) continue;
         named++;
-        made += (i == -2 ? d.depthAttachment.texture : i == -1 ? d.stencilAttachment.texture : d.colorAttachments[i].texture) != nil;
+        id<MTLTexture> tex = i == -2 ? d.depthAttachment.texture : i == -1 ? d.stencilAttachment.texture : d.colorAttachments[i].texture;
+        made += tex != nil;
+        if (tex) {
+            if (tex.width > rt_w) rt_w = (uint32_t)tex.width;
+            if (tex.height > rt_h) rt_h = (uint32_t)tex.height;
+        }
+    }
+    if (named && stall_ms > 0) {
+        if (rt_w > exec_rt_w) exec_rt_w = rt_w;
+        if (rt_h > exec_rt_h) exec_rt_h = rt_h;
     }
     if (named && made < named) {
         static int told;
@@ -2110,6 +2426,7 @@ typedef struct {
         break;
     case 116: { /* Metal crashes on a missing pipeline, and on drawing without one */
         HvObject *po = [self object:U32(0) task:task];
+        if (po && atomic_load(&po->pipeline_state) == 1) [self waitForPipeline:po];
         id state = po ? po->object : nil;
         bound_tile = (po && po->tile_descriptor) ? po : nil;
         active_tile = bound_tile ? state : nil;
@@ -2579,6 +2896,7 @@ typedef struct {
     }
     case 208: {
         bound_compute = [self object:U32(0) task:task];
+        if (bound_compute && atomic_load(&bound_compute->pipeline_state) == 1) [self waitForPipeline:bound_compute];
         id state = bound_compute ? bound_compute->object : nil;
         active_compute = state;
         if (state) [e setComputePipelineState:state];
@@ -2652,6 +2970,7 @@ typedef struct {
                              (unsigned long)a.depth, (unsigned long)b.width, (unsigned long)b.height, (unsigned long)b.depth);
         if (tag == 200) [e dispatchThreadgroups:a threadsPerThreadgroup:b];
         else [e dispatchThreads:a threadsPerThreadgroup:b];
+        if (stall_ms > 0) exec_computes++;
         break;
     }
     case 216: /* {width, height} of the imageblock, 32x32 from macOS 27's glass and blur kernels: without it their
@@ -2821,11 +3140,74 @@ typedef struct {
 }
 
 /* One exec: {task, resources, buffers}, {ref, flags} per resource, {offset, length} per buffer. */
+/* Give back the ready prefix of the commit-order stamp list. */
+- (void)drainStamps {
+    os_unfair_lock_lock(&stamp_lock);
+    HvPvgLite *l = lite;
+    /* Deliver while holding the lock: two threads that each popped a ready prefix could
+       otherwise store a later stamp and then an earlier one, and the guest would think the
+       later work is undone. A head index keeps a long queue O(1) per stamp; the array is
+       emptied or compacted once its ready prefix grows. */
+    NSUInteger n = stamp_gates.count;
+    while (stamp_head < n && stamp_gates[stamp_head]->ready) {
+        HvStampGate *g = stamp_gates[stamp_head++];
+        if (g->complete && l) hv_pvg_lite_complete(l, g->channel, g->stamp);
+    }
+    if (stamp_head == n) {
+        [stamp_gates removeAllObjects];
+        stamp_head = 0;
+    } else if (stamp_head >= 256) {
+        [stamp_gates removeObjectsInRange:NSMakeRange(0, stamp_head)];
+        stamp_head = 0;
+    }
+    os_unfair_lock_unlock(&stamp_lock);
+}
+
+- (void)gateDone:(HvStampGate *)g {
+    if (atomic_fetch_sub(&g->remaining, 1) - 1 != 0) return;
+    os_unfair_lock_lock(&stamp_lock);
+    g->ready = YES;
+    os_unfair_lock_unlock(&stamp_lock);
+    [self drainStamps];
+}
+
+/* ready: the command never had GPU work of its own (a stamp behind an empty queue), so it
+   only waits for earlier list entries. */
+- (void)registerGate:(HvStampGate *)g ready:(BOOL)readyNow {
+    os_unfair_lock_lock(&stamp_lock);
+    if (!stamp_gates) stamp_gates = [NSMutableArray new];
+    g->ready = readyNow;
+    [stamp_gates addObject:g];
+    os_unfair_lock_unlock(&stamp_lock);
+    if (readyNow) [self drainStamps];
+}
+
 /* Commits without waiting: the next batch can be encoded while the GPU does this one. */
-- (void)commit:(id<MTLCommandBuffer>)cb channel:(uint32_t)ch stamp:(uint32_t)stamp complete:(BOOL)complete {
+- (void)commit:(id<MTLCommandBuffer>)cb channel:(uint32_t)ch stamp:(uint32_t)stamp complete:(BOOL)complete gate:(HvStampGate *)gate seq:(uint64_t)submitSeq signal:(BOOL)signalEvent {
+    HvCbStats cs = pending_cb_stats;
+    pending_cb_stats = (HvCbStats){0};
     static int sync = -1; /* HV_PVG_SYNC: wait for the GPU after every batch */
     if (sync < 0) sync = getenv("HV_PVG_SYNC") != NULL;
-    HvPvgLite *l = lite;
+    if (!gate) { /* every commit goes through the stamp list, so keep it a valid object if a caller forgot */
+        gate = [HvStampGate new];
+        atomic_store(&gate->remaining, 1);
+    }
+    gate->channel = ch, gate->stamp = stamp, gate->complete = complete, gate->seq = submitSeq;
+    /* Bounded guest work: stop the worker before it piles more command buffers onto the GPU
+       queue. The presenter and display queues are separate and keep running meanwhile. */
+    int limit = atomic_load(&inflight_limit);
+    if (limit > 0 && atomic_load(&inflight) >= limit) {
+        double bp0 = stall_ms > 0 ? now_seconds() : 0;
+        while (atomic_load(&inflight) >= limit && !atomic_load(&stopping)) {
+            dispatch_semaphore_wait(inflight_wake, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_MSEC));
+        }
+        if (bp0) {
+            double bp = (now_seconds() - bp0) * 1e3;
+            if (bp >= stall_ms)
+                pvg_stall_log("pvg-backpressure %.1f ms ch=%u stamp=%u inflight=%d limit=%d",
+                              bp, ch, stamp, atomic_load(&inflight), limit);
+        }
+    }
     int qdepth = atomic_fetch_add(&inflight, 1) + 1;
     double t_commit = stall_ms > 0 ? CACurrentMediaTime() : 0;
     __block double commit_ms = 0;
@@ -2835,12 +3217,11 @@ typedef struct {
         uint64_t nn = now_ns();
         atomic_fetch_add(&wd_commits, 1);
         atomic_store(&wd_last_commit_ns, nn);
-        if (qdepth == 1) {
-            uint64_t lc = atomic_load(&wd_last_complete_ns);
-            if (lc && nn > lc) idle_ms = (double)(nn - lc) / 1e6;
-            atomic_store(&wd_backlog_start_ns, nn);
-        }
+        uint64_t lc = atomic_load(&wd_last_complete_ns);
+        if (lc && nn > lc) idle_ms = (double)(nn - lc) / 1e6;
+        if (qdepth == 1) atomic_store(&wd_backlog_start_ns, nn);
     }
+    [self registerGate:gate ready:NO];
     dispatch_group_enter(completions);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         int depth_now = atomic_load(&self->inflight);
@@ -2848,41 +3229,67 @@ typedef struct {
             self->failed++;
             fprintf(stderr, "hengevm: pvg-metal: command buffer: %s\n", done.error.localizedDescription.UTF8String);
         }
+        double gpu_dt = done.GPUEndTime > done.GPUStartTime ? done.GPUEndTime - done.GPUStartTime : 0;
+        if (gpu_dt > 0) atomic_fetch_add(&self->gpu_busy_ns, (uint64_t)(gpu_dt * 1e9));
         if (t_commit) {
             double now_s = CACurrentMediaTime();
             double wall_ms = (now_s - t_commit) * 1e3;
-            double gpu_ms = done.GPUEndTime > done.GPUStartTime ? (done.GPUEndTime - done.GPUStartTime) * 1e3 : 0;
+            double gpu_ms = gpu_dt * 1e3;
             double startwait_ms = done.GPUStartTime > 0 ? (done.GPUStartTime - t_commit) * 1e3 : -1;
             double tail_ms = done.GPUEndTime > 0 ? (now_s - done.GPUEndTime) * 1e3 : -1;
             atomic_store(&self->wd_last_complete_ns, now_ns());
             atomic_fetch_add(&self->wd_completions, 1);
             if (wall_ms >= self->stall_ms || gpu_ms >= self->stall_ms)
-                pvg_stall_log("pvg-gpu seq=%llu ch=%u stamp=%u wall=%.1fms gpu=%.1fms inflight=%d commit=%.2fms startwait=%.1fms tail=%.1fms depth_now=%d idle=%.1fms",
-                              (unsigned long long)seq, ch, stamp, wall_ms, gpu_ms, qdepth, commit_ms, startwait_ms, tail_ms, depth_now, idle_ms);
+                pvg_stall_log("pvg-gpu seq=%llu submit=%llu ch=%u stamp=%u wall=%.1fms gpu=%.1fms inflight=%d commit=%.2fms startwait=%.1fms tail=%.1fms depth_now=%d idle=%.1fms task=%u nres=%u nbuf=%u draws=%u cmp=%u blits=%u passes=%u rt=%ux%u newSurf=%u compiled=%u hit=%u newObj=%u",
+                              (unsigned long long)seq, (unsigned long long)cs.submit_seq, ch, stamp, wall_ms, gpu_ms, qdepth,
+                              commit_ms, startwait_ms, tail_ms, depth_now, idle_ms,
+                              cs.task, cs.nres, cs.nbuf, cs.draws, cs.computes, cs.blits, cs.passes,
+                              cs.rt_w, cs.rt_h, cs.new_surf, cs.compiled, cs.hit, cs.new_obj);
         }
-        if (complete) hv_pvg_lite_complete(l, ch, stamp);
+        [self gateDone:gate];
         atomic_fetch_sub(&self->inflight, 1);
+        if (self->inflight_wake) dispatch_semaphore_signal(self->inflight_wake);
         dispatch_group_leave(self->completions);
     }];
     double c0 = t_commit ? CACurrentMediaTime() : 0;
     seq = atomic_fetch_add(&cb_seq, 1) + 1;
+    /* Only swap fences signal gpu_event. Encoding a signal on every guest command buffer
+       costs a shared-event write at the end of each one for nothing (the presenter only ever
+       waits on a swap's sequence). */
+    if (signalEvent && submitSeq && gpu_event) [cb encodeSignalEvent:gpu_event value:submitSeq];
     [cb commit];
     if (c0) commit_ms = (CACurrentMediaTime() - c0) * 1e3;
     last_cb = cb;
     if (sync) [cb waitUntilCompleted];
 }
 
-/* A command that used the GPU not at all, or waited for by others: its stamp after everything before it. */
-- (void)finishChannel:(uint32_t)ch stamp:(uint32_t)stamp {
-    if (atomic_load(&inflight) == 0) {
-        hv_pvg_lite_complete(lite, ch, stamp);
+/* A command that used the GPU not at all, or only waited for earlier work: its stamp goes
+   back after everything before it. No command buffer is committed for it: the ordered stamp
+   list already releases the ready prefix in commit order, so this token waits behind the
+   earlier GPU gates and pipeline jobs on its own. The one exception is a swap sequence:
+   the presenter waits on gpu_event for it, and that signal has to come from the GPU queue
+   after the work submitted before the swap. Commit the old empty fence only for a swap
+   while GPU work is in flight (otherwise set the event from here). */
+- (void)finishChannel:(uint32_t)ch stamp:(uint32_t)stamp seq:(uint64_t)submitSeq signal:(BOOL)signalEvent {
+    if (signalEvent && submitSeq && atomic_load(&inflight) > 0) {
+        HvStampGate *gate = [HvStampGate new];
+        atomic_store(&gate->remaining, 1);
+        HvCbStats cs = {0};
+        cs.task = 0xffffffffu; /* swap fence, no guest exec behind it */
+        cs.submit_seq = submitSeq;
+        pending_cb_stats = cs;
+        [self commit:[queue commandBuffer] channel:ch stamp:stamp complete:YES gate:gate seq:submitSeq signal:YES];
         return;
     }
-    [self commit:[queue commandBuffer] channel:ch stamp:stamp complete:YES];
+    HvStampGate *gate = [HvStampGate new];
+    atomic_store(&gate->remaining, 0);
+    gate->channel = ch, gate->stamp = stamp, gate->complete = YES, gate->seq = submitSeq;
+    if (signalEvent && submitSeq && gpu_event) [gpu_event setSignaledValue:submitSeq];
+    [self registerGate:gate ready:YES];
 }
 
 /* Returns YES if the GPU's completion gives the stamp back. */
-- (BOOL)exec:(const uint32_t *)a length:(uint32_t)len channel:(uint32_t)ch stamp:(uint32_t)stamp {
+- (BOOL)exec:(const uint32_t *)a length:(uint32_t)len channel:(uint32_t)ch stamp:(uint32_t)stamp seq:(uint64_t)submitSeq {
     uint32_t task = a[0], nres = a[1], nbuf = a[2];
     if (12 + nres * 8ull + nbuf * 16ull > len) { /* never quietly: a lost job is a frame that never gets drawn */
         [self complain:[NSString stringWithFormat:@"exec of %u bytes dropped: task %u, %u resources, %u buffers", len, task, nres, nbuf]];
@@ -2892,10 +3299,21 @@ typedef struct {
     const uint8_t *bufs = (const uint8_t *)(res + nres * 2);
     tracing = hv_pvg_trace_on() != 0;
     if (tracing) fprintf(stderr, "trace: t=%.3f exec task %u, %u resources, %u buffers\n", now_seconds(), task, nres, nbuf);
-    uint64_t draws0 = draws, surf0 = surfaces_created, remaps0 = remaps, comp0 = pipes_compiled, hit0 = pipes_hit;
+    uint64_t draws0 = draws, surf0 = surfaces_created, remaps0 = remaps, objects0 = objects_created;
+    uint64_t comp0 = atomic_load(&pipes_compiled), hit0 = atomic_load(&pipes_hit);
     BOOL prof = stall_ms > 0;
+    BOOL detail = prof && detail_timing; /* per-resource/per-tag timers: HV_PVG_DETAIL=1 */
+    if (prof) {
+        exec_computes = exec_blits = exec_passes = exec_rt_w = exec_rt_h = 0;
+        pending_cb_stats = (HvCbStats){0};
+    }
     double t_begin = now_seconds();
     double t_obj = 0, t_sync = 0, t_page = 0, t_info = 0, t_pass = 0, t_ren = 0, t_cmp = 0, t_blt = 0, t_back = 0;
+    double top_obj_ms[3] = {0};
+    uint32_t top_obj_ref[3] = {0}, top_obj_type[3] = {0};
+    HvStampGate *gate = [HvStampGate new];
+    atomic_store(&gate->remaining, 1); /* this exec's GPU completion; jobs add to it */
+    open_gate = gate;
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLBlitCommandEncoder> blit = nil;
     BOOL sync_after = NO;
@@ -2915,17 +3333,31 @@ typedef struct {
         }
     }
     for (uint32_t i = 0; i < nres; i++) {
-        double ts0 = prof ? now_seconds() : 0;
+        double ts0 = detail ? now_seconds() : 0;
         HvObject *o = [self object:res[i * 2] task:task];
-        if (prof) t_obj += now_seconds() - ts0;
+        if (detail) {
+            double dt = now_seconds() - ts0;
+            t_obj += dt;
+            /* the three slowest object lookups/makes: what a newSurf's 166 ms really was */
+            if (dt > top_obj_ms[2]) {
+                int at = dt > top_obj_ms[0] ? 0 : dt > top_obj_ms[1] ? 1 : 2;
+                for (int k = 2; k > at; k--) {
+                    top_obj_ms[k] = top_obj_ms[k - 1];
+                    top_obj_ref[k] = top_obj_ref[k - 1];
+                    top_obj_type[k] = top_obj_type[k - 1];
+                }
+                top_obj_ms[at] = dt, top_obj_ref[at] = res[i * 2];
+                top_obj_type[at] = o ? (o->entry[0] & 0xff) : 0xff;
+            }
+        }
         if (!o) continue;
         if (o->mapped) {
-            double tp0 = prof ? now_seconds() : 0;
+            double tp0 = detail ? now_seconds() : 0;
             refresh_pages(self, task, o);
-            if (prof) t_page += now_seconds() - tp0;
+            if (detail) t_page += now_seconds() - tp0;
         }
         if (o->surface) {
-            double ty0 = prof ? now_seconds() : 0;
+            double ty0 = detail ? now_seconds() : 0;
             HvVideoFrame *video = nil;
             if (video_read_refs && o->video_sampleable && !(res[i * 2 + 1] & 7)) {
                 HvVideoFrame *pending = pending_video_frame(self, o->surface->planar_key);
@@ -2941,9 +3373,9 @@ typedef struct {
             else if (o->surface->plane_state && o->surface->plane_state->video_pending)
                 materialize_video_frame(self, o->surface);
             else sync_iosurface(o->surface);
-            if (prof) t_sync += now_seconds() - ty0;
+            if (detail) t_sync += now_seconds() - ty0;
         }
-        if (getenv("HV_PVG_TALLY") && (o->entry[0] & 0xff) == OBJ_MAPPED_TEXTURE) {
+        if (tally && (o->entry[0] & 0xff) == OBJ_MAPPED_TEXTURE) {
             static uint32_t seen[256];
             uint32_t f = res[i * 2 + 1] & 0xff, key = res[i * 2] & 0xff;
             if (seen[key] != f + 1) {
@@ -2954,9 +3386,9 @@ typedef struct {
         if (res[i * 2 + 1] & 1) o->guest_stale = NO, o->host_valid = NO; /* the guest wrote it */
         if (o->guest_backed && !o->host_valid) {
             if (!o->guest_stale) {
-                double tp0 = prof ? now_seconds() : 0;
+                double tp0 = detail ? now_seconds() : 0;
                 [self page:o toGuest:NO task:task blit:&blit commandBuffer:cb];
-                if (prof) t_page += now_seconds() - tp0;
+                if (detail) t_page += now_seconds() - tp0;
             }
             o->host_valid = YES;
         }
@@ -2976,7 +3408,8 @@ typedef struct {
         memcpy(&off, bufs + b * 16, 8);
         memcpy(&blen, bufs + b * 16 + 8, 8);
         if (blen > (64u << 20) || blen < 8) continue;
-        NSMutableData *copy = [NSMutableData dataWithLength:(NSUInteger)blen];
+        __attribute__((objc_precise_lifetime)) NSMutableData *copy = hv_pvg_command_storage(&command_cache, (NSUInteger)blen);
+        if (!copy) { [self complain:@"command buffer storage unavailable"]; continue; }
         if (hv_pvg_lite_task_read(lite, task, off, copy.mutableBytes, (uint32_t)blen)) { [self complain:@"command buffer unreadable"]; continue; }
         const uint8_t *p = copy.bytes, *end = p + blen;
         uint32_t seglen, info;
@@ -2992,7 +3425,7 @@ typedef struct {
         if (p + seglen < end) end = p + seglen;
         if (!cont && e) { [e endEncoding]; e = nil; }
         if (type > 2) {
-            double ti0 = prof ? now_seconds() : 0;
+            double ti0 = detail ? now_seconds() : 0;
             const uint8_t *q = p;
             while (q + 8 <= end) {
                 uint32_t tag = *(const uint32_t *)q, sz = *(const uint32_t *)(q + 4);
@@ -3002,7 +3435,7 @@ typedef struct {
                 else [self complain:[NSString stringWithFormat:@"encoder type %u command %u (%u bytes) skipped", type, tag, sz]];
                 q += sz;
             }
-            if (prof) t_info += now_seconds() - ti0;
+            if (detail) t_info += now_seconds() - ti0;
             continue;
         }
         if (!e && type == 1) e = [cb computeCommandEncoder], pipeline_set = NO;
@@ -3021,18 +3454,22 @@ typedef struct {
                     else if (tag == 36 && size >= 12) pre_tile_w = U32(0) & 0xffff, pre_tile_h = U32(0) >> 16;
                     else if (tag == 33 || tag == 32) [self complain:[NSString stringWithFormat:@"pass description %u (%u bytes) not done", tag, size]];
                 } else if (etype == 0 && tag == 26) {
-                    double tp0 = prof ? now_seconds() : 0;
+                    double tp0 = detail ? now_seconds() : 0;
                     if (e) [e endEncoding];
                     e = [self beginPass:r task:task commandBuffer:cb];
-                    if (prof) t_pass += now_seconds() - tp0;
+                    if (e && stall_ms > 0) exec_passes++;
+                    if (detail) t_pass += now_seconds() - tp0;
                     pipeline_set = NO, tess_factors = NO;
                     bound_tile = nil, active_tile = nil;
                 } else if (e) {
-                    double te0 = prof ? now_seconds() : 0;
+                    double te0 = detail ? now_seconds() : 0;
                     if (etype == 0) [self render:e tag:tag rec:r task:task];
                     else if (etype == 1) [self compute:e tag:tag rec:r task:task];
-                    else [self blit:e tag:tag rec:r task:task];
-                    if (prof) {
+                    else {
+                        if (stall_ms > 0) exec_blits++;
+                        [self blit:e tag:tag rec:r task:task];
+                    }
+                    if (detail) {
                         double dt_e = now_seconds() - te0;
                         if (etype == 0) t_ren += dt_e;
                         else if (etype == 1) t_cmp += dt_e;
@@ -3049,7 +3486,7 @@ typedef struct {
     }
     if (e) [e endEncoding];
     if (sync_after) { /* the guest wants these back as soon as this is done */
-        double tb0 = prof ? now_seconds() : 0;
+        double tb0 = detail ? now_seconds() : 0;
         id<MTLBlitCommandEncoder> back = nil;
         for (uint32_t i = 0; i < nres; i++) {
             if (!(res[i * 2 + 1] & 4)) continue;
@@ -3059,7 +3496,7 @@ typedef struct {
             o->guest_stale = NO;
         }
         [back endEncoding];
-        if (prof) t_back += now_seconds() - tb0;
+        if (detail) t_back += now_seconds() - tb0;
     }
     if (video_in_exec.count) {
         NSSet<HvVideoFrame *> *keep = video_in_exec;
@@ -3071,25 +3508,55 @@ typedef struct {
     active_compute = nil;
     bound_tile = nil;
     active_tile = nil;
+    open_gate = nil;
+    if (prof) {
+        HvCbStats cs = {0};
+        cs.submit_seq = submitSeq;
+        cs.task = task, cs.nres = nres, cs.nbuf = nbuf;
+        cs.draws = (uint32_t)(draws - draws0);
+        cs.computes = exec_computes;
+        cs.blits = exec_blits;
+        cs.passes = exec_passes;
+        cs.rt_w = exec_rt_w, cs.rt_h = exec_rt_h;
+        cs.new_surf = (uint32_t)(surfaces_created - surf0);
+        cs.remaps = (uint32_t)(remaps - remaps0);
+        cs.compiled = (uint32_t)(atomic_load(&pipes_compiled) - comp0);
+        cs.hit = (uint32_t)(atomic_load(&pipes_hit) - hit0);
+        cs.new_obj = (uint32_t)(objects_created - objects0);
+        pending_cb_stats = cs;
+    }
     double t1 = now_seconds();
-    [self commit:cb channel:ch stamp:stamp complete:YES];
+    [self commit:cb channel:ch stamp:stamp complete:YES gate:gate seq:submitSeq signal:NO];
     double t2 = now_seconds();
     encode_time += t1 - t_begin, gpu_wait_time += t2 - t1;
     if (stall_ms > 0) {
         double dt = (t2 - t_begin) * 1e3;
         if (dt >= stall_ms)
-            pvg_stall_log("pvg-exec %.1f ms (obj %.1f sync %.1f page %.1f info %.1f pass %.1f ren %.1f cmp %.1f blt %.1f back %.1f gw %.1f) task=%u nres=%u nbuf=%u draws=%llu newSurf=%llu remaps=%llu compiled=%llu hit=%llu",
+            pvg_stall_log("pvg-exec %.1f ms (obj %.1f sync %.1f page %.1f info %.1f pass %.1f ren %.1f cmp %.1f blt %.1f back %.1f gw %.1f) task=%u nres=%u nbuf=%u draws=%llu newSurf=%llu remaps=%llu compiled=%llu hit=%llu newObj=%llu top=%u:%u:%.1f,%u:%u:%.1f,%u:%u:%.1f",
                           dt, t_obj * 1e3, t_sync * 1e3, t_page * 1e3, t_info * 1e3, t_pass * 1e3,
                           t_ren * 1e3, t_cmp * 1e3, t_blt * 1e3, t_back * 1e3, (t2 - t1) * 1e3,
                           task, nres, nbuf,
                           (unsigned long long)(draws - draws0), (unsigned long long)(surfaces_created - surf0),
-                          (unsigned long long)(remaps - remaps0), (unsigned long long)(pipes_compiled - comp0),
-                          (unsigned long long)(pipes_hit - hit0));
+                          (unsigned long long)(remaps - remaps0), (unsigned long long)(atomic_load(&pipes_compiled) - comp0),
+                          (unsigned long long)(atomic_load(&pipes_hit) - hit0), (unsigned long long)(objects_created - objects0),
+                          top_obj_ref[0], top_obj_type[0], top_obj_ms[0] * 1e3,
+                          top_obj_ref[1], top_obj_type[1], top_obj_ms[1] * 1e3,
+                          top_obj_ref[2], top_obj_type[2], top_obj_ms[2] * 1e3);
     }
     if (++execs % 2000 == 0) {
-        static double t0;
-        if (!t0) t0 = now_seconds();
-        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %llu compute dispatches skipped, %.0f s; encoding %.2f s, waiting for the GPU %.2f s\n", (unsigned long long)execs, (unsigned long long)draws, (unsigned long long)failed, (unsigned long long)synced, (unsigned long long)remaps, (unsigned long long)skipped_compute, now_seconds() - t0, encode_time, gpu_wait_time);
+        double now_s = now_seconds();
+        if (!stats_t0) stats_t0 = stats_t_last = now_s;
+        double span = now_s - stats_t_last;
+        stats_t_last = now_s;
+        double busy_s = (double)atomic_exchange(&gpu_busy_ns, 0) / 1e9;
+        fprintf(stderr, "hengevm: pvg-metal: %llu execs, %llu draws, %llu failed, %llu synced, %llu remaps, %llu compute dispatches skipped, %.0f s; encoding %.2f s, waiting for the GPU %.2f s, gpu busy %.2f s of %.2f s (%.0f%%); scanout views %llu of %llu surfaces (lazy %llu), mapper idle %llu fence %llu, keepwarm %llu\n",
+                (unsigned long long)execs, (unsigned long long)draws, (unsigned long long)failed, (unsigned long long)synced,
+                (unsigned long long)remaps, (unsigned long long)skipped_compute, now_s - stats_t0, encode_time, gpu_wait_time,
+                busy_s, span, span > 0 ? busy_s / span * 100 : 0,
+                (unsigned long long)atomic_load(&scanout_views_created), (unsigned long long)surfaces_created,
+                (unsigned long long)atomic_load(&scanout_lazy_created),
+                (unsigned long long)atomic_load(&mapper_idle), (unsigned long long)atomic_load(&mapper_fences),
+                (unsigned long long)atomic_load(&keep_fired));
         if (video_budget)
             fprintf(stderr, "hengevm: vtdec Metal: %llu candidates, %llu imported, %llu frame bindings, %llu fallbacks; "
                             "%.3f s import, %.3f s validation, %zu KiB held (cumulative)\n",
@@ -3144,7 +3611,6 @@ static const uint8_t *half_to_byte(void) {
     cursor_tex = glyph;
     os_unfair_lock_unlock(&screen_lock);
     if (getenv("HV_PVG_CURSOR_LOG")) fprintf(stderr, "pvgcursor glyph %ux%u hot %d,%d stride %u first alpha %u\n", w, h, hx, hy, (uint32_t)stride, bits[(size_t)(h / 2) * stride + (size_t)(w / 2) * 4 + 3]);
-    [self drawCursor];
 }
 
 - (BOOL)hasDisplayLayer {
@@ -3200,9 +3666,15 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
     "vertex V screen_v(uint i [[vertex_id]], constant float4 &rect [[buffer(0)]]) {\n"
     "  float2 c = float2(i & 1, (i >> 1) & 1);\n"
     "  V o; o.at = float4(rect.xy + c * rect.zw, 0, 1); o.uv = float2(c.x, 1 - c.y); return o; }\n"
-    "fragment float4 screen_plain(V v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
-    "  return float4(t.sample(s, v.uv).rgb, 1); }\n"
-    "fragment float4 screen_linear(V v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant uint &mode [[buffer(0)]]) {\n"
+    /* The drawable is always screen_w x screen_h, so the screen texture is read 1:1: a
+       single texel read instead of a linear sample (four filtered texels) per pixel. */
+    "fragment float4 screen_plain(float4 at [[position]], texture2d<float, access::read> t [[texture(0)]]) {\n"
+    "  return float4(t.read(uint2(at.xy)).rgb, 1); }\n"
+    "fragment float4 screen_linear(float4 at [[position]], texture2d<float, access::read> t [[texture(0)]], texture2d<float, access::read> lut [[texture(1)]], constant uint &mode [[buffer(0)]]) {\n"
+    "  float3 c = saturate(t.read(uint2(at.xy)).rgb);\n"
+    "  if (mode == 1) c = float3(lut.read(uint2(uint(c.r * 16383.0 + 0.5), 0)).r, lut.read(uint2(uint(c.g * 16383.0 + 0.5), 0)).r, lut.read(uint2(uint(c.b * 16383.0 + 0.5), 0)).r);\n"
+    "  return float4(c, 1); }\n"
+    "fragment float4 screen_linear_pow(V v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant uint &mode [[buffer(0)]]) {\n"
     "  float3 c = saturate(t.sample(s, v.uv).rgb);\n"
     "  if (mode == 1) c = select(1.055 * powr(c, 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);\n"
     "  return float4(c, 1); }\n"
@@ -3221,6 +3693,8 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         screen_pipe = [device newRenderPipelineStateWithDescriptor:d error:&err];
         d.fragmentFunction = [lib newFunctionWithName:@"screen_linear"];
         linear_pipe = [device newRenderPipelineStateWithDescriptor:d error:&err];
+        d.fragmentFunction = [lib newFunctionWithName:@"screen_linear_pow"];
+        linear_pow_pipe = [device newRenderPipelineStateWithDescriptor:d error:&err];
         d.fragmentFunction = [lib newFunctionWithName:@"screen_cursor"];
         d.colorAttachments[0].blendingEnabled = YES;
         d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
@@ -3233,7 +3707,26 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         screen_sampler = [device newSamplerStateWithDescriptor:sd];
         sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest;
         cursor_sampler = [device newSamplerStateWithDescriptor:sd];
-        if (!screen_pipe || !linear_pipe || !cursor_pipe || !screen_sampler || !cursor_sampler) { [self complain:[NSString stringWithFormat:@"screen pipelines: %@", err.localizedDescription]]; return NO; }
+        if (!srgb_lut) {
+            enum { LUT_N = 16384 };
+            MTLTextureDescriptor *ld = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                                         width:LUT_N height:1 mipmapped:NO];
+            ld.storageMode = MTLStorageModeShared;
+            ld.usage = MTLTextureUsageShaderRead;
+            srgb_lut = [device newTextureWithDescriptor:ld];
+            if (srgb_lut) {
+                float *v = malloc(LUT_N * sizeof(float));
+                for (int i = 0; i < LUT_N; i++) {
+                    float x = (float)i / (LUT_N - 1);
+                    v[i] = x <= 0.0031308f ? x * 12.92f : 1.055f * powf(x, 1.0f / 2.4f) - 0.055f;
+                }
+                [srgb_lut replaceRegion:MTLRegionMake2D(0, 0, LUT_N, 1) mipmapLevel:0 withBytes:v bytesPerRow:LUT_N * sizeof(float)];
+                free(v);
+            } else {
+                [self complain:@"sRGB lookup texture failed"];
+            }
+        }
+        if (!screen_pipe || !linear_pipe || !linear_pow_pipe || !cursor_pipe || !screen_sampler || !cursor_sampler) { [self complain:[NSString stringWithFormat:@"screen pipelines: %@", err.localizedDescription]]; return NO; }
     }
     // Pipelines are shared, but a newly connected monitor has a fresh layer.
     if (prepared_layer != target) {
@@ -3241,7 +3734,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         [CATransaction setDisableActions:YES];
         target.device = device;
         target.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        target.framebufferOnly = !(getenv("HV_PVG_GPU_TEST") || getenv("HV_COLOR_PROBE")); /* the probe copies the drawable out */
+        target.framebufferOnly = !(gpu_test || cp.on); /* the probe copies the drawable out */
         target.allowsNextDrawableTimeout = YES;
         target.maximumDrawableCount = 3;
         [CATransaction commit];
@@ -3286,27 +3779,93 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
     dispatch_async(presenter, ^{ [self presentLoop]; });
 }
 
-- (void)showOnLayer:(uint64_t)mapping {
+- (void)showOnLayer:(uint64_t)mapping waitSeq:(uint64_t)seq {
+    if (seq) {
+        os_unfair_lock_lock(&screen_lock);
+        BOOL stale = seq < screen_swap_seq;
+        os_unfair_lock_unlock(&screen_lock);
+        if (stale) return; /* a newer swap has already been put on screen */
+    }
     HvObject *surface = hv_pvg_lite_old_driver(lite) ? [self currentSurface:mapping] : (surfaces[@(mapping)] ?: [self newSurface:mapping]); /* not met yet: a resumed machine's screen */
     if (!surface) { [self complain:[NSString stringWithFormat:@"swap to unknown surface %llu", mapping]]; return; }
-    on_screen = mapping;
     BOOL half = surface->fourcc == 'RGhA';
-    if (!screen_tex) fprintf(stderr, "hengevm: display scanout format %s (%ux%u)\n",
-                             half ? "RGBA16Float" : "BGRA8Unorm", surface->surface_w, surface->surface_h);
+    id<MTLTexture> made_scanout = nil;
     if (!surface->scanout) {
         MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:half ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm
                                                                                      width:surface->surface_w height:surface->surface_h mipmapped:NO];
         t.storageMode = MTLStorageModeShared;
         t.usage = MTLTextureUsageShaderRead;
         if (linear_texture_fits(device, t, surface->first, surface->row, ((id<MTLBuffer>)surface->object).length))
-            surface->scanout = [(id<MTLBuffer>)surface->object newTextureWithDescriptor:t offset:surface->first bytesPerRow:surface->row];
-        if (!surface->scanout) { [self complain:[NSString stringWithFormat:@"no scanout for surface %llu, row %llu", mapping, surface->row]]; return; }
+            made_scanout = [(id<MTLBuffer>)surface->object newTextureWithDescriptor:t offset:surface->first bytesPerRow:surface->row];
+        if (!made_scanout) { [self complain:[NSString stringWithFormat:@"no scanout for surface %llu, row %llu", mapping, surface->row]]; return; }
     }
     os_unfair_lock_lock(&screen_lock);
+    if (seq && seq < screen_swap_seq) { os_unfair_lock_unlock(&screen_lock); return; }
+    if (!surface->scanout) {
+        surface->scanout = made_scanout; /* the display queue reads it under this lock */
+        atomic_fetch_add(&scanout_views_created, 1);
+    }
+    if (!screen_tex) fprintf(stderr, "hengevm: display scanout format %s (%ux%u)\n",
+                             half ? "RGBA16Float" : "BGRA8Unorm", surface->surface_w, surface->surface_h);
+    on_screen = mapping;
+    if (seq) screen_swap_seq = seq;
     screen_tex = surface->scanout, screen_half = half, screen_w = surface->surface_w, screen_h = surface->surface_h;
+    /* seq 0 is a re-show (layer attach / resume): wait for the last swap already on screen.
+       Only swaps carry an event signal now; do not borrow an arbitrary latest submit seq. */
+    if (seq && seq > screen_wait_seq) screen_wait_seq = seq;
     screen_dirty = YES;
     [self kickPresenter:YES];
     os_unfair_lock_unlock(&screen_lock);
+}
+
+/* The visible half of a swap, on the display queue. The worker published the surface in
+   display_surfaces, so no guest state is touched here. Its scanout view is made here on the
+   first use (off screen_lock), not for every surface the guest creates. If the surface is not
+   known yet (first frame after a resume, old driver, strange format) the worker makes it the
+   old way and shows it after; that is the only path that queues behind GPU work. */
+- (void)displaySwap:(uint64_t)mapping seq:(uint64_t)seq {
+    /* macOS 14's driver reuses mapping ids for new surfaces without saying so; currentSurface
+       notices by comparing descriptions, and that check belongs to the worker. Keep it there. */
+    if (!hv_pvg_lite_old_driver(lite) && [self hasDisplayLayer]) {
+        HvObject *surface = nil;
+        BOOL stale = NO;
+        os_unfair_lock_lock(&screen_lock);
+        if (seq < screen_swap_seq) stale = YES;
+        else surface = display_surfaces[@(mapping)];
+        os_unfair_lock_unlock(&screen_lock);
+        if (stale) return;
+        if (surface && !surface->scanout && lazy_scanout) {
+            id<MTLTexture> made = [self makeScanoutForSurface:surface];
+            if (made) {
+                os_unfair_lock_lock(&screen_lock);
+                BOOL current = seq >= screen_swap_seq && display_surfaces[@(mapping)] == surface;
+                if (current && !surface->scanout) {
+                    surface->scanout = made;
+                    atomic_fetch_add(&scanout_views_created, 1);
+                    atomic_fetch_add(&scanout_lazy_created, 1);
+                }
+                os_unfair_lock_unlock(&screen_lock);
+                if (!current) return;
+            }
+        }
+        os_unfair_lock_lock(&screen_lock);
+        if (seq < screen_swap_seq) { os_unfair_lock_unlock(&screen_lock); return; }
+        if (surface && display_surfaces[@(mapping)] == surface && surface->scanout) {
+            BOOL half = surface->fourcc == 'RGhA';
+            if (!screen_tex) fprintf(stderr, "hengevm: display scanout format %s (%ux%u)\n",
+                                     half ? "RGBA16Float" : "BGRA8Unorm", surface->surface_w, surface->surface_h);
+            on_screen = mapping;
+            screen_swap_seq = seq;
+            screen_tex = surface->scanout, screen_half = half, screen_w = surface->surface_w, screen_h = surface->surface_h;
+            if (seq > screen_wait_seq) screen_wait_seq = seq;
+            screen_dirty = YES;
+            [self kickPresenter:YES];
+            os_unfair_lock_unlock(&screen_lock);
+            return;
+        }
+        os_unfair_lock_unlock(&screen_lock);
+    }
+    dispatch_async(worker, ^{ [self present:mapping waitSeq:seq]; });
 }
 
 /* The pointer moved or changed: the screen again, with no need to go through the GPU queue's worker. */
@@ -3334,6 +3893,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         BOOL half = screen_half, shown = cursor_shown;
         uint32_t W = screen_w, H = screen_h, cw0 = cursor_w, ch0 = cursor_h;
         int hx = cursor_hot_x, hy = cursor_hot_y;
+        uint64_t wait = screen_wait_seq;
         os_unfair_lock_unlock(&screen_lock);
         if (![self prepareScreenForLayer:target]) {
             os_unfair_lock_lock(&screen_lock);
@@ -3395,6 +3955,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         os_unfair_lock_lock(&screen_lock);
         tex = screen_tex, half = screen_half, ctex = cursor_tex, shown = cursor_shown;
         cw0 = cursor_w, ch0 = cursor_h, hx = cursor_hot_x, hy = cursor_hot_y;
+        wait = screen_wait_seq;
         BOOL same_target = layer_generation == generation && layer == target;
         BOOL same_size = screen_w == W && screen_h == H;
         if (same_target && same_size) {
@@ -3408,13 +3969,17 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             os_unfair_lock_unlock(&screen_lock);
             continue;
         }
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        /* The presenter's own queue: it never sits behind the guest's command buffers. The
+           shared event orders it after the drawing that came before the swap. */
+        id<MTLCommandBuffer> cb = [present_queue commandBuffer];
+        if (wait && gpu_event) [cb encodeWaitForEvent:gpu_event value:wait];
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = drawable.texture;
         pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
-        [e setRenderPipelineState:half ? linear_pipe : screen_pipe];
+        BOOL use_lut = half && srgb_lut != nil;
+        [e setRenderPipelineState:half ? (use_lut ? linear_pipe : linear_pow_pipe) : screen_pipe];
         float rect[4] = {-1, -1, 2, 2};
         [e setVertexBytes:rect length:sizeof rect atIndex:0];
         [e setFragmentTexture:tex atIndex:0];
@@ -3422,6 +3987,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         if (half) {
             uint32_t half_mode = (uint32_t)hv_half_mode_get();
             [e setFragmentBytes:&half_mode length:sizeof half_mode atIndex:0];
+            if (use_lut) [e setFragmentTexture:srgb_lut atIndex:1];
         }
         [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         const uint8_t *page = hv_pvg_lite_display_page(lite);
@@ -3441,7 +4007,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         [e endEncoding];
         if (cp.on) cp_capture_post(self, drawable.texture, W, H, cb);
 #if !TARGET_OS_IPHONE
-        if (getenv("HV_PVG_GPU_TEST")) { /* the same pixels for a screenshot: this is the path a phone runs */
+        if (gpu_test) { /* the same pixels for a screenshot: this is the path a phone runs */
             NSUInteger bytes = (NSUInteger)W * H * 4;
             if (!test_readback || test_readback.length < bytes) test_readback = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
             id<MTLBuffer> rb = test_readback;
@@ -3480,8 +4046,9 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
                     double startwait_ms = done.GPUStartTime > 0 ? (done.GPUStartTime - p_commit) * 1e3 : -1;
                     double tail_ms = done.GPUEndTime > 0 ? (now_s - done.GPUEndTime) * 1e3 : -1;
                     if (wall_ms >= sm || gpu_ms >= sm)
-                        pvg_stall_log("pvg-present-gpu seq=%llu wall=%.1fms gpu=%.1fms startwait=%.1fms tail=%.1fms commit=%.2fms dwait=%.1fms %ux%u",
-                                      (unsigned long long)pseq, wall_ms, gpu_ms, startwait_ms, tail_ms, pcommit_ms, pdwait, pw, ph);
+                        pvg_stall_log("pvg-present-gpu seq=%llu wall=%.1fms gpu=%.1fms startwait=%.1fms tail=%.1fms commit=%.2fms dwait=%.1fms %ux%u waitseq=%llu",
+                                      (unsigned long long)pseq, wall_ms, gpu_ms, startwait_ms, tail_ms, pcommit_ms, pdwait, pw, ph,
+                                      (unsigned long long)wait);
                 }];
             }
             [cb presentDrawable:drawable];
@@ -3499,12 +4066,26 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
 
 /* What the display should show: at most a few times a second by CPU, for tests and the boot's first frames. */
 - (void)present:(uint64_t)mapping {
+    [self present:mapping waitSeq:0];
+}
+
+- (void)present:(uint64_t)mapping waitSeq:(uint64_t)seq {
     if (atomic_load(&stopping)) return;
     double now = now_seconds();
+    if (seq) {
+        os_unfair_lock_lock(&screen_lock);
+        BOOL stale = seq < screen_swap_seq;
+        os_unfair_lock_unlock(&screen_lock);
+        if (stale) return;
+    }
+    os_unfair_lock_lock(&screen_lock);
     on_screen = mapping;
+    if (seq > screen_swap_seq) screen_swap_seq = seq; /* also makes a late fallback from before a detach stale */
+    if (seq > screen_wait_seq) screen_wait_seq = seq; /* the swap's event signal exists even on the CPU path */
+    os_unfair_lock_unlock(&screen_lock);
     if ([self hasDisplayLayer]) {
         late = NO;
-        [self showOnLayer:mapping];
+        [self showOnLayer:mapping waitSeq:seq];
         return;
     }
     if (now - last_capture < 0.066) { /* 15 a second is plenty until this is GPU work */
@@ -3636,11 +4217,24 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         r->completions = dispatch_group_create();
         r->device = dev;
         r->queue = [dev newCommandQueueWithMaxCommandBufferCount:64];
+        r->present_queue = [dev newCommandQueueWithMaxCommandBufferCount:8];
+        r->gpu_event = [dev newSharedEvent];
         r->worker = dispatch_queue_create("hengevm.pvg", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        r->display = dispatch_queue_create("hengevm.pvg.display", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        r->compile = dispatch_queue_create("hengevm.pvg.compile", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
         r->presenter = dispatch_queue_create("hengevm.present", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         r->archive_io = dispatch_queue_create("hengevm.pvg.archive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
         r->screen_lock = OS_UNFAIR_LOCK_INIT;
-        r->tasks = [NSMutableDictionary new];
+        r->stamp_lock = OS_UNFAIR_LOCK_INIT;
+        r->complaint_lock = OS_UNFAIR_LOCK_INIT;
+        r->stamp_gates = [NSMutableArray new];
+        r->stamp_head = 0;
+        r->stats_t0 = r->stats_t_last = now_seconds();
+        r->display_surfaces = [NSMutableDictionary new];
+        const char *max_inflight = getenv("HV_PVG_MAX_INFLIGHT");
+        int inflight_limit = max_inflight ? atoi(max_inflight) : 6;
+        r->inflight_limit = inflight_limit > 0 ? MIN(inflight_limit, 64) : 0;
+        r->inflight_wake = dispatch_semaphore_create(0);
         r->mapped_textures = [NSMutableDictionary new];
         r->surfaces = [NSMutableDictionary new];
         r->planar = [NSMutableDictionary new];
@@ -3649,6 +4243,14 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         r->complaints = [NSMutableSet new];
         r->stall_ms = getenv("HV_STALL_MS") ? atof(getenv("HV_STALL_MS")) : 0.0;
         if (r->stall_ms < 0) r->stall_ms = 0.0;
+        const char *lazy = getenv("HV_PVG_LAZY_SCANOUT");
+        r->lazy_scanout = !lazy || strcmp(lazy, "0") != 0;
+        r->tally = getenv("HV_PVG_TALLY") != NULL;
+        r->detail_timing = getenv("HV_PVG_DETAIL") != NULL;
+        r->gpu_test = getenv("HV_PVG_GPU_TEST") != NULL;
+        const char *keepwarm = getenv("HV_PVG_KEEPWARM_MS");
+        r->keepwarm_ms = keepwarm ? atoi(keepwarm) : 0;
+        if (r->keepwarm_ms < 0) r->keepwarm_ms = 0;
         const char *video = getenv("HV_VTDEC_METAL");
         if (video && !strcmp(video, "1") && !getenv("HV_PVG_SURFACE_DUMP") && !getenv("HV_PVG_HOST_DUMP") &&
             CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, dev, NULL, &r->video_textures) == kCVReturnSuccess) {
@@ -3723,8 +4325,38 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
             r->watchdog_timer = timer;
             dispatch_resume(timer);
         }
+        if (r->keepwarm_ms > 0) {
+            r->keep_queue = [dev newCommandQueueWithMaxCommandBufferCount:8];
+            r->keep_buf = [dev newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+            r->keep_timer_q = dispatch_queue_create("hengevm.pvg.keepwarm",
+                dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+            dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, r->keep_timer_q);
+            uint64_t interval = (uint64_t)r->keepwarm_ms * NSEC_PER_MSEC;
+            dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval), interval,
+                                      interval / 4 ? interval / 4 : 1);
+            HvReplay *__weak weak = r;
+            dispatch_source_set_event_handler(timer, ^{
+                HvReplay *w = weak;
+                if (!w || atomic_load(&w->stopping)) return;
+                if (atomic_load(&w->inflight) != 0) return; /* guest GPU work is keeping it warm */
+                if (atomic_exchange(&w->keep_inflight, 1)) return;
+                id<MTLCommandBuffer> cb = [w->keep_queue commandBuffer];
+                if (!cb) { atomic_store(&w->keep_inflight, 0); return; }
+                id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+                [b fillBuffer:w->keep_buf range:NSMakeRange(0, 16) value:0];
+                [b endEncoding];
+                atomic_fetch_add(&w->keep_fired, 1);
+                [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                    (void)done;
+                    atomic_store(&w->keep_inflight, 0);
+                }];
+                [cb commit];
+            });
+            r->keep_timer = timer;
+            dispatch_resume(timer);
+        }
 #if !TARGET_OS_IPHONE
-        if (getenv("HV_PVG_GPU_TEST")) r->layer = [CAMetalLayer layer];
+        if (r->gpu_test) r->layer = [CAMetalLayer layer];
 #endif
 #if !TARGET_OS_IPHONE
         if (r->shot) {
@@ -3738,6 +4370,10 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         }
 #endif
         fprintf(stderr, "hengevm: pvg-metal: drawing on %s\n", dev.name.UTF8String);
+        if (r->inflight_limit)
+            fprintf(stderr, "hengevm: pvg-metal: at most %d guest command buffers in flight (HV_PVG_MAX_INFLIGHT)\n", r->inflight_limit);
+        if (r->keepwarm_ms > 0)
+            fprintf(stderr, "hengevm: pvg-metal: keep-warm every %d ms (HV_PVG_KEEPWARM_MS)\n", r->keepwarm_ms);
         return (HvPvgMetal *)CFBridgingRetain(r);
     }
 }
@@ -3750,6 +4386,13 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
         if (r->watchdog_timer) { dispatch_source_cancel(r->watchdog_timer); r->watchdog_timer = nil; }
         if (r->shot_timer) { dispatch_source_cancel(r->shot_timer); r->shot_timer = nil; }
         if (cp.timer) { dispatch_source_cancel(cp.timer); cp.timer = nil; }
+        if (r->keep_timer) { dispatch_source_cancel(r->keep_timer); r->keep_timer = nil; }
+        if (r->keep_timer_q) dispatch_sync(r->keep_timer_q, ^{});
+        if (r->keep_queue) {
+            id<MTLCommandBuffer> kfb = [r->keep_queue commandBuffer];
+            [kfb commit];
+            [kfb waitUntilCompleted];
+        }
         os_unfair_lock_lock(&r->screen_lock);
         r->layer = nil;
         r->layer_generation++;
@@ -3758,17 +4401,27 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
         /* No CPU can enqueue more work. Delayed presentation blocks see
            stopping before touching guest memory; already queued work drains. */
         dispatch_sync(r->worker, ^{ r->late = NO; });
+        dispatch_sync(r->display, ^{});
         dispatch_sync(r->presenter, ^{});
+        if (r->present_queue) { id<MTLCommandBuffer> pfb = [r->present_queue commandBuffer]; [pfb commit]; [pfb waitUntilCompleted]; }
         id<MTLCommandBuffer> fence = [r->queue commandBuffer];
         [fence commit];
         [fence waitUntilCompleted];
         dispatch_group_wait(r->completions, DISPATCH_TIME_FOREVER);
+        dispatch_sync(r->compile, ^{ [r saveArchiveSync:YES]; });
         /* GPU completions may have enqueued a final readback on the worker. */
         dispatch_sync(r->worker, ^{
-            [r saveArchiveSync:YES];
             r->lite = NULL;
-            r->tasks = nil;
+            for (int i = 0; i < 512; i++) {
+                [r->task_tables[i] removeAllObjects];
+                r->task_tables[i] = nil;
+            }
+            for (NSNumber *task in r->extra_tasks) [r->extra_tasks[task] removeAllObjects];
+            r->extra_tasks = nil;
             r->surfaces = nil;
+            os_unfair_lock_lock(&r->screen_lock);
+            r->display_surfaces = nil;
+            os_unfair_lock_unlock(&r->screen_lock);
             r->mapped_textures = nil;
             [r->video_frames removeAllObjects];
             if (r->video_textures) CFRelease(r->video_textures), r->video_textures = NULL;
@@ -3776,6 +4429,7 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
             r->screen_tex = nil;
             r->cursor_tex = nil;
             r->last_cb = nil;
+            r->command_cache = nil;
             r->readback = r->test_readback = nil;
             free(r->frame); r->frame = NULL;
             free(r->base); r->base = NULL;
@@ -3788,24 +4442,123 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
     }
 }
 
+typedef struct {
+    BOOL valid;
+    uint64_t shown;
+    uint32_t n;
+    uint32_t a[10];
+} HvSwapNote;
+
 void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *cmd, uint32_t len) {
     HvReplay *r = (__bridge HvReplay *)m;
     double enq = r->stall_ms > 0 ? now_seconds() : 0;
+    uint64_t seq = atomic_fetch_add(&r->submit_seq, 1) + 1;
     if (r->stall_ms > 0) atomic_store(&r->wd_last_submit_ns, now_ns());
+    uint32_t op = cmd[0] & 0xffff, skip = (cmd[0] >> 16) * 8; /* the barriers come first */
+    uint32_t stamp = cmd[2];
+    const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
+    uint32_t n = len > 12 + skip ? len - 12 - skip : 0;
+    /* Swap, display page control and cursor updates have their own queue while a layer is
+       attached: a pipeline compile or a long encode on the worker must not delay the pointer
+       or the next frame's swap by hundreds of milliseconds. Without a layer the CPU capture
+       path still owns the frame buffer and the old worker order stays as it was. */
+    BOOL on_display = [r hasDisplayLayer] && (op == 1 || op == 2 || op == 8 || op == 4 || (op == 5 && n >= 8));
+    if (on_display) {
+        HvSwapNote note = {0};
+        if (op == 8 && n >= 16) {
+            note.valid = YES;
+            note.shown = (uint64_t)args[3] << 32 | args[2];
+            note.n = n;
+            for (int i = 0; i < 10 && (uint32_t)(i * 4 + 4) <= n; i++) note.a[i] = args[i];
+        }
+        dispatch_semaphore_t display_done = dispatch_semaphore_create(0);
+        dispatch_async(r->display, ^{ @autoreleasepool {
+            double t0 = r->stall_ms > 0 ? now_seconds() : 0;
+            if (hv_pvg_trace_on())
+                fprintf(stderr, "trace: t=%.3f submit op=%#x ch=%u len=%u stamp=%u qwait=%.1fms\n",
+                        now_seconds(), op, ch, len, stamp, (t0 - enq) * 1e3);
+            @try {
+                if (!atomic_load(&r->stopping)) {
+                    if (op == 1 || op == 2) {
+                        hv_pvg_lite_command(lite, cmd, len);
+                    } else if (op == 8) {
+                        hv_pvg_lite_command(lite, cmd, len);
+                        if (note.valid) {
+                            if (hv_pvg_trace_on()) fprintf(stderr, "trace: t=%.3f swap to %llu\n", now_seconds(), (unsigned long long)note.shown);
+                            [r displaySwap:note.shown seq:seq];
+                        }
+                    } else if (op == 4) {
+                        [r cursorGlyph:args length:n];
+                        if ([r hasDisplayLayer]) [r screenChanged];
+                    } else if (op == 5) {
+                        os_unfair_lock_lock(&r->screen_lock);
+                        r->cursor_shown = args[1] & 1;
+                        os_unfair_lock_unlock(&r->screen_lock);
+                        if (getenv("HV_PVG_CURSOR_LOG")) fprintf(stderr, "pvgcursor show %u\n", args[1]);
+                        if ([r hasDisplayLayer]) [r screenChanged];
+                    }
+                }
+            } @catch (NSException *x) {
+                [r complain:[NSString stringWithFormat:@"exception: %@", x.reason]];
+            }
+            if (r->stall_ms > 0) {
+                double t1 = now_seconds();
+                double qw = (t0 - enq) * 1e3, run = (t1 - t0) * 1e3;
+                if (qw >= r->stall_ms || run >= r->stall_ms)
+                    pvg_stall_log("pvg-display op=%#x ch=%u len=%u qwait=%.1fms run=%.1fms", op, ch, len, qw, run);
+            }
+            dispatch_semaphore_signal(display_done);
+            free(cmd);
+        } });
+        /* The stamp, and the swap diagnostics that read worker-owned tables, stay at this
+           point in the guest worker's order: behind every GPU command submitted before it.
+           The visible side is already on the display queue, so this fence never waits for
+           the presenter or a drawable. */
+        dispatch_async(r->worker, ^{ @autoreleasepool {
+            double t0 = r->stall_ms > 0 ? now_seconds() : 0;
+            if (r->stall_ms > 0) atomic_store(&r->wd_worker_start_ns, now_ns());
+            dispatch_semaphore_wait(display_done, DISPATCH_TIME_FOREVER);
+            /* If the layer went away between the submit and the display queue, the CPU
+               frame buffer belongs to this worker: redraw the cursor here, not there. */
+            if (!atomic_load(&r->stopping) && (op == 4 || op == 5) && ![r hasDisplayLayer]) [r drawCursor];
+            if (note.valid && !atomic_load(&r->stopping)) {
+                if (r->stall_ms > 0) {
+                    double now_s = now_seconds();
+                    if (r->last_swap_t > 0) {
+                        double gap_ms = (now_s - r->last_swap_t) * 1e3;
+                        if (gap_ms >= 1500.0) {
+                            pvg_stall_log("pvg-swap-gap %.1f ms surf=%llu qwait=%.1fms inflight=%d",
+                                          gap_ms, (unsigned long long)note.shown, (now_s - enq) * 1e3, atomic_load(&r->inflight));
+                            if (r->lite) hv_pvg_lite_debug(r->lite, stderr);
+                        }
+                    }
+                    r->last_swap_t = now_s;
+                }
+                cp_note_swap(r, note.shown, note.a, note.n);
+            }
+            /* even while stopping: the presenter's event wait needs every submitted seq */
+            [r finishChannel:ch stamp:stamp seq:seq signal:note.valid];
+            if (r->stall_ms > 0) {
+                double t1 = now_seconds();
+                double qw = (t0 - enq) * 1e3, run = (t1 - t0) * 1e3;
+                if (qw >= r->stall_ms || run >= r->stall_ms)
+                    pvg_stall_log("pvg-submit op=%#x ch=%u len=%u qwait=%.1fms run=%.1fms", op, ch, len, qw, run);
+            }
+            if (r->stall_ms > 0) atomic_store(&r->wd_worker_end_ns, now_ns());
+        } });
+        return;
+    }
     dispatch_async(r->worker, ^{
         @autoreleasepool {
             double t0 = r->stall_ms > 0 ? now_seconds() : 0;
             if (r->stall_ms > 0) atomic_store(&r->wd_worker_start_ns, now_ns());
-            uint32_t op = cmd[0] & 0xffff, skip = (cmd[0] >> 16) * 8; /* the barriers come first */
-            const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
-            uint32_t n = len > 12 + skip ? len - 12 - skip : 0;
             if (hv_pvg_trace_on())
                 fprintf(stderr, "trace: t=%.3f submit op=%#x ch=%u len=%u stamp=%u qwait=%.1fms\n",
-                        now_seconds(), op, ch, len, cmd[2], (t0 - enq) * 1e3);
+                        now_seconds(), op, ch, len, stamp, (t0 - enq) * 1e3);
             BOOL gpu_completes = NO;
             @try {
                 if ((op == 0x43 || op == 0x45) && n >= 12) {
-                    gpu_completes = [r exec:args length:n channel:ch stamp:cmd[2]];
+                    gpu_completes = [r exec:args length:n channel:ch stamp:stamp seq:seq];
                 } else if (op == 0x37 && n >= 12) {
                     /* macOS 13's driver: the same work with 24-byte resource entries ({ref, flags} and four more words)
                        before the 16-byte buffers. Put it in 0x43's shape: {task, resources, buffers, {ref, flags}..., buffers...}. */
@@ -3816,13 +4569,14 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                             a43[0] = args[0], a43[1] = nres, a43[2] = nbuf;
                             for (uint32_t i = 0; i < nres; i++) a43[3 + i * 2] = args[3 + i * 6], a43[4 + i * 2] = args[4 + i * 6];
                             memcpy(a43 + 3 + nres * 2, args + 3 + nres * 6, nbuf * 16ull);
-                            gpu_completes = [r exec:a43 length:len43 channel:ch stamp:cmd[2]];
+                            gpu_completes = [r exec:a43 length:len43 channel:ch stamp:stamp seq:seq];
                             free(a43);
                         }
                     } else [r complain:[NSString stringWithFormat:@"command 0x37 of %u bytes: %u resources, %u buffers do not fit", n, nres, nbuf]];
                 } else if ((op == 0x25 || op == 0x28) && n >= 8) { /* {task, ref} or {task, tag, size, ref} */
                     uint32_t ref = op == 0x25 ? args[1] : (n >= 16 ? args[3] : 0);
-                    [r->tasks[@(args[0])] removeObjectForKey:@(ref)];
+                    HvTaskObjectTable *objs = [r existingTaskTable:args[0]];
+                    if (objs) [objs removeObjectForRef:ref];
                 } else if (op == 0x35 || op == 0x3e) {
                     [r synchronize:args length:n];
                 } else if (op == 0x34) {
@@ -3833,12 +4587,12 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                 } else if (op == 0x20 && n >= 4) {
                     /* Delete task: the id as every other command names it. Only define task (0x38) sends it shifted left with a
                        flag in bit 0 (Apple's host: -[PGFIFO CmdDeleteTask] passes p[0] to deleteTaskID: as it is). Shifted here,
-                       an ended process kept its objects and the next one given its id got its functions wherever an object-list
-                       entry read the same: a vertex function in a fragment slot, and the GPU driver died (issue 102). */
-                    [r->tasks removeObjectForKey:@(args[0])];
+                    an ended process kept its objects and the next one given its id got its functions wherever an object-list
+                    entry read the same: a vertex function in a fragment slot, and the GPU driver died (issue 102). */
+                    [r removeTask:args[0]];
                 } else {
                     hv_pvg_lite_command(lite, cmd, len);
-                    if (op == 8 && n >= 16) {
+                    if (op == 8 && n >= 16) { /* no display layer: the CPU capture path */
                         uint64_t shown = (uint64_t)args[3] << 32 | args[2];
                         if (r->stall_ms > 0) {
                             double now_s = now_seconds();
@@ -3854,9 +4608,9 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                         }
                         if (r->tracing) fprintf(stderr, "trace: t=%.3f swap to %llu\n", now_seconds(), shown);
                         cp_note_swap(r, shown, args, n);
-                        [r present:shown];
+                        [r present:shown waitSeq:seq];
                     }
-                    if (op == 4) [r cursorGlyph:args length:n];
+                    if (op == 4) { [r cursorGlyph:args length:n]; [r drawCursor]; }
                     if (op == 5 && n >= 8) {
                         os_unfair_lock_lock(&r->screen_lock);
                         r->cursor_shown = args[1] & 1;
@@ -3867,8 +4621,10 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                 }
             } @catch (NSException *x) {
                 [r complain:[NSString stringWithFormat:@"exception: %@", x.reason]];
+            } @finally {
+                r->open_gate = nil; /* an exception out of exec must not leave its gate open */
             }
-            if (!gpu_completes) [r finishChannel:ch stamp:cmd[2]];
+            if (!gpu_completes) [r finishChannel:ch stamp:stamp seq:seq signal:(op == 8 && n >= 16)];
             if (r->stall_ms > 0) {
                 double t1 = now_seconds();
                 double qw = (t0 - enq) * 1e3, run = (t1 - t0) * 1e3;
@@ -3893,9 +4649,10 @@ void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer) {
     r->drawable_retry_deadline = r->drawable_retry_cooldown = 0;
     r->screen_dirty = YES;
     [r kickPresenter:YES];
+    uint64_t on_screen = r->on_screen;
     os_unfair_lock_unlock(&r->screen_lock);
     dispatch_async(r->worker, ^{
-        if (r->on_screen) [r present:r->on_screen];
+        if (on_screen) [r present:on_screen];
     });
 }
 
@@ -3950,6 +4707,9 @@ void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping) {
             }
         }
         [r->surfaces removeObjectForKey:@(mapping)];
+        os_unfair_lock_lock(&r->screen_lock);
+        [r->display_surfaces removeObjectForKey:@(mapping)];
+        os_unfair_lock_unlock(&r->screen_lock);
         [r->mapped_textures removeObjectForKey:@(mapping)];
         if (r->stall_ms > 0) {
             double dt = (now_seconds() - t0) * 1e3, qw = (t0 - enq) * 1e3;
@@ -3999,14 +4759,23 @@ void hv_pvg_metal_after_gpu(HvPvgMetal *m, HvPvgLite *lite, uint64_t index) {
     dispatch_group_enter(r->completions); /* so a quiesce waits for it too */
     dispatch_async(r->worker, ^{
         /* Everything before this on the worker has been encoded and committed by now; the queue's command buffers
-           finish in order, so this empty one finishes after all of them. */
+           finish in order, so this empty one finishes after all of them. If nothing is in flight, all of that
+           earlier work has already completed: answer now instead of paying for an empty command buffer. */
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = r->queue ? [r->queue commandBuffer] : nil;
-            if (!cb) { /* no GPU work can be under way */
+            if (atomic_load(&r->inflight) == 0) {
+                atomic_fetch_add(&r->mapper_idle, 1);
                 hv_pvg_lite_mapper_done(lite, index);
                 dispatch_group_leave(r->completions);
                 return;
             }
+            id<MTLCommandBuffer> cb = r->queue ? [r->queue commandBuffer] : nil;
+            if (!cb) { /* no GPU work can be under way */
+                atomic_fetch_add(&r->mapper_idle, 1);
+                hv_pvg_lite_mapper_done(lite, index);
+                dispatch_group_leave(r->completions);
+                return;
+            }
+            atomic_fetch_add(&r->mapper_fences, 1);
             double u_commit = r->stall_ms > 0 ? now_seconds() : 0;
             [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 if (u_commit) {
@@ -4084,26 +4853,45 @@ void hv_pvg_metal_quiesce(HvPvgMetal *m) {
     if (!m) return;
     HvReplay *r = (__bridge HvReplay *)m;
     @autoreleasepool {
+        dispatch_sync(r->display, ^{});
         dispatch_sync(r->worker, ^{});
         dispatch_group_wait(r->completions, DISPATCH_TIME_FOREVER);
+        dispatch_sync(r->compile, ^{ [r saveArchiveSync:YES]; }); /* a suspended app may not come back */
         dispatch_sync(r->worker, ^{
-            [r saveArchiveSync:YES]; /* a suspended app may not come back */
             [r->video_frames removeAllObjects]; /* decoded pixels are already in guest RAM */
             if (r->video_textures) CVMetalTextureCacheFlush(r->video_textures, 0);
-            id<MTLCommandBuffer> cb = nil;
-            id<MTLBlitCommandEncoder> blit = nil;
-            unsigned copied = 0;
-            for (NSNumber *task in r->tasks) {
-                NSMutableDictionary<NSNumber *, HvObject *> *objs = r->tasks[task];
-                for (NSNumber *ref in objs) {
-                    HvObject *o = objs[ref];
-                    if (!o->guest_backed || !o->host_valid || !o->guest_stale) continue;
-                    if (o->parent && o->parent->heap_whole) continue;
+            __block id<MTLCommandBuffer> cb = nil;
+            __block id<MTLBlitCommandEncoder> blit = nil;
+            __block unsigned copied = 0;
+            for (uint32_t t = 0; t < 512; t++) {
+                HvTaskObjectTable *objs = r->task_tables[t];
+                if (!objs) continue;
+                [objs forEachObject:^(id obj) {
+                    HvObject *o = obj;
+                    if (!o->guest_backed || !o->host_valid || !o->guest_stale) return;
+                    if (o->parent && o->parent->heap_whole) return;
                     if (!cb) cb = [r->queue commandBuffer];
-                    [r page:o toGuest:YES task:task.unsignedIntValue blit:&blit commandBuffer:cb];
+                    id<MTLBlitCommandEncoder> b = blit;
+                    [r page:o toGuest:YES task:t blit:&b commandBuffer:cb];
+                    blit = b;
                     o->guest_stale = NO;
                     copied++;
-                }
+                }];
+            }
+            for (NSNumber *task in r->extra_tasks) {
+                HvTaskObjectTable *objs = r->extra_tasks[task];
+                uint32_t t = task.unsignedIntValue;
+                [objs forEachObject:^(id obj) {
+                    HvObject *o = obj;
+                    if (!o->guest_backed || !o->host_valid || !o->guest_stale) return;
+                    if (o->parent && o->parent->heap_whole) return;
+                    if (!cb) cb = [r->queue commandBuffer];
+                    id<MTLBlitCommandEncoder> b = blit;
+                    [r page:o toGuest:YES task:t blit:&b commandBuffer:cb];
+                    blit = b;
+                    o->guest_stale = NO;
+                    copied++;
+                }];
             }
             [blit endEncoding];
             if (cb) {
@@ -4125,6 +4913,7 @@ typedef struct DisplayState {
 size_t hv_pvg_metal_display_state(HvPvgMetal *m, void *out, size_t cap) {
     HvReplay *r = (__bridge HvReplay *)m;
     __block size_t need = 0;
+    dispatch_sync(r->display, ^{});
     dispatch_sync(r->worker, ^{
         os_unfair_lock_lock(&r->screen_lock);
         size_t bits = r->cursor ? (size_t)r->cursor_stride * r->cursor_h : 0;
@@ -4168,8 +4957,8 @@ void hv_pvg_metal_set_display_state(HvPvgMetal *m, const void *in, size_t len) {
                 r->cursor_tex = glyph;
             }
             r->cursor_shown = d.cursor_shown != 0;
-            os_unfair_lock_unlock(&r->screen_lock);
             r->on_screen = d.on_screen;
+            os_unfair_lock_unlock(&r->screen_lock);
             if (d.on_screen) [r present:d.on_screen];
             [r drawCursor];
         }

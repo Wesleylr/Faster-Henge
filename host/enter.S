@@ -277,7 +277,8 @@ Lhelper_slow:
     //   11..12 -> hv_gic_eoir_fast(cpu, val=x7, grp=12-w2)     (0: resume, 1: full helper)
     //   13     -> hv_gic_sgi_fast(cpu, val=x7)                 (0: resume, 1: full helper)
     //   14..15 -> hv_gic_iar_fast(cpu, grp=15-w2)              (val in x7 & resume, or ~0ull -> skip 1 word & full helper)
-    //   16..20 -> hv_hle_fast(cpu, id=w2-16)                   (0: skip `b bail` into put_return, 1: resume at `b bail`)
+    //   16..29 -> hv_hle_fast(cpu, id=w2-16)                  (0: skip `b bail` into put_return, 1: resume at `b bail`)
+    //   30..   -> hv_hle_fast_fp(cpu, id=w2-16)               (Q0..Q31 saved/restored around call)
     //   >= 512 -> hv_tlb_refill(cpu, va=x7, rflags=w2, info=x6)(0: retry, 2: resume at x30, 1: resume if group else full helper)
     ldr w15, [x6, #12]
     ubfx w15, w15, #8, #11
@@ -351,8 +352,48 @@ Lcall_sgi:
     b Lfast_ret_status
 Lcall_hle:
     sub w1, w2, #16
+    cmp w1, #14
+    b.ge Lcall_hle_fp
     bl _hv_hle_fast
     mov x7, x0
+    b Lfast_ret_hle
+Lcall_hle_fp:
+    // Save live guest Q0..Q31 to cpu->v[] (offset 0x140..0x33f; 32 bytes per pair) before calling FP/SIMD C.
+    stp q0, q1, [x28, #320]
+    stp q2, q3, [x28, #352]
+    stp q4, q5, [x28, #384]
+    stp q6, q7, [x28, #416]
+    stp q8, q9, [x28, #448]
+    stp q10, q11, [x28, #480]
+    stp q12, q13, [x28, #512]
+    stp q14, q15, [x28, #544]
+    stp q16, q17, [x28, #576]
+    stp q18, q19, [x28, #608]
+    stp q20, q21, [x28, #640]
+    stp q22, q23, [x28, #672]
+    stp q24, q25, [x28, #704]
+    stp q26, q27, [x28, #736]
+    stp q28, q29, [x28, #768]
+    stp q30, q31, [x28, #800]
+    bl _hv_hle_fast_fp
+    mov x7, x0
+    ldp q0, q1, [x28, #320]
+    ldp q2, q3, [x28, #352]
+    ldp q4, q5, [x28, #384]
+    ldp q6, q7, [x28, #416]
+    ldp q8, q9, [x28, #448]
+    ldp q10, q11, [x28, #480]
+    ldp q12, q13, [x28, #512]
+    ldp q14, q15, [x28, #544]
+    ldp q16, q17, [x28, #576]
+    ldp q18, q19, [x28, #608]
+    ldp q20, q21, [x28, #640]
+    ldp q22, q23, [x28, #672]
+    ldp q24, q25, [x28, #704]
+    ldp q26, q27, [x28, #736]
+    ldp q28, q29, [x28, #768]
+    ldp q30, q31, [x28, #800]
+Lfast_ret_hle:
     ldr x0, [x28, #CPU_SP]
     mov sp, x0
     ldr x0, [x28, #CPU_NZCV]

@@ -9,6 +9,7 @@ enum EngineTuning {
     static let wfiSpinKey = "henge.perf.wfiSpin"
     static let fastFlushKey = "henge.perf.fastFlush"
     static let groupsKey = "henge.perf.groups"
+    static let compactJitMetadataKey = "henge.perf.compactJitMetadata"
 
     static let defaults: [String: String] = [
         // 60, not 120: every frame macOS draws is emulated and replayed, so 120 Hz
@@ -16,6 +17,7 @@ enum EngineTuning {
         "HV_HZ": "60",         // the refresh rate macOS is told its display has
         "HV_WFI_SPIN": "0",    // microseconds an idle CPU watches for work before sleeping
         "HV_FLUSH": "2",       // disk flush: F_BARRIERFSYNC, ordered but without a full fsync
+        "HV_SYNC_WAIT": "2",   // park long inter-CPU waits only under serious/critical host heat pressure
         // On for devices: an iPad measured 11% more frames with accesses grouped (one TLB check for several on one
         // base register) and far fewer display freezes with the refresh event (issue #164). The Mac tool leaves both off.
         "HV_GROUPS": "1",
@@ -27,14 +29,21 @@ enum EngineTuning {
         // Paravirtualized VideoToolbox hardware video decoder (PCI 106b:1a03).
         "HV_VTDEC": "1",
         "HV_VTDEC_METAL": "0",  // opt-in native video texture sampling
-        // High-level emulation of signature-matched EL0 libc leaf routines (memmove/bzero/memset/memcmp/strlen/strcmp/strncmp/strnlen/memchr).
+        // High-level emulation of signature-matched EL0 routines (libc, libz, libcompression, libm).
         "HV_HLE": "1",
-        "HV_STATS": "10",      // seconds between engine stats lines in the log; 0 = off
+        "HV_STATS": "0",       // detailed CPU/MMU profiling adds work per event; opt in via henge-env.txt
     ]
 
     static func apply() {
         var env = defaults
         let d = UserDefaults.standard
+#if os(iOS)
+        let defaultCompact = ProcessInfo.processInfo.physicalMemory < (10_000 << 20)
+        let compactOn = (d.object(forKey: compactJitMetadataKey) as? Bool) ?? defaultCompact
+        env["HV_COMPACT_JIT_METADATA"] = compactOn ? "1" : "0"
+#else
+        env["HV_COMPACT_JIT_METADATA"] = d.bool(forKey: compactJitMetadataKey) ? "1" : "0"
+#endif
         if [30, 120].contains(d.integer(forKey: refreshKey)) { env["HV_HZ"] = String(d.integer(forKey: refreshKey)) }
         if d.bool(forKey: superblocksKey) { env["HV_SUPERBLOCKS"] = "1" } else { unsetenv("HV_SUPERBLOCKS") }
         if d.object(forKey: groupsKey) as? Bool == false { env["HV_GROUPS"] = "0" }

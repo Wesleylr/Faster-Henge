@@ -610,9 +610,9 @@ static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_le
 static void release_jit_metadata(HvMachine *m) {
     free(m->blocks); m->blocks = NULL;
     free(m->slots); m->slots = NULL;
-    free(m->slot_site); m->slot_site = NULL;
-    free(m->slot_stub); m->slot_stub = NULL;
-    free(m->slot_cond); m->slot_cond = NULL;
+    free(m->slot_site.entries); m->slot_site.entries = NULL;
+    free(m->slot_stub.entries); m->slot_stub.entries = NULL;
+    free(m->slot_cond.entries); m->slot_cond.entries = NULL;
     free(m->slot_xa); m->slot_xa = NULL;
     free(m->slot_xpa); m->slot_xpa = NULL;
     free(m->slot_xnext); m->slot_xnext = NULL;
