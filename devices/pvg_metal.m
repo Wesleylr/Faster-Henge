@@ -862,7 +862,10 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
     NSMutableData *lib = [NSMutableData dataWithLength:h.len];
     if (hv_pvg_lite_task_read(lite, task, h.off, lib.mutableBytes, h.len)) return nil;
     const char *trace_file = getenv("HV_PVG_TRACE_FILE"), *shader_dump = getenv("HV_SHADER_DUMP");
-    BOOL keep_trace = trace_file || (shader_dump && atoi(shader_dump) != 0);
+    /* HV_PVG_TRACE_FILE alone only makes the first relabelled libraries get written for
+       inspection; that happens on the first load before caching.  Only an explicit
+       HV_SHADER_DUMP asks for every load to bypass the content cache. */
+    BOOL keep_trace = shader_dump && atoi(shader_dump) != 0;
     NSData *lib_digest = (func_cache_on || pipe_cache_on || pipe_prekey_on) ? hv_sha256(lib.bytes, lib.length) : nil;
     if (func_cache_on && !keep_trace && lib_digest && function_cache) {
         id cached = [function_cache objectForKey:lib_digest];
