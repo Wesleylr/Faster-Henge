@@ -416,6 +416,9 @@ typedef struct {
     _Atomic uint64_t gpu_frames;
     dispatch_queue_t presenter;
     os_unfair_lock screen_lock; /* what to show, and the pointer as the presenter reads it */
+    /* Serializes layer switches with the presenter's final target check + commit, without
+       making the worker wait for a present commit while it needs screen_lock for a surface. */
+    os_unfair_lock present_commit_lock;
     id<MTLTexture> screen_tex;
     BOOL screen_half, screen_dirty, presenter_running;
     BOOL drawable_retry_pending;
@@ -1230,9 +1233,24 @@ static unsigned long long archive_cap(void) {
         double dt = (now_seconds() - t0) * 1e3;
         uint64_t compiled = atomic_fetch_add(&pipes_compiled, 1) + 1;
         atomic_fetch_add(&compile_us, (uint64_t)(dt * 1000.0));
-        if (stall_ms > 0 && dt >= stall_ms)
-            pvg_stall_log("pvg-pipeline %.1f ms tag=%#x compiled unsaved=%llu archives=%lu",
-                          dt, tag, (unsigned long long)atomic_load(&pipes_unsaved), (unsigned long)saved.count);
+        if (stall_ms > 0 && dt >= stall_ms) {
+            if (tag == 0xe) {
+                MTLRenderPipelineDescriptor *rp = descriptor;
+                pvg_stall_log("pvg-pipeline %.1f ms tag=%#x compiled unsaved=%llu archives=%lu v=%s f=%s",
+                              dt, tag, (unsigned long long)atomic_load(&pipes_unsaved), (unsigned long)saved.count,
+                              rp.vertexFunction.name.UTF8String ?: "?", rp.fragmentFunction.name.UTF8String ?: "(none)");
+            } else if (tag == 0x33) {
+                MTLTileRenderPipelineDescriptor *tp = descriptor;
+                pvg_stall_log("pvg-pipeline %.1f ms tag=%#x compiled unsaved=%llu archives=%lu tile=%s",
+                              dt, tag, (unsigned long long)atomic_load(&pipes_unsaved), (unsigned long)saved.count,
+                              tp.tileFunction.name.UTF8String ?: "?");
+            } else {
+                MTLComputePipelineDescriptor *cp = descriptor;
+                pvg_stall_log("pvg-pipeline %.1f ms tag=%#x compiled unsaved=%llu archives=%lu compute=%s",
+                              dt, tag, (unsigned long long)atomic_load(&pipes_unsaved), (unsigned long)saved.count,
+                              cp.computeFunction.name.UTF8String ?: "?");
+            }
+        }
         if (compiled == 1 || compiled % 100 == 0) {
             uint64_t hit = atomic_load(&pipes_hit);
             fprintf(stderr, "hengevm: pvg-metal: pipelines: %llu compiled (%.0f ms each), %llu from the saved archives (%.1f ms each), %llu not saveable\n",
@@ -2447,20 +2465,56 @@ static NSString *video_mapping_key(HvPvgLite *lite, uint32_t mapping, CVPixelBuf
 /* The surface under a mapping id as the guest describes it now. macOS 14's driver reuses ids for new surfaces
    without saying the old one went: a different description under the same id is a new surface (a 1920x48 BGRA
    strip, then the 1920x1080 half-float screen). */
+static void hv_defer_release(id first, id second) {
+    if (!first && !second) return;
+    /* Releasing a big MTLBuffer-backed surface or a set of texture views can wait on Metal
+       teardown.  The mapping is already detached, so let the last references go on a utility
+       thread after the worker has answered the guest. */
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool {
+        (void)first;
+        (void)second;
+    } });
+}
+
 - (HvObject *)currentSurface:(uint64_t)mapping {
+    double t0 = stall_ms > 0 ? now_seconds() : 0;
+    double t_check = 0, t_remove = 0, t_lock = 0, t_new = 0;
+    BOOL replaced = NO;
     HvObject *surface = surfaces[@(mapping)];
     if (surface && hv_pvg_lite_old_driver(lite)) {
+        double p0 = stall_ms > 0 ? now_seconds() : 0;
         const uint8_t *now = hv_pvg_lite_surface(lite, (uint32_t)mapping);
+        if (stall_ms > 0) t_check = now_seconds() - p0;
         if (now && (now[0] | now[0x10]) && memcmp(surface->described, now, sizeof surface->described)) {
+            replaced = YES;
+            double r0 = stall_ms > 0 ? now_seconds() : 0;
+            HvObject *old_surface = surface;
+            id old_views = mapped_textures[@(mapping)];
             [surfaces removeObjectForKey:@(mapping)];
             [mapped_textures removeObjectForKey:@(mapping)];
+            if (stall_ms > 0) t_remove = now_seconds() - r0;
+            double l0 = stall_ms > 0 ? now_seconds() : 0;
             os_unfair_lock_lock(&screen_lock);
             [display_surfaces removeObjectForKey:@(mapping)];
             os_unfair_lock_unlock(&screen_lock);
+            if (stall_ms > 0) t_lock = now_seconds() - l0;
             surface = nil;
+            hv_defer_release(old_surface, old_views);
         }
     }
-    return surface ? surface : [self newSurface:mapping];
+    if (!surface) {
+        double n0 = stall_ms > 0 ? now_seconds() : 0;
+        surface = [self newSurface:mapping];
+        if (stall_ms > 0) t_new = now_seconds() - n0;
+    }
+    if (stall_ms > 0) {
+        double dt = (now_seconds() - t0) * 1e3;
+        if (dt >= stall_ms)
+            pvg_stall_log("pvg-currentSurface %.1f ms id=%llu replaced=%d check=%.1f remove=%.1f lock=%.1f new=%.1f",
+                          dt, (unsigned long long)mapping, replaced ? 1 : 0,
+                          t_check * 1e3, t_remove * 1e3, t_lock * 1e3, t_new * 1e3);
+    }
+    return surface;
 }
 
 - (void)makeMappedTexture:(HvObject *)o at:(uint64_t)at task:(uint32_t)task {
@@ -4754,8 +4808,11 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         double p_commit = 0;
         __block double pcommit_ms = 0;
         __block uint64_t pseq = 0;
+        os_unfair_lock_lock(&present_commit_lock);
         os_unfair_lock_lock(&screen_lock);
-        if (layer_generation == generation && layer == target) {
+        BOOL target_current = layer_generation == generation && layer == target;
+        os_unfair_lock_unlock(&screen_lock);
+        if (target_current) {
             if (stall_ms > 0) {
                 p_commit = CACurrentMediaTime();
                 double sm = stall_ms;
@@ -4780,9 +4837,11 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             if (pc0) pcommit_ms = (CACurrentMediaTime() - pc0) * 1e3;
             gpu_frames++;
         } else {
+            os_unfair_lock_lock(&screen_lock);
             screen_dirty = YES;
+            os_unfair_lock_unlock(&screen_lock);
         }
-        os_unfair_lock_unlock(&screen_lock);
+        os_unfair_lock_unlock(&present_commit_lock);
     }
 }
 
@@ -4958,6 +5017,7 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         r->presenter = dispatch_queue_create("hengevm.present", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         r->archive_io = dispatch_queue_create("hengevm.pvg.archive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
         r->screen_lock = OS_UNFAIR_LOCK_INIT;
+        r->present_commit_lock = OS_UNFAIR_LOCK_INIT;
         r->stamp_lock = OS_UNFAIR_LOCK_INIT;
         r->complaint_lock = OS_UNFAIR_LOCK_INIT;
         r->archive_lock = OS_UNFAIR_LOCK_INIT;
@@ -5161,11 +5221,13 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
             [kfb commit];
             [kfb waitUntilCompleted];
         }
+        os_unfair_lock_lock(&r->present_commit_lock);
         os_unfair_lock_lock(&r->screen_lock);
         r->layer = nil;
         r->layer_generation++;
         r->screen_dirty = NO;
         os_unfair_lock_unlock(&r->screen_lock);
+        os_unfair_lock_unlock(&r->present_commit_lock);
         /* No CPU can enqueue more work. Delayed presentation blocks see
            stopping before touching guest memory; already queued work drains. */
         dispatch_sync(r->worker, ^{ r->late = NO; });
@@ -5412,6 +5474,7 @@ void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer) {
     HvReplay *r = (__bridge HvReplay *)m;
     CAMetalLayer *l = (__bridge CAMetalLayer *)layer;
     // Invalidate immediately, even when the guest GPU worker has a backlog.
+    os_unfair_lock_lock(&r->present_commit_lock);
     os_unfair_lock_lock(&r->screen_lock);
     r->layer_generation++; /* reattaching the same layer also wakes a stopped presenter */
     r->layer = l;
@@ -5421,6 +5484,7 @@ void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer) {
     [r kickPresenter:YES];
     uint64_t on_screen = r->on_screen;
     os_unfair_lock_unlock(&r->screen_lock);
+    os_unfair_lock_unlock(&r->present_commit_lock);
     dispatch_async(r->worker, ^{
         if (on_screen) [r present:on_screen];
     });
