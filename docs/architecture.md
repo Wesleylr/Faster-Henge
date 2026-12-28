@@ -113,6 +113,20 @@ created objects, those that created none, and those that allocated a new
 texture, along with pool hits. `HV_PVG_VBLANK` is off by default: event 8 is
 the macOS 27 display driver's disconnect, not a refresh.
 
+The remaining long commit-to-scheduled waits follow long swap gaps (the first
+frames after the guest has been idle for seconds), and happen with pooled
+textures as well as new ones; a separate probe queue keeps starting in under a
+millisecond throughout. The guest and presenter queues therefore ask the
+private `MTLCommandQueueSPI` for the highest GPU priority (0) and a dedicated
+high-QoS completion queue, while the watchdog and keep-warm queues ask for the
+lowest (2). `HV_PVG_QUEUE_PRIO=0` and `HV_PVG_COMPLETION_Q=0` disable those
+two experiments. The process also declares the foreground-application task
+category (`HV_PVG_TASK_QOS=1` additionally requests latency tier 0), asks for
+maximized concurrent pipeline compilation (`HV_PVG_MAXCOMP=0` disables), and
+offers `HV_PVG_LAYER_LOWLATENCY=1` for the private layer knob. Slow command
+buffers now report `swapago=` at commit time so the idle-wake correlation can
+be read from each line.
+
 ## The trackpad
 
 The device's screen is the Mac's trackpad. It is presented to the guest as a

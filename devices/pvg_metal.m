@@ -21,6 +21,7 @@
 #include <arpa/inet.h>
 #include <sys/utsname.h>
 #include <sys/sysctl.h>
+#include <mach/task_policy.h>
 
 /* 1080p shrunk onto a phone would make a normal pointer a few dots across; an iPad's screen needs less. */
 static int cursor_scale(void) {
@@ -505,6 +506,8 @@ typedef struct {
     /* HV_PVG_KEEPWARM_MS: when the guest queue is idle, submit a tiny blit on its own
        queue so the iPad GPU does not go cold between UI input and the first guest frame. */
     int keepwarm_ms;
+    dispatch_queue_t completion_q; /* dedicated high-QoS completion queue for the guest/present queues */
+    _Atomic uint64_t last_swap_ns; /* monotonic time of the latest swap, for idle-wake diagnosis */
     id<MTLCommandQueue> keep_queue;
     id<MTLBuffer> keep_buf;
     dispatch_queue_t keep_timer_q;
@@ -684,6 +687,20 @@ static double now_seconds(void) {
 
 static uint64_t now_ns(void) {
     return (uint64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC);
+}
+
+/* MTLCommandQueueSPI (private): 0 is the highest GPU priority, 2 the lowest; a queue's
+   foreground value is what its command buffers are scheduled with. Best effort. */
+static void hv_queue_set_prio(id<MTLCommandQueue> q, int prio, const char *name) {
+    SEL g = sel_registerName("getGPUPriority"), s = sel_registerName("setGPUPriority:offset:");
+    if (!q || ![q respondsToSelector:s]) {
+        fprintf(stderr, "hengevm: pvg-metal: queue priority %s: SPI absent\n", name);
+        return;
+    }
+    int before = [q respondsToSelector:g] ? ((int (*)(id, SEL))objc_msgSend)(q, g) : -1;
+    BOOL ok = ((BOOL (*)(id, SEL, int, int))objc_msgSend)(q, s, prio, 0);
+    int after = [q respondsToSelector:g] ? ((int (*)(id, SEL))objc_msgSend)(q, g) : -1;
+    fprintf(stderr, "hengevm: pvg-metal: queue priority %s %d -> %d (%s)\n", name, before, after, ok ? "ok" : "refused");
 }
 
 /* Content addresses for the in-process pipeline/function caches and the archive index.  SHA-256
@@ -4250,12 +4267,15 @@ typedef struct {
         }
         double t_commit = stall_ms > 0 ? CACurrentMediaTime() : 0;
         double idle_ms = 0;
+        double swapago_ms = -1;
         if (t_commit) {
             uint64_t nn = now_ns();
             atomic_fetch_add(&wd_commits, 1);
             atomic_store(&wd_last_commit_ns, nn);
             uint64_t lc = atomic_load(&wd_last_complete_ns);
             if (lc && nn > lc) idle_ms = (double)(nn - lc) / 1e6;
+            uint64_t ls = atomic_load(&last_swap_ns);
+            if (ls && nn > ls) swapago_ms = (double)(nn - ls) / 1e6;
             if (qdepth == 1) atomic_store(&wd_backlog_start_ns, nn);
         }
         double pend_ms = 0;
@@ -4318,9 +4338,9 @@ typedef struct {
                     double startwait_ms = done.GPUStartTime > 0 ? (done.GPUStartTime - t_commit) * 1e3 : -1;
                     double tail_ms = done.GPUEndTime > 0 ? (now_s - done.GPUEndTime) * 1e3 : -1;
                     if (wall_ms >= self->stall_ms || gpu_ms >= self->stall_ms)
-                        pvg_stall_log("pvg-gpu seq=%llu submit=%llu ch=%u stamp=%u wall=%.1fms gpu=%.1fms inflight=%d commit=%.2fms pend=%.1fms startwait=%.1fms sched=%.1fms tail=%.1fms depth_now=%d idle=%.1fms task=%u nres=%u nbuf=%u draws=%u cmp=%u blits=%u passes=%u rt=%ux%u newSurf=%u compiled=%u hit=%u newObj=%u(b%u t%u m%u f%u p%u h%u o%u) newTex=%u(%lluKB) pool=%u types=%s",
+                        pvg_stall_log("pvg-gpu seq=%llu submit=%llu ch=%u stamp=%u wall=%.1fms gpu=%.1fms inflight=%d commit=%.2fms pend=%.1fms startwait=%.1fms sched=%.1fms tail=%.1fms depth_now=%d idle=%.1fms swapago=%.0fms task=%u nres=%u nbuf=%u draws=%u cmp=%u blits=%u passes=%u rt=%ux%u newSurf=%u compiled=%u hit=%u newObj=%u(b%u t%u m%u f%u p%u h%u o%u) newTex=%u(%lluKB) pool=%u types=%s",
                                       (unsigned long long)seq, (unsigned long long)cs.submit_seq, ch, stamp, wall_ms, gpu_ms, qdepth,
-                                      commit_ms, pend_ms, startwait_ms, sched_ms, tail_ms, depth_now, idle_ms,
+                                      commit_ms, pend_ms, startwait_ms, sched_ms, tail_ms, depth_now, idle_ms, swapago_ms,
                                       cs.task, cs.nres, cs.nbuf, cs.draws, cs.computes, cs.blits, cs.passes,
                                       cs.rt_w, cs.rt_h, cs.new_surf, cs.compiled, cs.hit, cs.new_obj,
                                       cs.nb_buf, cs.nb_tex, cs.nb_map, cs.nb_fn, cs.nb_pipe, cs.nb_heap, cs.nb_other,
@@ -5007,6 +5027,11 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         target.framebufferOnly = !(gpu_test || cp.on); /* the probe copies the drawable out */
         target.allowsNextDrawableTimeout = YES;
         target.maximumDrawableCount = 3;
+        { /* private CAMetalLayer knobs, opt-in only (power/latency trade-off) */
+            const char *ll = getenv("HV_PVG_LAYER_LOWLATENCY");
+            if (ll && atoi(ll) && [target respondsToSelector:sel_registerName("setLowLatency:")])
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(target, sel_registerName("setLowLatency:"), YES);
+        }
         [CATransaction commit];
         prepared_layer = target;
         fprintf(stderr, "hengevm: pvg-metal: half-float display surfaces are shown %s (HV_PVG_HALF=%s)\n",
@@ -5511,6 +5536,27 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) return NULL;
+        { /* Tell the scheduler this is a foreground UI application (best effort). */
+            struct task_category_policy cat;
+            cat.role = TASK_FOREGROUND_APPLICATION;
+            kern_return_t kr = task_policy_set(mach_task_self(), TASK_CATEGORY_POLICY, (task_policy_t)&cat, TASK_CATEGORY_POLICY_COUNT);
+            kern_return_t qr = KERN_SUCCESS;
+            const char *qos = getenv("HV_PVG_TASK_QOS");
+            if (qos && atoi(qos)) { /* opt-in: raising the task's base QoS tier is more intrusive */
+                struct task_qos_policy qp;
+                qp.task_latency_qos_tier = LATENCY_QOS_TIER_0;
+                qp.task_throughput_qos_tier = THROUGHPUT_QOS_TIER_3;
+                qr = task_policy_set(mach_task_self(), TASK_BASE_QOS_POLICY, (task_policy_t)&qp, TASK_QOS_POLICY_COUNT);
+            }
+            fprintf(stderr, "hengevm: pvg-metal: task policy foreground=%d%s\n", kr, qos && atoi(qos) ? " + latency tier 0" : "");
+            (void)qr;
+        }
+        { /* Let Metal compile more than one pipeline at a time (cold first-use compiles only). */
+            SEL sm = sel_registerName("setShouldMaximizeConcurrentCompilation:");
+            if ([dev respondsToSelector:sm] && !(getenv("HV_PVG_MAXCOMP") && atoi(getenv("HV_PVG_MAXCOMP")) == 0)) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(dev, sm, YES);
+            }
+        }
         if (![dev respondsToSelector:@selector(newRenderPipelineDescriptorWithSerializedData:deserializationContext:)]) {
             fprintf(stderr, "hengevm: pvg-metal: this Metal cannot read serialized pipelines; no drawing\n");
             return NULL;
@@ -5527,6 +5573,25 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         r->queue = [dev newCommandQueueWithMaxCommandBufferCount:256];
         if (!r->queue) { r->queue = [dev newCommandQueueWithMaxCommandBufferCount:64]; queue_max_cb = 64; }
         r->present_queue = [dev newCommandQueueWithMaxCommandBufferCount:8];
+        {
+            /* HV_PVG_QUEUE_PRIO=0 turns the private queue-priority experiment off. */
+            const char *qp = getenv("HV_PVG_QUEUE_PRIO");
+            if (!(qp && atoi(qp) == 0)) {
+                hv_queue_set_prio(r->queue, 0, "main");
+                hv_queue_set_prio(r->present_queue, 0, "present");
+            }
+            /* HV_PVG_COMPLETION_Q=0 keeps Metal's default completion queue. */
+            const char *cq = getenv("HV_PVG_COMPLETION_Q");
+            if (!(cq && atoi(cq) == 0)) {
+                r->completion_q = dispatch_queue_create("hengevm.pvg.complete",
+                    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+                SEL sc = sel_registerName("setCompletionQueue:");
+                BOOL a = NO, b = NO;
+                if ([r->queue respondsToSelector:sc]) { ((void (*)(id, SEL, dispatch_queue_t))objc_msgSend)(r->queue, sc, r->completion_q); a = YES; }
+                if ([r->present_queue respondsToSelector:sc]) { ((void (*)(id, SEL, dispatch_queue_t))objc_msgSend)(r->present_queue, sc, r->completion_q); b = YES; }
+                fprintf(stderr, "hengevm: pvg-metal: completion queue main=%d present=%d\n", a, b);
+            }
+        }
         r->gpu_event = [dev newSharedEvent];
         r->worker = dispatch_queue_create("hengevm.pvg", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         r->display = dispatch_queue_create("hengevm.pvg.display", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
@@ -5634,6 +5699,7 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         }
         if (r->stall_ms > 0) {
             r->probe_queue = [dev newCommandQueueWithMaxCommandBufferCount:8];
+            if (!(getenv("HV_PVG_QUEUE_PRIO") && atoi(getenv("HV_PVG_QUEUE_PRIO")) == 0)) hv_queue_set_prio(r->probe_queue, 2, "probe");
             r->probe_buf = [dev newBufferWithLength:16 options:MTLResourceStorageModePrivate];
             dispatch_queue_t wdq = dispatch_queue_create("hengevm.pvg.watchdog", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
             dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, wdq);
@@ -5691,6 +5757,7 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         }
         if (r->keepwarm_ms > 0) {
             r->keep_queue = [dev newCommandQueueWithMaxCommandBufferCount:8];
+            if (!(getenv("HV_PVG_QUEUE_PRIO") && atoi(getenv("HV_PVG_QUEUE_PRIO")) == 0)) hv_queue_set_prio(r->keep_queue, 2, "keep");
             r->keep_buf = [dev newBufferWithLength:16 options:MTLResourceStorageModePrivate];
             r->keep_timer_q = dispatch_queue_create("hengevm.pvg.keepwarm",
                 dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
@@ -5902,6 +5969,7 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                         }
                     }
                     r->last_swap_t = now_s;
+                    atomic_store(&r->last_swap_ns, now_ns());
                 }
                 cp_note_swap(r, note.shown, note.a, note.n);
             }
@@ -5974,6 +6042,7 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                                 }
                             }
                             r->last_swap_t = now_s;
+                            atomic_store(&r->last_swap_ns, now_ns());
                         }
                         if (r->tracing) fprintf(stderr, "trace: t=%.3f swap to %llu\n", now_seconds(), shown);
                         cp_note_swap(r, shown, args, n);
