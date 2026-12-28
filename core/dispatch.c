@@ -539,6 +539,7 @@ static int wait_for_interrupt(HvCpu *cpu) {
     p->wake_pending = 0;
     pthread_mutex_unlock(&p->wake_mu);
     unpark(cpu);
+    hv_qos_check(cpu);
     hv_big_lock(m);
     m->stats.wfi++;
     m->stats.wfi_ticks += mach_absolute_time() - t0;
@@ -1118,6 +1119,7 @@ static int run_loop(HvCpu *cpu, int one) {
                 __atomic_store_n(&pcs->phase, HV_PHASE_RUN, __ATOMIC_RELAXED);
             }
             __atomic_store_n(&cpu->timer_due, next_due, __ATOMIC_RELAXED);
+            hv_qos_check(cpu);
         }
         int why = pending_chain ? 0 : kicked ? 1 : last_reason != HV_EXIT_BRANCH ? 2 : 5;
         if (hv_check_interrupts(cpu)) {

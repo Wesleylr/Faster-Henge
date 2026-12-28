@@ -461,6 +461,7 @@ void hv_vm_cpu_qos(void) {
     else if (q && !strcmp(q, "init")) c = QOS_CLASS_USER_INITIATED;
     else if (q && !strcmp(q, "default")) c = QOS_CLASS_DEFAULT;
     if (c != QOS_CLASS_DEFAULT) pthread_set_qos_class_self_np(c, 0);
+    hv_qos_base = c;
 }
 
 /* CPUs 1 and up: run whenever PSCI CPU_ON starts them; the machine stops with CPU 0. */
@@ -735,11 +736,13 @@ static void rctrl_hold(int *owner, int down) {
 }
 
 void hv_vm_key(uint16_t code, int down) {
+    hv_qos_input(&m);
     if (code == LINUX_KEY_RIGHTCTRL) rctrl_hold(&rctrl_user, down);
     else hv_xhci_key_linux(board.usb, code, down);
 }
 
 void hv_vm_key_hid(uint8_t usage, int down) {
+    hv_qos_input(&m);
     if (usage == HID_RIGHT_CONTROL) rctrl_hold(&rctrl_user, down);
     else hv_xhci_key(board.usb, usage, down);
 }
@@ -757,6 +760,7 @@ static void move_now(void *ctx) {
 }
 
 void hv_vm_mouse_move(int dx, int dy) {
+    hv_qos_pointer(&m);
     int64_t packed = (int64_t)((uint64_t)(uint32_t)dx << 32 | (uint32_t)dy);
     dispatch_async_f(pointer_queue(), (void *)(intptr_t)packed, move_now);
 }
@@ -801,6 +805,7 @@ static void button_now(void *ctx) {
 }
 
 void hv_vm_mouse_button(int button, int down) {
+    hv_qos_input(&m);
     if (button < 0 || button > 2) return;
     dispatch_async_f(pointer_queue(), (void *)(intptr_t)(button << 1 | !!down), button_now);
 }
@@ -826,10 +831,11 @@ static void wheel_async(uint16_t axis, int amount) {
     int64_t packed = (int64_t)((uint64_t)(uint32_t)amount << 32 | axis);
     dispatch_async_f(pointer_queue(), (void *)(intptr_t)packed, wheel_now);
 }
-void hv_vm_mouse_wheel(int dy) { wheel_async(HV_REL_WHEEL, dy); }
-void hv_vm_mouse_hwheel(int dx) { wheel_async(HV_REL_HWHEEL, dx); }
+void hv_vm_mouse_wheel(int dy) { hv_qos_input(&m); wheel_async(HV_REL_WHEEL, dy); }
+void hv_vm_mouse_hwheel(int dx) { hv_qos_input(&m); wheel_async(HV_REL_HWHEEL, dx); }
 
 void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms) {
+    hv_qos_input(&m);
     if (x < 0) x = 0;
     if (x > HV_TP_SENSOR_X) x = HV_TP_SENSOR_X;
     if (y < 0) y = 0;
@@ -839,7 +845,7 @@ void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms) {
 
 void hv_vm_touch_frame(uint32_t ts_ms) { hv_xhci_touch_frame(board.usb, ts_ms); }
 
-void hv_vm_touch_button(int down) { hv_xhci_touch_button(board.usb, down); }
+void hv_vm_touch_button(int down) { hv_qos_input(&m); hv_xhci_touch_button(board.usb, down); }
 
 int hv_vm_pointer(int *x, int *y) {
     HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);

@@ -4,7 +4,9 @@
 #include "disk.h"
 
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -57,6 +59,53 @@ int hv_disk_read(HvDisk *d, uint64_t off, void *buf, uint64_t len) {
         len -= (uint64_t)n;
     }
     return 0;
+}
+
+/* One or more guest segments as one preadv/pwritev, advancing the iovec on partial
+   transfers and splitting at DISK_IO_CHUNK for the 128 MB cap. */
+static uint64_t disk_transferv(HvDisk *d, uint64_t off, struct iovec *vec, int count, int write_op) {
+    if (off > d->size || (write_op && d->readonly)) return 0;
+    int fd = write_op && d->wfd >= 0 ? d->wfd : d->fd;
+    uint64_t remaining = d->size - off, done = 0;
+    for (int i = 0; i < count; i++) {
+        if (vec[i].iov_len > remaining) return 0;
+        remaining -= vec[i].iov_len;
+    }
+    while (count > 0) {
+        if (!vec->iov_len) { vec++; count--; continue; }
+        size_t bytes = vec->iov_len < DISK_IO_CHUNK ? vec->iov_len : DISK_IO_CHUNK;
+        int nvec = 1;
+        while (nvec < count && nvec < IOV_MAX && bytes < DISK_IO_CHUNK && vec[nvec].iov_len <= DISK_IO_CHUNK - bytes)
+            bytes += vec[nvec++].iov_len;
+        off_t at = (off_t)(d->offset + off + done);
+        ssize_t n;
+        if (write_op)
+            n = nvec == 1 ? pwrite(fd, vec->iov_base, bytes, at) : pwritev(fd, vec, nvec, at);
+        else
+            n = nvec == 1 ? pread(fd, vec->iov_base, bytes, at) : preadv(fd, vec, nvec, at);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += (size_t)n;
+        size_t moved = (size_t)n;
+        while (count && vec->iov_len <= moved) {
+            moved -= vec->iov_len;
+            vec++;
+            count--;
+        }
+        if (moved) {
+            vec->iov_base = (uint8_t *)vec->iov_base + moved;
+            vec->iov_len -= moved;
+        }
+    }
+    return done;
+}
+
+uint64_t hv_disk_readv(HvDisk *d, uint64_t off, struct iovec *vec, int count) {
+    return disk_transferv(d, off, vec, count, 0);
+}
+
+uint64_t hv_disk_writev(HvDisk *d, uint64_t off, struct iovec *vec, int count) {
+    return disk_transferv(d, off, vec, count, 1);
 }
 
 int hv_disk_write(HvDisk *d, uint64_t off, const void *buf, uint64_t len) {

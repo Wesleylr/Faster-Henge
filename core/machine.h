@@ -230,6 +230,7 @@ typedef struct HvPerCpu {
     uint64_t ijc_va[8];          /* the block VA ijc fill k (ijc_seq 2k -> 2k+1) checks, at [k % 8] */
     uint32_t thread;             /* its host thread (mach_port_t), for --stats: is a CPU waited for running at all */
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
+    int qos_have;                /* HV_QOS_FAST or HV_QOS_SLOW: class this CPU thread last asked for */
     HvTlbStash stash[HV_STASHES];
     uint64_t stash_clock;
 #define HV_SHARED_TLB_SLOTS 2
@@ -270,6 +271,24 @@ typedef struct HvPerCpu {
     uint64_t shared_code_chunks[2]; /* 128 bits: chunks in [0x180000000, 0x280000000) known to hold executable code */
     const uint8_t *vtimer_level; /* points to gic->cpu[c].level[HV_PPI_VTIMER] for lock-free CNTV_TVAL fast path */
 } HvPerCpu;
+
+/* Adaptive host QoS: with input idle and the guest lightly loaded, the CPU threads can
+   ask for a class the host keeps on efficiency cores; input or enough busy host CPU
+   threads brings them back. Off unless HV_EFFICIENCY=background|utility. */
+enum { HV_QOS_FAST, HV_QOS_SLOW, HV_QOS_POINTER };
+typedef struct HvQos {
+    int on, slow;
+    uint64_t hold, period, settle;
+    double up, down;
+    uint64_t input_at, grace, grace_until;
+    uint64_t eval_at, last_eval, low_since;
+    uint64_t cpu_ns[8];
+    double busy;
+    int want, apply, why;
+    uint64_t ticks[4], switches;
+    int pointer_class;
+    uint64_t pointer_at;
+} HvQos;
 
 enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
 #define HV_REQ_TLB_ALL 1u        /* drop the whole TLB and branch cache */
@@ -379,6 +398,7 @@ typedef struct HvMachine {
        count (days of uptime) macOS 12 took the user as idle for that long and put itself to sleep while
        still starting up: its window server never drew. */
     uint64_t cntvoff;
+    HvQos qos;
 } HvMachine;
 
 static inline int hv_jit_metadata_compact_supported(const HvJitRegion *jit) {
@@ -520,6 +540,20 @@ void hv_machine_kick_all(HvMachine *m);
 void hv_machine_halt(HvMachine *m, enum HvHaltReason reason);
 /* Wake one CPU out of WFI (and make it leave its block). */
 void hv_cpu_wake(HvCpu *cpu);
+/* Adaptive host QoS (machine.c). */
+extern int hv_qos_base;
+uint64_t mach_absolute_time(void);
+void hv_qos_input(HvMachine *m);
+void hv_qos_pointer(HvMachine *m);
+void hv_qos_follow(HvCpu *cpu, uint64_t now);
+static inline void hv_qos_check(HvCpu *cpu) {
+    HvMachine *m = cpu->m;
+    if (!m->qos.on || !cpu->pc_state) return;
+    uint64_t now = mach_absolute_time();
+    if (now >= __atomic_load_n(&m->qos.eval_at, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&m->qos.apply, __ATOMIC_RELAXED) != cpu->pc_state->qos_have)
+        hv_qos_follow(cpu, now);
+}
 /* Make it leave its block at the next checked exit, without waking it from WFI. */
 void hv_cpu_kick(HvCpu *cpu);
 

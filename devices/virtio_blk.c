@@ -22,33 +22,62 @@
 #define S_IOERR 1
 #define S_UNSUPP 2
 
-/* Disk I/O straight between the file and the guest's buffers: the
-   segments of one direction, skipping `off` bytes of them, `len` bytes in all.
-   Returns 0, or -1 on a host error or a buffer outside guest RAM. */
-static int seg_io(HvVirtioBlk *b, const HvVirtqElem *e, int writable, uint32_t off, uint64_t disk_off, uint32_t len) {
-    for (int s = 0; s < e->nseg && len; s++) {
+/* Each descriptor is a separate guest buffer, but their disk offsets are consecutive: one
+   preadv/pwritev per request instead of one syscall per segment. */
+static int seg_read(HvVirtioBlk *b, const HvVirtqElem *e, uint64_t disk_off, uint32_t len) {
+    struct iovec vec[HV_VIRTQ_MAX_SEGS];
+    int count = 0;
+    uint32_t left = len;
+    for (int s = 0; s < e->nseg && left; s++) {
         const HvVirtqSeg *g = &e->seg[s];
-        if (g->write != writable) continue;
+        if (!g->write || !g->len) continue;
+        uint32_t n = g->len < left ? g->len : left;
+        void *p = hv_phys_ptr(b->vio.m, g->addr, n);
+        if (!p) return -1;
+        vec[count++] = (struct iovec){p, n};
+        left -= n;
+    }
+    if (left) return -1;
+    uint64_t done = hv_disk_readv(b->disk, disk_off, vec, count);
+    /* Even a read ending in an error may have overwritten guest code. */
+    left = (uint32_t)done;
+    for (int s = 0; s < e->nseg && left; s++) {
+        const HvVirtqSeg *g = &e->seg[s];
+        if (!g->write || !g->len) continue;
+        uint32_t n = g->len < left ? g->len : left;
+        hv_dma_written(b->vio.m, g->addr, n);
+        left -= n;
+    }
+    return done == len ? 0 : -1;
+}
+
+static int seg_write(HvVirtioBlk *b, const HvVirtqElem *e, uint32_t off, uint64_t disk_off, uint32_t len) {
+    struct iovec vec[HV_VIRTQ_MAX_SEGS];
+    uint32_t left = len;
+    int count = 0;
+    for (int s = 0; s < e->nseg && left; s++) {
+        const HvVirtqSeg *g = &e->seg[s];
+        if (g->write) continue;
         if (off >= g->len) {
             off -= g->len;
             continue;
         }
         uint32_t n = g->len - off;
-        if (n > len) n = len;
+        if (n > left) n = left;
+        if (g->addr > UINT64_MAX - off) return -1;
         void *p = hv_phys_ptr(b->vio.m, g->addr + off, n);
         if (!p) return -1;
-        int r = writable ? hv_disk_read(b->disk, disk_off, p, n) : hv_disk_write(b->disk, disk_off, p, n);
-        if (writable && r == 0) hv_dma_written(b->vio.m, g->addr + off, n);
-        if (r != 0) return -1;
-        disk_off += n;
-        len -= n;
+        vec[count++] = (struct iovec){p, n};
+        left -= n;
         off = 0;
     }
-    return len ? -1 : 0;
+    if (left) return -1;
+    if (count == 1) return hv_disk_write(b->disk, disk_off, vec[0].iov_base, len);
+    return hv_disk_writev(b->disk, disk_off, vec, count) == len ? 0 : -1;
 }
 
-static uint32_t readable(const HvVirtqElem *e) {
-    uint32_t n = 0;
+static uint64_t readable(const HvVirtqElem *e) {
+    uint64_t n = 0;
     for (int s = 0; s < e->nseg; s++)
         if (!e->seg[s].write) n += e->seg[s].len;
     return n;
@@ -65,12 +94,13 @@ static int handle(HvVirtioBlk *b, HvVirtqElem *e, uint32_t *written) {
     uint8_t status = S_OK;
     switch (hdr.type) {
     case T_IN:
-        if (seg_io(b, e, 1, 0, hdr.sector * 512, data) != 0) status = S_IOERR;
+        if (hdr.sector > b->disk->size / 512 || seg_read(b, e, hdr.sector * 512, data) != 0) status = S_IOERR;
         else *written = data;
         break;
     case T_OUT: {
-        uint32_t rlen = readable(e);
-        if (rlen < sizeof hdr || seg_io(b, e, 0, sizeof hdr, hdr.sector * 512, rlen - (uint32_t)sizeof hdr) != 0)
+        uint64_t rlen = readable(e);
+        if (rlen < sizeof hdr || rlen - sizeof hdr > UINT32_MAX || hdr.sector > b->disk->size / 512 ||
+            seg_write(b, e, sizeof hdr, hdr.sector * 512, (uint32_t)(rlen - sizeof hdr)) != 0)
             status = S_IOERR;
         break;
     }

@@ -58,6 +58,10 @@ typedef struct {
        access in a page's last HV_TLB_ADJ bytes) and go back if it passes. */
     uint8_t recheck, addr, t, u, bytes;
     uint32_t tag_off;
+    /* Loads and stores whose base is guest x6/x7/x15 already live in its own
+       host register: register + 1 to load from the HvCpu on the cold retry path. */
+    uint8_t reload;
+    uint32_t reload_slot;
     uint64_t site;      /* guest PC of the instruction that branches out of line */
     uint32_t retry;     /* loads and stores: where their translation starts, to run again after a refill */
     uint32_t rflags;    /* hv_tlb_refill's flags for it (0: no refill, straight to the helper) */
@@ -121,6 +125,8 @@ typedef struct {
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
     int inline_slot;                    /* runtime inline fast path: index for HV_HLE_RT_STATS */
     int u_live, u_prev;                 /* slot + 1 when x15 holds that group's addend after the last instruction */
+    uint32_t copy_live;                  /* guest x6, x7 or x15 still in its own host register after copied instructions */
+    uint32_t mem_live;                   /* copy_live as the load or store being translated found it */
     int overflow;
 } Emit;
 
@@ -662,7 +668,12 @@ static void translate_copy(Emit *e, uint32_t insn) {
         int read = 0;
         for (int f = 0; f < 4; f++)
             if (stolen[f] == guest_of[k] && (f || rd_read)) read = 1;
-        if (read) put(e, LDR_X(scratch_of[k], 28, slot_of(guest_of[k])));
+        uint32_t bit = 1u << scratch_of[k];
+        int own = scratch_of[k] == guest_of[k];
+        if (read && !(own && (e->copy_live & bit))) put(e, LDR_X(scratch_of[k], 28, slot_of(guest_of[k])));
+        /* A stand-in for x18 or x28 may borrow one of these same scratch registers. */
+        if (own) e->copy_live |= bit;
+        else e->copy_live &= ~bit;
     }
     uint32_t out = insn;
     for (int f = 0; f < 4; f++) {
@@ -1010,7 +1021,7 @@ static void inl_guest_addr(Emit *e, InlineBails *b, int va_reg, int write, unsig
     put_l1_slot(e, 7, va_reg, 0, write);
     put(e, LDP_X(7, 15, 7, 0));
     put(e, SUB_X(7, va_reg, 7));
-    if (bytes > HV_TLB_ADJ + 1) put_add_imm(e, 7, 7, (int64_t)bytes - 1 - HV_TLB_ADJ);
+    put_add_imm(e, 7, 7, (int64_t)bytes - 1 - HV_TLB_ADJ); /* exact end, even in a page's last bytes */
     put(e, UBFM_X(7, 7, HV_TLB_PAGE_BITS, 63));
     inl_bail_if_nonzero(e, b, 7);
     put(e, ADD_LSL(15, va_reg, 15, 0));
@@ -1883,7 +1894,16 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
     patch_branch(&e->w[to_done], (int64_t)e->n - to_done);
 }
 
+/* HV_LIVE_BASE=0: load every x6/x7/x15 base from the HvCpu as before (A/B). */
+static int getenv_live_off(void) {
+    static int off = -1;
+    if (off < 0) off = getenv("HV_LIVE_BASE") && !atoi(getenv("HV_LIVE_BASE"));
+    return off;
+}
+
 static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
+    uint32_t mem_live = e->mem_live;
+    e->mem_live = 0; /* consumed: translate_excl's own accesses come after it has used x6 and x15 */
     HvMemOp op;
     if (hv_mem_decode(insn, &op) != 0) {
         put_helper(e, pc, insn, HV_OP_UNDEF);
@@ -1923,18 +1943,29 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     if (!hv_knob[HV_K_TEST3]) used &= ~(1u << 6 | 1u << 7 | 1u << 15);
     uint8_t s[3];
     for (int i = 0; i < 3; i++) s[i] = pick(&used);
-    int A = s[0], T = s[1], U = s[2];
-    uint32_t retry = e->n; /* a refilled TLB miss runs the access again from here */
-    spill(e, s, 3);
-
-    /* Grouped (see Group): plan_groups only puts plain single and pair accesses
-       with an immediate offset on SP or an ordinary register here. */
     int role = 0;
     Group *grp = NULL;
     if (!e->nogroup && e->cur_i < HV_MAX_BLOCK_INSNS && e->gid[e->cur_i] >= 0 && e->grp[e->gid[e->cur_i]].live) {
         role = e->grole[e->cur_i];
         grp = &e->grp[e->gid[e->cur_i]];
     }
+    /* A base of x6, x7 or x15 that copied instructions just before left in its own host register:
+       that register is A, with no load from the HvCpu; the cold retry loads it back (emit_ool).
+       Grouped accesses keep c->gaddend in A and are not live-base candidates. */
+    int live_base = !role && !literal && op.rn != 31 && is_free(op.rn) && (mem_live & (1u << op.rn)) &&
+                    is_free(s[0]) && is_free(s[1]) && is_free(s[2]) && !hv_knob[HV_K_TEST3] && !getenv_live_off();
+    if (live_base) {
+        uint8_t p[3] = {s[0], s[1], s[2]};
+        int o = 1;
+        s[0] = (uint8_t)op.rn;
+        for (int i = 0; i < 3; i++) if (p[i] != op.rn) s[o++] = p[i];
+    }
+    int A = s[0], T = s[1], U = s[2];
+    uint32_t retry = e->n; /* a refilled TLB miss runs the access again from here */
+    spill(e, s, 3);
+
+    /* Grouped (see Group): plan_groups only puts plain single and pair accesses
+       with an immediate offset on SP or an ordinary register here. */
     int g_el = op.unpriv || !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
     if (role == 1) {
         /* The whole range: A = base + lo, then the usual check for hi - lo bytes. */
@@ -1951,7 +1982,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put_l1_slot(e, T, ch, g_el, grp->store);
         put(e, LDP_X(T, U, T, 0)); /* T = tag, U = addend */
         put(e, SUB_X(T, ch, T));
-        if (len > HV_TLB_ADJ + 1) put_add_imm(e, T, T, len - 1 - HV_TLB_ADJ);
+        put_add_imm(e, T, T, len - 1 - HV_TLB_ADJ); /* exact end, like a single access */
         put(e, UBFM_X(T, T, HV_TLB_PAGE_BITS, 63));
         put(e, CBNZ_X(T));
         /* Group light refill: bit 9 set, exact span in o->insn (info->insn). On TLB miss,
@@ -1982,7 +2013,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put_lit(e, A, pc + op.imm);
     } else {
         if (base_stolen) {
-            put(e, sp_base ? ADD_SP_TO(A) : LDR_X(A, 28, slot_of(op.rn)));
+            if (!live_base || role) put(e, sp_base ? ADD_SP_TO(A) : LDR_X(A, 28, slot_of(op.rn)));
             base = A;
         }
         switch (op.mode) {
@@ -2020,7 +2051,10 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put(e, 0xd1000000u | HV_TLB_ADJ << 10 | T << 5 | T); /* sub T, T, #ADJ */
         put(e, 0x92400000u | 50u << 16 | (49u + k) << 10 | T << 5 | T);
     } else {
-        if (op.bytes > HV_TLB_ADJ + 1) put_add_imm(e, T, T, op.bytes - 1 - HV_TLB_ADJ);
+        /* The exact end: inpage + bytes - 1. For a small access the correction is
+           negative (put_add_imm subtracts), so a page-tail access passes here instead
+           of taking the conservative OOL exact-recheck path. */
+        put_add_imm(e, T, T, (int64_t)op.bytes - 1 - HV_TLB_ADJ);
         put(e, UBFM_X(T, T, HV_TLB_PAGE_BITS, 63));
     }
     put(e, CBNZ_X(T));
@@ -2033,11 +2067,10 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         ? (1u << 9) | (uint32_t)(op.align && op.bytes > 1 ? 1u << 10 : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3
         : 0;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
-                     /* Only narrower hot accesses need an exact recheck: cold group fallback copies are rare
-                        and the fast tag already checks all 16 bytes for 16-byte accesses. */
-                     .recheck = hv_knob[HV_K_RECHECK] && !e->in_cold && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ, .addr = (uint8_t)addr,
+                     .addr = (uint8_t)addr,
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
-                     .tag_off = (uint32_t)(el_idx * 2 + (op.store ? 1 : 0)), .retry = retry, .rflags = rflags});
+                     .tag_off = (uint32_t)(el_idx * 2 + (op.store ? 1 : 0)), .retry = retry, .rflags = rflags,
+                     .reload = (uint8_t)(live_base && !role ? A + 1 : 0), .reload_slot = slot_of(op.rn)});
     slow = e->nool - 1;
     }
     /* Single loads and stores take [addr, addend] directly; the rest want the host address in A. */
@@ -2777,6 +2810,8 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         return 0;
     }
     HvInsnKind kind = hv_classify(insn);
+    e->mem_live = e->copy_live;
+    if (kind != HV_INSN_COPY) e->copy_live = 0;
     if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) {
         put_helper(e, pc, insn, HV_OP_FPTRAP);
         return 1;
@@ -3048,10 +3083,11 @@ static void emit_ool(Emit *e) {
         int to_cold = o->in_cold;
         int refill = (o->kind == OOL_SLOW || o->kind == OOL_SYS || o->kind == OOL_GROUP) && o->rflags;
         uint32_t retry = o->retry;
-        if (refill && !e->flat && !to_cold) { /* the refill's way back counts words, so a word near it to go on from */
+        if (refill && ((!e->flat && !to_cold) || o->reload)) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
+            if (o->reload) put(e, LDR_X(o->reload - 1, 28, o->reload_slot)); /* the base the hot part did not load */
             put(e, B_OP);
-            plink(e, retry, 1, o->retry, 0);
+            plink(e, e->n - 1, 1, o->retry, 0);
         }
         uint32_t site_at = to_cold ? (link_here(e, o->at, 1), o->at) : link_site(e, o->at);
         uint32_t recheck_delta = (o->at + 1) - o->retry;
@@ -3237,6 +3273,7 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
         if (!g->live || g->first >= ntrans) continue;
         uint32_t end = g->end < ntrans ? g->end : ntrans - 1;
         g->copy_at = e->n;
+        e->copy_live = 0; /* entered from the group's check out of line: x6, x7 and x15 hold nothing of the guest's */
         for (uint32_t i = g->first; i <= end; i++) {
             if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->ntrel + 64 > MAX_RELS)
                 return -1;
@@ -3293,6 +3330,8 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->m = m;
     e->nogroup = nogroup;
     e->u_live = e->u_prev = 0;
+    e->copy_live = 0;
+    e->mem_live = 0;
     e->ngrp = 0;
 
     /* No prologue: hv_enter, chained exits and the indirect-branch cache all

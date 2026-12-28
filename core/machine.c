@@ -2,6 +2,8 @@
 
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/thread_info.h>
+#include <pthread/qos.h>
 #include <sched.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -9,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <TargetConditionals.h>
 
 #include "hle.h"
 #include "mmu.h"
@@ -112,9 +115,112 @@ static uint64_t ms_to_ticks(uint64_t ms) {
     return (uint64_t)((__uint128_t)ms * 1000000ull * stall_tb.denom / stall_tb.numer);
 }
 
+int hv_qos_base = QOS_CLASS_DEFAULT;
+
+/* Efficiency cores: HV_EFFICIENCY=background|utility, off by default. */
+static void qos_init(HvMachine *m) {
+    HvQos *q = &m->qos;
+    memset(q, 0, sizeof *q);
+    const char *e = getenv("HV_EFFICIENCY");
+    q->on = 1;
+    if (e && !strcmp(e, "background")) q->slow = QOS_CLASS_BACKGROUND;
+    else if (e && !strcmp(e, "utility")) q->slow = QOS_CLASS_UTILITY;
+    else q->on = 0;
+    const char *v;
+    q->hold = (uint64_t)((v = getenv("HV_EFFICIENCY_HOLD_MS")) ? atoi(v) : 3000) * 24000;
+    q->settle = (uint64_t)((v = getenv("HV_EFFICIENCY_SETTLE_MS")) ? atoi(v) : 2000) * 24000;
+    q->period = 100ull * 24000;
+    q->up = (v = getenv("HV_EFFICIENCY_UP")) ? atof(v) : 1.0;
+    q->down = (v = getenv("HV_EFFICIENCY_DOWN")) ? atof(v) : 0.6;
+    q->grace = (uint64_t)((v = getenv("HV_EFFICIENCY_GRACE_S")) ? atoi(v) : 90) * 24000000ull;
+    v = getenv("HV_EFFICIENCY_POINTER");
+#if TARGET_OS_IPHONE
+    if (!v) v = "default";
+#endif
+    if (v && !strcmp(v, "default")) q->pointer_class = QOS_CLASS_DEFAULT;
+    else if (v && !strcmp(v, "utility")) q->pointer_class = QOS_CLASS_UTILITY;
+    q->want = q->apply = HV_QOS_FAST;
+}
+
+static int hv_qos_decide(HvQos *q, uint64_t now, double busy, int input) {
+    if (now < q->grace_until) input = 1;
+    if (busy >= q->down) q->low_since = 0;
+    else if (!q->low_since) q->low_since = now;
+    if (q->want == HV_QOS_SLOW) {
+        if (input || busy >= q->up) q->want = HV_QOS_FAST;
+    } else if (!input && q->low_since && now - q->low_since >= q->settle) {
+        q->want = HV_QOS_SLOW;
+    }
+    if (q->want == HV_QOS_FAST) q->why = input ? 0 : 1;
+    return q->want;
+}
+
+void hv_qos_input(HvMachine *m) {
+    if (!m || !m->qos.on) return;
+    __atomic_store_n(&m->qos.input_at, mach_absolute_time(), __ATOMIC_RELAXED);
+    if (__atomic_load_n(&m->qos.want, __ATOMIC_RELAXED) != HV_QOS_FAST ||
+        __atomic_load_n(&m->qos.apply, __ATOMIC_RELAXED) != HV_QOS_FAST) {
+        m->qos.why = 0;
+        __atomic_store_n(&m->qos.want, HV_QOS_FAST, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->qos.apply, HV_QOS_FAST, __ATOMIC_RELAXED);
+    }
+}
+
+void hv_qos_pointer(HvMachine *m) {
+    if (!m || !m->qos.on) return;
+    if (!m->qos.pointer_class) { hv_qos_input(m); return; }
+    __atomic_store_n(&m->qos.pointer_at, mach_absolute_time(), __ATOMIC_RELAXED);
+    int slow = HV_QOS_SLOW;
+    __atomic_compare_exchange_n(&m->qos.apply, &slow, HV_QOS_POINTER, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+
+void hv_qos_follow(HvCpu *cpu, uint64_t now) {
+    HvMachine *m = cpu->m;
+    HvQos *q = &m->qos;
+    uint64_t due = __atomic_load_n(&q->eval_at, __ATOMIC_RELAXED);
+    if (now >= due && __atomic_compare_exchange_n(&q->eval_at, &due, now + q->period, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        uint64_t dt = q->last_eval ? now - q->last_eval : 0;
+        double busy_ns = 0;
+        for (int i = 0; i < m->ncpus && i < 8; i++) {
+            mach_port_t t = m->percpu[i].thread;
+            if (!t) continue;
+            thread_basic_info_data_t ti;
+            mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+            if (thread_info(t, THREAD_BASIC_INFO, (thread_info_t)&ti, &n) != KERN_SUCCESS) continue;
+            uint64_t ns = ((uint64_t)ti.user_time.seconds + (uint64_t)ti.system_time.seconds) * 1000000000ull +
+                          ((uint64_t)ti.user_time.microseconds + (uint64_t)ti.system_time.microseconds) * 1000ull;
+            if (q->cpu_ns[i] && ns >= q->cpu_ns[i]) busy_ns += (double)(ns - q->cpu_ns[i]);
+            q->cpu_ns[i] = ns;
+        }
+        if (!q->last_eval) q->grace_until = now + q->grace;
+        q->last_eval = now;
+        if (dt) {
+            double busy = busy_ns / ((double)dt * 125.0 / 3.0);
+            double a = (double)dt / (12000000.0 + (double)dt);
+            q->busy += (busy - q->busy) * a;
+            int input = now - __atomic_load_n(&q->input_at, __ATOMIC_RELAXED) < q->hold;
+            int pointer = q->pointer_class && now - __atomic_load_n(&q->pointer_at, __ATOMIC_RELAXED) < q->hold;
+            int before = q->apply, why = q->why;
+            q->ticks[before == HV_QOS_SLOW ? 2 : before == HV_QOS_POINTER ? 3 : why] += dt;
+            int want = hv_qos_decide(q, now, q->busy, input);
+            int apply = want == HV_QOS_SLOW && pointer ? HV_QOS_POINTER : want;
+            if (apply != before) q->switches++;
+            __atomic_store_n(&q->apply, apply, __ATOMIC_RELAXED);
+        }
+    }
+    int want = __atomic_load_n(&q->apply, __ATOMIC_RELAXED);
+    if (want != cpu->pc_state->qos_have) {
+        qos_class_t cls = want == HV_QOS_SLOW ? (qos_class_t)q->slow :
+                          want == HV_QOS_POINTER ? (qos_class_t)q->pointer_class : (qos_class_t)hv_qos_base;
+        pthread_set_qos_class_self_np(cls, 0);
+        cpu->pc_state->qos_have = want;
+    }
+}
+
 static int init_rest(HvMachine *m) {
     m->instance_id = __atomic_add_fetch(&next_instance_id, 1, __ATOMIC_RELAXED);
     stall_time_init();
+    qos_init(m);
     pthread_mutex_init(&m->big_mu, NULL);
     pthread_cond_init(&m->big_cv, NULL);
     pthread_mutexattr_t ra;

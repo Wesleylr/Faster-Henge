@@ -136,6 +136,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     /* A heap's or a private texture's copy in guest memory, and which side has the newest bytes. */
     id<MTLBuffer> guest_copy;
     BOOL host_valid, guest_stale;
+    uint64_t write_gen; /* IOSurface: latest GPU write generation, protects readback from stale copies */
     /* What this one is made from, kept for as long as it lives. */
     HvObject *parent;
     /* A multi-plane surface's key in the replay's planar table, while it counts as one of its users. */
@@ -263,6 +264,7 @@ typedef struct {
     HvCbStats cs;
     uint32_t channel, stamp;
     BOOL complete, signalEvent, fenceOnly;
+    NSArray *surface_readback; /* IOSurface surfaces to copy back after this CB completes */
     uint64_t submitSeq;
     uint64_t enqueued_ns;
     void (^onDone)(void);
@@ -1940,8 +1942,49 @@ static uint64_t plane_bytes(HvObject *s, uint32_t i) {
 
 /* Guest pixels into its IOSurface, when they changed. Optionally says how much went into
    hashing and how much into the copy, for pvg-newSurface's breakdown. */
+static os_unfair_lock iosurface_sync_lock = OS_UNFAIR_LOCK_INIT;
+
+/* Host IOSurface pixels back into guest memory after GPU rendering completes. */
+static void readback_iosurface(HvObject *s, uint64_t gen) {
+    if (!s || !s->iosurface || !s->mapped) return;
+    os_unfair_lock_lock(&iosurface_sync_lock);
+    if (s->write_gen != gen) { /* a newer GPU write superseded this readback */
+        os_unfair_lock_unlock(&iosurface_sync_lock);
+        return;
+    }
+    uint8_t *to = s->mapped + s->first;
+    BOOL by_plane = s->plane_count && IOSurfaceGetPlaneCount(s->iosurface) >= s->plane_count;
+    uint64_t *have = s->plane_state ? s->plane_state->hashes : s->plane_hash;
+    IOSurfaceLock(s->iosurface, kIOSurfaceLockReadOnly, NULL);
+    if (by_plane) {
+        for (uint32_t i = 0; i < s->plane_count && i < 4; i++) {
+            const uint8_t *src = IOSurfaceGetBaseAddressOfPlane(s->iosurface, i);
+            size_t src_row = IOSurfaceGetBytesPerRowOfPlane(s->iosurface, i);
+            size_t rows = MIN((size_t)s->plane_h[i], IOSurfaceGetHeightOfPlane(s->iosurface, i));
+            uint64_t dst_row = s->plane_row[i], dst_off = s->plane_from[i];
+            if (!src || !dst_row || dst_off > s->alloc || rows > (s->alloc - dst_off) / dst_row) continue;
+            size_t bytes = MIN((size_t)dst_row, src_row);
+            for (size_t y = 0; y < rows; y++)
+                memcpy(to + dst_off + y * dst_row, src + y * src_row, bytes);
+            have[i] = hv_pvg_hash_bytes(to + dst_off, plane_bytes(s, i));
+        }
+    } else {
+        const uint8_t *base = IOSurfaceGetBaseAddress(s->iosurface);
+        if (base) memcpy(to, base, MIN(s->alloc, IOSurfaceGetAllocSize(s->iosurface)));
+        s->content_hash = guest_hash(s);
+    }
+    IOSurfaceUnlock(s->iosurface, kIOSurfaceLockReadOnly, NULL);
+    if (s->write_gen == gen) s->guest_stale = NO;
+    os_unfair_lock_unlock(&iosurface_sync_lock);
+}
+
 static void sync_iosurface_timed(HvObject *s, double *hash_s, double *copy_s) {
     if (!s->iosurface) return;
+    os_unfair_lock_lock(&iosurface_sync_lock);
+    if (s->guest_stale) { /* the GPU has newer pixels; a later readback brings them back */
+        os_unfair_lock_unlock(&iosurface_sync_lock);
+        return;
+    }
     const uint8_t *from = s->mapped + s->first;
     BOOL by_plane = s->plane_count && IOSurfaceGetPlaneCount(s->iosurface) >= s->plane_count;
     uint64_t hashes[4] = {0};
@@ -1954,10 +1997,18 @@ static void sync_iosurface_timed(HvObject *s, double *hash_s, double *copy_s) {
             hashes[i] = hv_pvg_hash_bytes(from + s->plane_from[i], plane_bytes(s, i));
             if (hashes[i] != have[i]) changed |= 1u << i;
         }
-        if (!changed) { if (hash_s) *hash_s += now_seconds() - th0; return; }
+        if (!changed) {
+            if (hash_s) *hash_s += now_seconds() - th0;
+            os_unfair_lock_unlock(&iosurface_sync_lock);
+            return;
+        }
     } else {
         uint64_t hash = guest_hash(s);
-        if (hash == s->content_hash) { if (hash_s) *hash_s += now_seconds() - th0; return; }
+        if (hash == s->content_hash) {
+            if (hash_s) *hash_s += now_seconds() - th0;
+            os_unfair_lock_unlock(&iosurface_sync_lock);
+            return;
+        }
         s->content_hash = hash;
     }
     if (hash_s) *hash_s += now_seconds() - th0;
@@ -2006,6 +2057,7 @@ static void sync_iosurface_timed(HvObject *s, double *hash_s, double *copy_s) {
         memcpy(base, from, MIN(s->alloc, IOSurfaceGetAllocSize(s->iosurface)));
     }
     IOSurfaceUnlock(s->iosurface, 0, NULL);
+    os_unfair_lock_unlock(&iosurface_sync_lock);
     if (copy_s) *copy_s += now_seconds() - tc0;
     const char *dump = getenv("HV_PVG_SURFACE_DUMP");
     static int dumped;
@@ -2837,21 +2889,39 @@ static BOOL has_guest_pages(HvObject *o) {
     if (!objs) return;
     id<MTLCommandBuffer> cb = nil;
     id<MTLBlitCommandEncoder> blit = nil;
+    NSMutableArray *surface_readback = nil;
     for (uint32_t i = 0; i < count; i++) {
         HvObject *o = [objs objectForRef:a[2 + i]];
-        if (!o || !o->guest_backed || !o->host_valid) continue;
+        if (!o) continue;
+        HvObject *s = (o->surface && o->surface->iosurface) ? o->surface : (o->iosurface ? o : nil);
+        if (s) {
+            os_unfair_lock_lock(&iosurface_sync_lock);
+            BOOL dirty = s->guest_stale;
+            uint64_t gen = s->write_gen;
+            os_unfair_lock_unlock(&iosurface_sync_lock);
+            if (dirty) {
+                if (!surface_readback) surface_readback = [NSMutableArray new];
+                [surface_readback addObject:@[s, @(gen)]];
+            }
+        }
+        if (!o->guest_backed || !o->host_valid) continue;
         if (!cb) cb = [queue commandBuffer];
         [self page:o toGuest:YES task:task blit:&blit commandBuffer:cb];
         o->guest_stale = NO;
     }
     [blit endEncoding];
+    if (surface_readback && !cb) cb = [queue commandBuffer];
+    if (!cb && surface_readback) {
+        for (NSArray *pair in surface_readback) readback_iosurface(pair[0], [pair[1] unsignedLongLongValue]);
+        surface_readback = nil;
+    }
     if (cb) {
         HvStampGate *gate = [HvStampGate new];
         atomic_store(&gate->remaining, 1);
         HvCbStats cs = {0};
         cs.task = 0xfffffffeu; /* synchronize readback */
         pending_cb_stats = cs;
-        [self commit:cb channel:0 stamp:0 complete:NO gate:gate seq:0 signal:NO];
+        [self commit:cb channel:0 stamp:0 complete:NO gate:gate seq:0 signal:NO readback:surface_readback];
         synced++;
     }
     if (stall_ms > 0) {
@@ -3942,6 +4012,7 @@ typedef struct {
         uint32_t ch = it->channel, stamp = it->stamp;
         HvStampGate *gate = it->gate;
         HvCbStats cs = it->cs;
+        NSArray *surface_readback = it->surface_readback;
         if (it->signalEvent && it->submitSeq && gpu_event) [cb encodeSignalEvent:gpu_event value:it->submitSeq];
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
             int depth_now = atomic_fetch_sub(&self->inflight, 1) - 1;
@@ -3968,6 +4039,8 @@ typedef struct {
                                       cs.task, cs.nres, cs.nbuf, cs.draws, cs.computes, cs.blits, cs.passes,
                                       cs.rt_w, cs.rt_h, cs.new_surf, cs.compiled, cs.hit, cs.new_obj);
                 }
+                /* IOSurface pixels must be in guest memory before this command's stamp is returned. */
+                for (NSArray *pair in surface_readback) readback_iosurface(pair[0], [pair[1] unsignedLongLongValue]);
                 if (gate) [self gateDone:gate];
                 [self drainPendingCommits];
                 if (self->completions) dispatch_group_leave(self->completions);
@@ -4001,6 +4074,10 @@ typedef struct {
 /* Enqueue a prepared command buffer (or a swap fence when cb is nil). Ordering and stamp
    registration happen here, on the worker, so later gates cannot overtake earlier ones. */
 - (void)commit:(id<MTLCommandBuffer>)cb channel:(uint32_t)ch stamp:(uint32_t)stamp complete:(BOOL)complete gate:(HvStampGate *)gate seq:(uint64_t)submitSeq signal:(BOOL)signalEvent {
+    [self commit:cb channel:ch stamp:stamp complete:complete gate:gate seq:submitSeq signal:signalEvent readback:nil];
+}
+
+- (void)commit:(id<MTLCommandBuffer>)cb channel:(uint32_t)ch stamp:(uint32_t)stamp complete:(BOOL)complete gate:(HvStampGate *)gate seq:(uint64_t)submitSeq signal:(BOOL)signalEvent readback:(NSArray *)surfaceReadback {
     HvCbStats cs = pending_cb_stats;
     pending_cb_stats = (HvCbStats){0};
     static int sync = -1; /* HV_PVG_SYNC: wait after every logical submit (diagnostic only) */
@@ -4019,6 +4096,7 @@ typedef struct {
     item->stamp = stamp;
     item->complete = complete;
     item->signalEvent = signalEvent;
+    item->surface_readback = surfaceReadback;
     item->submitSeq = submitSeq;
     [self enqueueCommitItem:item];
     if (sync) [self waitForPendingCommits];
@@ -4146,7 +4224,14 @@ typedef struct {
                 fprintf(stderr, "pvgres task %u ref %u mapped flags %x\n", task, res[i * 2], res[i * 2 + 1]);
             }
         }
-        if (res[i * 2 + 1] & 1) o->guest_stale = NO, o->host_valid = NO; /* the guest wrote it */
+        if (res[i * 2 + 1] & 1) { /* the guest wrote it */
+            o->guest_stale = NO, o->host_valid = NO;
+            if (o->surface && o->surface->iosurface) {
+                os_unfair_lock_lock(&iosurface_sync_lock);
+                o->surface->guest_stale = NO;
+                os_unfair_lock_unlock(&iosurface_sync_lock);
+            }
+        }
         if (o->guest_backed && !o->host_valid) {
             if (!o->guest_stale) {
                 double tp0 = detail ? now_seconds() : 0;
@@ -4160,9 +4245,20 @@ typedef struct {
     [blit endEncoding];
     /* Bit 1: this exec writes it, so the guest's copy is out of date from here on. Never
        upload that over what the GPU drew: mostly zeros, which show as black boxes. */
+    NSMutableArray *surface_readback = nil;
     for (uint32_t i = 0; i < nres; i++)
         if (res[i * 2 + 1] & 2) { /* and what it is made from: a texture in a heap is the heap's bytes */
-            for (HvObject *o = [self object:res[i * 2] task:task]; o; o = o->parent) o->guest_stale = YES;
+            HvObject *o = [self object:res[i * 2] task:task];
+            HvObject *s = o ? ((o->surface && o->surface->iosurface) ? o->surface : (o->iosurface ? o : nil)) : nil;
+            if (s) {
+                os_unfair_lock_lock(&iosurface_sync_lock);
+                s->guest_stale = YES;
+                uint64_t gen = ++s->write_gen;
+                os_unfair_lock_unlock(&iosurface_sync_lock);
+                if (!surface_readback) surface_readback = [NSMutableArray new];
+                [surface_readback addObject:@[s, @(gen)]];
+            }
+            for (; o; o = o->parent) o->guest_stale = YES;
         }
     id e = nil; /* the open encoder */
     uint32_t etype = 0;
@@ -4254,7 +4350,19 @@ typedef struct {
         for (uint32_t i = 0; i < nres; i++) {
             if (!(res[i * 2 + 1] & 4)) continue;
             HvObject *o = [self object:res[i * 2] task:task];
-            if (!o || !o->guest_backed) continue;
+            if (!o) continue;
+            HvObject *s = (o->surface && o->surface->iosurface) ? o->surface : (o->iosurface ? o : nil);
+            if (s) {
+                os_unfair_lock_lock(&iosurface_sync_lock);
+                BOOL dirty = s->guest_stale;
+                uint64_t gen = s->write_gen;
+                os_unfair_lock_unlock(&iosurface_sync_lock);
+                if (dirty) {
+                    if (!surface_readback) surface_readback = [NSMutableArray new];
+                    [surface_readback addObject:@[s, @(gen)]];
+                }
+            }
+            if (!o->guest_backed) continue;
             [self page:o toGuest:YES task:task blit:&back commandBuffer:cb];
             o->guest_stale = NO;
         }
@@ -4289,7 +4397,7 @@ typedef struct {
         pending_cb_stats = cs;
     }
     double t1 = now_seconds();
-    [self commit:cb channel:ch stamp:stamp complete:YES gate:gate seq:submitSeq signal:NO];
+    [self commit:cb channel:ch stamp:stamp complete:YES gate:gate seq:submitSeq signal:NO readback:surface_readback];
     double t2 = now_seconds();
     encode_time += t1 - t_begin, gpu_wait_time += t2 - t1;
     if (stall_ms > 0) {
