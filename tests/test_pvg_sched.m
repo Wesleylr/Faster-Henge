@@ -248,6 +248,38 @@ int main(void) { @autoreleasepool {
     hv_pvg_lite_destroy(pg->lite);
     free(fake_machine);
 
+    /* 2c. Keyed pipelines: two objects asking for the same key share one compile job,
+          and a later object gets the ready state without touching the device again. */
+    HvSchedTestDevice *d3 = [HvSchedTestDevice new];
+    d3.unblock = dispatch_semaphore_create(0);
+    HvReplay *pc = schedReplay(d3);
+    pc->archive_lock = OS_UNFAIR_LOCK_INIT;
+    pc->cache_lock = OS_UNFAIR_LOCK_INIT;
+    pc->pipe_cache_on = YES;
+    pc->pipeline_cache_max = 16;
+    pc->pipeline_ready = [NSMutableDictionary new];
+    pc->pipeline_ready_order = [NSMutableArray new];
+    pc->pipeline_inflight = [NSMutableDictionary new];
+    pc->pipeline_prekeys = [NSMutableDictionary new];
+    NSData *key = [NSData dataWithBytes:"same-pipeline" length:13];
+    HvObject *o1 = [HvObject new], *o2 = [HvObject new];
+    [pc startPipeline:o1 tag:0xb descriptor:[MTLComputePipelineDescriptor new] key:key];
+    [pc startPipeline:o2 tag:0xb descriptor:[MTLComputePipelineDescriptor new] key:key];
+    for (int i = 0; i < 100 && !d3.calls; i++) usleep(1000);
+    assert(d3.calls == 1 && atomic_load(&pc->pipelines_queued) == 1);
+    assert(atomic_load(&o1->pipeline_state) == 1 && atomic_load(&o2->pipeline_state) == 1);
+    assert(atomic_load(&pc->pipes_join) == 1 && pc->pipeline_inflight.count == 1);
+    dispatch_semaphore_signal(d3.unblock);
+    assert(dispatch_semaphore_wait(o1->pipeline_gate, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+    assert(dispatch_semaphore_wait(o2->pipeline_gate, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+    assert(atomic_load(&o1->pipeline_state) == 2 && atomic_load(&o2->pipeline_state) == 2);
+    assert(o1->object != nil && o2->object == o1->object && d3.calls == 1);
+    dispatch_group_wait(pc->completions, DISPATCH_TIME_FOREVER);
+    HvObject *o3 = [HvObject new];
+    [pc startPipeline:o3 tag:0xb descriptor:[MTLComputePipelineDescriptor new] key:key];
+    assert(atomic_load(&o3->pipeline_state) == 2 && o3->object == o1->object);
+    assert(d3.calls == 1 && atomic_load(&pc->pipes_mem_hit) == 1);
+
     /* 3. With a real queue, the number of guest command buffers committed but unfinished
           never rises above inflight_limit. */
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
