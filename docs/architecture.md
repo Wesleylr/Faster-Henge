@@ -93,8 +93,12 @@ frame is still sampled after the drawing submitted before it. Stamps come back
 through one commit-ordered list so an async compile cannot be jumped over by a
 later completion. `HV_PVG_MAX_INFLIGHT` (default 6, 0 disables) bounds the
 guest command buffers in flight. `HV_STALL_MS` logs slow execs as a whole;
-`HV_PVG_DETAIL=1` adds the per-resource/per-command breakdown (the detailed
-timers cost a clock read per record, so they are off by default).
+the per-resource/per-command breakdown is on by default when `HV_STALL_MS` is
+set (`HV_PVG_DETAIL=0` turns it off). The presenter normally waits for the
+swap's shared-event value on the CPU rather than parking an event-wait command
+buffer on the GPU queue (`HV_PVG_PRESENT_CPUWAIT=0` restores the GPU wait).
+The guest command queue allows 256 outstanding command buffers so the commit
+FIFO plus in-flight limit cannot block the worker in `commandBuffer`.
 
 ## The trackpad
 
