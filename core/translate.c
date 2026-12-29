@@ -37,8 +37,9 @@
 _Static_assert(JIT_CHUNK_WORDS - 2 <= (1u << 18), "the out-of-line recheck's cbz must reach the hot part");
 
 enum { FIX_LDR, FIX_ADR };
-enum { TRAMP_HELPER, TRAMP_CHAIN, TRAMP_XJUMP, TRAMP_IJC, TRAMP_EXIT15, TRAMP_RET, TRAMP_MEM_SLOW, TRAMP_COUNT };
-#define TRAMP_WORDS 16 /* 6 x 2-word stubs + 1 x 4-word compact mem-slow stub at start of each 1 MB chunk */
+enum { TRAMP_HELPER, TRAMP_CHAIN, TRAMP_XJUMP, TRAMP_IJC, TRAMP_EXIT15, TRAMP_RET, TRAMP_MEM_SLOW, TRAMP_XJUMP_REL, TRAMP_CHAIN_REL, TRAMP_COUNT };
+#define TRAMP_WORDS 22 /* 6 x 2w stubs + 4w compact mem-slow + 6w chunk-relative slot_base chain/xjump stub */
+#define SLOT_BATCH 32768u
 
 typedef struct {
     uint32_t at, kind, idx;
@@ -131,10 +132,13 @@ typedef struct {
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
     int inline_slot;                    /* runtime inline fast path: index for HV_HLE_RT_STATS */
     int u_live, u_prev;                 /* slot + 1 when x15 holds that group's addend after the last instruction */
+    int a_live, a_prev;                 /* gid + 1 when x7 holds host(grp->base) after the last instruction */
     uint32_t copy_live;                  /* guest x6, x7 or x15 still in its own host register after copied instructions */
     uint32_t mem_live;                   /* copy_live as the load or store being translated found it */
     int overflow;
     int has_store;      /* the block has a guest store: its unchecked forward exits must check exit_req (SMC) */
+    uint32_t slot_base;
+    uint8_t has_slot_base, slot_base_used;
 } Emit;
 
 static __thread Emit E; /* each CPU translates on its own thread, outside the translation lock */
@@ -451,6 +455,40 @@ static int use_xjump(void) {
     return v;
 }
 
+static int use_group_copy(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("HV_GROUP_COPY") != NULL;
+    return v;
+}
+
+static __thread struct {
+    HvMachine *m;
+    uint64_t instance_id, gen;
+    uint32_t base, next, end;
+} tl_slot;
+
+static uint32_t slot_take(HvMachine *m) {
+    uint64_t gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
+    if (tl_slot.m != m || tl_slot.instance_id != m->instance_id || tl_slot.gen != gen || tl_slot.next >= tl_slot.end) {
+        uint32_t start = __atomic_load_n(&m->nslots, __ATOMIC_RELAXED);
+        while (start < m->max_slots) {
+            uint32_t take = m->max_slots - start;
+            if (take > SLOT_BATCH) take = SLOT_BATCH;
+            if (__atomic_compare_exchange_n(&m->nslots, &start, start + take, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                tl_slot.m = m;
+                tl_slot.instance_id = m->instance_id;
+                tl_slot.gen = gen;
+                tl_slot.base = start;
+                tl_slot.next = start;
+                tl_slot.end = start + take;
+                break;
+            }
+        }
+        if (start >= m->max_slots) return ~0u;
+    }
+    return tl_slot.next++;
+}
+
 static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     /* Forward branches usually skip the exit_req test (loops have a checked back edge). A block
        that stored to memory may have just invalidated a same-page target block, so it must test
@@ -462,8 +500,7 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     int same_page = (target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page;
     uint64_t xa = same_page ? 0 : cross_addend(e, target);
     if (same_page || xa) {
-        slot_index = __atomic_fetch_add(&e->m->nslots, 1, __ATOMIC_RELAXED); /* translations run in parallel */
-        if (slot_index >= e->m->max_slots) slot_index = ~0u; /* out of slots until the next flush: no chaining */
+        slot_index = slot_take(e->m); /* thread-local batch: contiguous for 2-word stubs, no per-branch atomic */
     }
     if (slot_index == ~0u) {
         /* Another page may be remapped under us, so look it up by VA instead of chaining. */
@@ -483,7 +520,7 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     }
     e->m->slot_xa[slot_index] = xa;
     e->m->slot_xpa[slot_index] = 0;
-    e->m->slot_info[slot_index] = (HvExitInfo){.flags = e->flags & 0x7fffffffu, .target = target};
+    e->m->slot_info[slot_index] = (HvExitInfo){.flags = e->flags & ~(HV_BLOCK_NOGROUP | 0x80000000u), .target = target};
     uint32_t to_exit = ~0u;
     if (check) {
         put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 15); /* ldr w15, [x28, #exit_req] */
@@ -512,7 +549,7 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     link_here(e, site_at, p0);
     if (e->nsite < MAX_OOL) {
         e->site[e->nsite].slot = slot_index;
-        e->site[e->nsite].flags = e->flags;
+        e->site[e->nsite].flags = e->flags & ~HV_BLOCK_NOGROUP;
         e->site[e->nsite].target = target;
         e->site[e->nsite].at = site_at;
         e->site[e->nsite].cold = (uint8_t)(p0 && !e->flat);
@@ -522,13 +559,31 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
         e->site_direct = !check && !xa;
     }
     if (check) link_here(e, to_exit, p0);
-    put_small(e, 7, slot_index);
-    put_tramp(e, B_OP, TRAMP_CHAIN);
+    if (!e->has_slot_base) {
+        e->has_slot_base = 1;
+        e->slot_base = tl_slot.base;
+    }
+    int rel_ok = ((uint32_t)(slot_index - e->slot_base) < 65536u && slot_index < (1u << 31));
+    if (rel_ok) {
+        uint32_t delta = slot_index - e->slot_base;
+        e->slot_base_used = 1;
+        put(e, 0x52800007u | (delta << 5)); /* movz w7, #delta */
+        put_tramp(e, B_OP, TRAMP_CHAIN_REL);
+    } else {
+        put_small(e, 7, slot_index);
+        put_tramp(e, B_OP, TRAMP_CHAIN);
+    }
     if (xa) {
         link_here(e, to_miss, p0);
         if (use_xjump()) {
-            put_small(e, 7, slot_index | (1u << 31)); /* bit 31: IJC lookup via slot_info in hv_chain_thunk */
-            put_tramp(e, B_OP, TRAMP_CHAIN);
+            if (rel_ok) {
+                uint32_t delta = slot_index - e->slot_base;
+                put(e, 0x52800007u | (delta << 5)); /* movz w7, #delta */
+                put_tramp(e, B_OP, TRAMP_XJUMP_REL);
+            } else {
+                put_small(e, 7, slot_index | (1u << 31)); /* bit 31: IJC lookup via slot_info in hv_chain_thunk */
+                put_tramp(e, B_OP, TRAMP_CHAIN);
+            }
         } else {
             put_lit(e, 15, target);
             put_ijc_jump(e, 0);
@@ -648,6 +703,8 @@ static void translate_copy(Emit *e, uint32_t insn) {
     uint32_t fields = hv_gpr_fields(insn);
     if (!fields) {
         put(e, insn);
+        e->u_live = e->u_prev;
+        e->a_live = e->a_prev;
         return;
     }
     int stolen[4] = {-1, -1, -1, -1}; /* per field: the guest register to rename, or -1 */
@@ -664,6 +721,8 @@ static void translate_copy(Emit *e, uint32_t insn) {
     }
     if (!any) {
         put(e, insn);
+        e->u_live = e->u_prev;
+        e->a_live = e->a_prev;
         return;
     }
     /* One scratch per distinct stolen register; x6, x7 and x15 use their own host register. */
@@ -2190,6 +2249,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     /* Grouped (see Group): plan_groups only puts plain single and pair accesses
        with an immediate offset on SP or an ordinary register here. */
     int g_el = op.unpriv || !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
+    int have_a = 0;
     if (role == 1) {
         /* The whole range: A = base + lo, then the usual check for hi - lo bytes. */
         int64_t lo = grp->lo, len = grp->hi - grp->lo;
@@ -2212,13 +2272,17 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
            hv_tlb_refill fills TLB and retries the hot group check; only page crossings/faults
            fall into the compact emit_group_copies fallback. */
         uint32_t grflags = (len >= 1 && len <= 16384) ? ((1u << 9) | (grp->store ? 1u : 0u) | ((uint32_t)g_el << 1)) : 0u;
-        put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .insn = (uint32_t)len,
+        uint32_t ginsn = use_group_copy() ? (uint32_t)len : ((uint32_t)len | ((uint32_t)grp->first << 16));
+        put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .insn = ginsn,
                          .nrestore = 3, .restore = {A, T, U}, .addr = (uint8_t)ch, .retry = retry, .rflags = grflags});
         put(e, STR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
         put(e, ADD_LSL(A, ch, U, 0)); /* host address of base + lo */
     } else if (role == 2) {
-        if (!(e->u_prev == grp->slot + 1 && U == 15)) put(e, LDR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
-        put(e, op.rn == 31 ? ADD_EXT(A, 31, U, 3, 0) : ADD_LSL(A, op.rn, U, 0)); /* host address of the base */
+        have_a = (e->a_prev == e->gid[e->cur_i] + 1 && A == 7 && op.rn == grp->base && op.mode == HV_ADDR_OFFSET);
+        if (!have_a) {
+            if (!(e->u_prev == grp->slot + 1 && U == 15)) put(e, LDR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
+            put(e, op.rn == 31 ? ADD_EXT(A, 31, U, 3, 0) : ADD_LSL(A, op.rn, U, 0)); /* host address of the base */
+        }
     }
     /* Grouped: A + gimm is the host address (the access encodes gimm when it can). */
     int64_t gimm = role ? (op.mode == HV_ADDR_POST ? 0 : op.imm) - (role == 1 ? grp->lo : 0) : 0;
@@ -2299,6 +2363,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     /* Single loads and stores take [addr, addend] directly; the rest want the host address in A. */
     int reg_offset = op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA;
     if (!reg_offset && !role) put(e, ADD_LSL(A, addr, U, 0));
+    int a_clobbered = 0;
     if (role) {
         int64_t scale = 1ll << op.size;
         int fits = pair ? gimm % scale == 0 && gimm / scale >= -64 && gimm / scale < 64
@@ -2306,6 +2371,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         if (!fits) {
             put_add_imm(e, A, A, gimm);
             gimm = 0;
+            a_clobbered = 1;
         }
     }
 
@@ -2445,7 +2511,11 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     unspill(e, s, 3);
     if (slow != ~0u) e->ool[slow].join = e->n;
     /* Stand-ins for x18/x28 and writeback may have used U. */
-    if (role && U == 15 && !rt2_stolen && !(rt_stolen && rt == U) && op.mode == HV_ADDR_OFFSET) e->u_live = grp->slot + 1;
+    if (role && U == 15 && !rt2_stolen && !(rt_stolen && rt == U) && op.mode == HV_ADDR_OFFSET)
+        e->u_live = have_a ? e->u_prev : grp->slot + 1;
+    if (role && A == 7 && !a_clobbered && op.mode == HV_ADDR_OFFSET && (role == 2 || grp->lo == 0) &&
+        op.rn == grp->base && !(op.load && !op.vec && (op.rt == op.rn || (pair && op.rt2 == op.rn))))
+        e->a_live = e->gid[e->cur_i] + 1;
 }
 
 /* DC ZVA: zero the 64-byte block holding Xt, on the host's own copy when the
@@ -3056,6 +3126,8 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         translate_pac(e, insn);
         return 0;
     case HV_INSN_PREFETCH:
+        e->u_live = e->u_prev;
+        e->a_live = e->a_prev;
         return 0;
     case HV_INSN_LOAD_LITERAL:
     case HV_INSN_MEMORY:
@@ -3373,6 +3445,27 @@ static void emit_ool(Emit *e) {
             }
         }
         if (o->kind == OOL_GROUP) {
+            if (!use_group_copy()) {
+                uint64_t grp_pc = e->va + 4ull * e->grp[o->pc].first;
+                if (refill && e->n + 8 <= MAX_WORDS && (e->n + 8 - retry) < (1u << 13)) {
+                    /* Light TLB refill first; on page crossing/MMIO/fault enter.S exits straight
+                       to run_loop with HV_EXIT_GROUP_SLOW (no SIMD save/restore, no group copy). */
+                    if (o->addr != 7) put(e, MOV_X(7, o->addr));
+                    unspill(e, o->restore, o->nrestore);
+                    put_helper_refill(e, grp_pc, o->insn, 0x10u, o->rflags, retry);
+                } else {
+                    unspill(e, o->restore, o->nrestore);
+                    put(e, STP_X(0, 1, 28, 0));
+                    put_lit(e, 0, grp_pc);
+                    put(e, STR_X(0, 28, HV_CPU_PC));
+                    put(e, 0x52800000u | (HV_EXIT_GROUP_SLOW << 5) | 0u);
+                    put(e, 0xb9000000u | (HV_CPU_REASON / 4) << 10 | 28 << 5 | 0u);
+                    put(e, LDR_X(1, 28, HV_CPU_EXIT));
+                    put(e, BR_X(1));
+                }
+                if (stats_on) e->m->stats.ool_words[1] += e->n - ool0;
+                continue;
+            }
             if (refill && e->n + 8 <= MAX_WORDS && (e->n + 8 - retry) < (1u << 13)) {
                 /* Try light TLB refill first (98% of group misses); on success retry hot group
                    check; on page crossing/fault hv_helper_thunk returns here to run compact copy. */
@@ -3560,6 +3653,7 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
             e->cur_pc = va + 4ull * i;
             e->cur_i = i;
             e->u_prev = e->u_live = 0;
+            e->a_prev = e->a_live = 0;
             if (translate_one(e, code[i], va + 4ull * i)) return -1; /* cannot happen: groups hold no block ends */
         }
         put(e, B_OP);
@@ -3590,9 +3684,9 @@ static void emit_hle_helper_block(Emit *e, const uint32_t *code, uint64_t va, ui
 }
 
 int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
-    /* HV_GROUPS=1: group accesses (off by default: measured no faster, and the
-       plain copies make the code about 15% bigger, so the JIT region fills sooner). */
-    if (hv_knob[HV_K_GROUPS] && translate_emit(m, b, code, avail, 0) == 0) return 0;
+    /* HV_GROUPS=1: group accesses (now without emit_group_copies unless HV_GROUP_COPY=1). */
+    if (hv_knob[HV_K_GROUPS] && !(b->flags & HV_BLOCK_NOGROUP) && !hv_nogroup_marked(m, b->va) &&
+        translate_emit(m, b, code, avail, 0) == 0) return 0;
     return translate_emit(m, b, code, avail, 1);
 }
 
@@ -3611,10 +3705,14 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->m = m;
     e->nogroup = nogroup;
     e->u_live = e->u_prev = 0;
+    e->a_live = e->a_prev = 0;
     e->copy_live = 0;
     e->mem_live = 0;
     e->ngrp = 0;
     e->has_store = 0;
+    e->has_slot_base = 0;
+    e->slot_base_used = 0;
+    e->slot_base = 0;
     uint32_t smc_lo = 0, smc_hi = 0; /* bytes read before/after b->va that this translation depends on */
 
     /* No prologue: hv_enter, chained exits and the indirect-branch cache all
@@ -3626,7 +3724,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     uint16_t hle_after = 0, hle_exit = 0;
     uint16_t hle_back = 0;
     uint32_t page_off_words = (uint32_t)((b->va & ((1ull << HV_TLB_PAGE_BITS) - 1)) / 4u);
-    if (!(e->flags & HV_BLOCK_EL1) && !(e->flags & HV_BLOCK_FPOFF) && !e->slow_mem && !e->no_ijc &&
+    if (!(e->flags & HV_BLOCK_EL1) && !(e->flags & HV_BLOCK_FPOFF) && !(e->flags & HV_BLOCK_NOGROUP) && !e->slow_mem && !e->no_ijc &&
         !m->trace && m->log < 3 && hv_hle_enabled() &&
         hv_hle_match_ex(code, page_off_words, avail, &hle_id, &hle_after, &hle_exit, &hle_back)) {
         smc_lo = hle_back; /* the signature digest may cover bytes before the entry */
@@ -3679,13 +3777,14 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         uint64_t pc = b->va + 4ull * i;
         if (i > 0 && (pc == m->stop_pc || pc == m->stop_pc2)) break; /* so the dispatcher sees stop_pc at a block start */
         if (i > 0 && hv_classify(code[i - 1]) == HV_INSN_BRANCH &&
-            !(e->flags & HV_BLOCK_EL1) && !(e->flags & HV_BLOCK_FPOFF) && !e->slow_mem && !e->no_ijc &&
+            !(e->flags & HV_BLOCK_EL1) && !(e->flags & HV_BLOCK_FPOFF) && !(e->flags & HV_BLOCK_NOGROUP) && !e->slow_mem && !e->no_ijc &&
             !m->trace && m->log < 3 && hv_hle_enabled() &&
             hv_hle_match(code + i, page_off_words + i, avail - i, NULL, NULL, NULL))
             break; /* keep HLE function entries as block starts under HV_SUPERBLOCKS */
         e->cur_pc = pc;
         e->cur_i = i;
         e->u_prev = e->u_live, e->u_live = 0;
+        e->a_prev = e->a_live, e->a_live = 0;
         uint32_t n0 = e->n;
         ended = translate_one(e, code[i], pc);
         if (m->stats_interval) {
@@ -3717,7 +3816,7 @@ finish_block:
         }
     }
     uint32_t cold0 = e->n;
-    if (!e->nogroup && e->ngrp && emit_group_copies(e, code, b->va, i) != 0) return -1;
+    if (!e->nogroup && use_group_copy() && e->ngrp && emit_group_copies(e, code, b->va, i) != 0) return -1;
     uint32_t gcopy_words = e->n - cold0;
     emit_ool(e);
     if (m->stats_interval) {
@@ -3768,13 +3867,33 @@ static __thread struct {
     HvMachine *m;
     uint64_t instance_id, gen;
     uint32_t *tramp, *hot, *cold;
+    uint32_t *tramp_xrel, *tramp_crel;
+    uint32_t slot_base;
+    uint8_t slot_base_set;
     uint32_t va_idx;
 } chunk;
 
-static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_at, uint32_t **cold_at, uint32_t **tramp_at, uint32_t *va_idx_out) {
+static void write_rel_tramp(HvMachine *m, uint32_t *dst, uint32_t slot_base) {
+    /* Entry +0 (TRAMP_XJUMP_REL): set bit 31 (no carry since slot_base + delta < HV_MAX_SLOTS < 2^31).
+       Entry +1 (TRAMP_CHAIN_REL): add chunk slot_base and jump to hv_chain_thunk. */
+    uint32_t code[6] = {
+        0x320100e7u,                                      /* orr  w7, w7, #0x80000000 */
+        0x52800006u | ((slot_base & 0xffffu) << 5),       /* movz w6, #slot_base_lo16 */
+        0x72a00006u | (((slot_base >> 16) & 0xffffu) << 5), /* movk w6, #slot_base_hi16, lsl #16 */
+        0x0b0600e7u,                                      /* add  w7, w7, w6 */
+        LDR_X(15, 28, HV_CPU_CHAIN_THUNK),
+        BR_X(15),
+    };
+    hv_jit_write(&m->jit, dst, code, sizeof code);
+    hv_jit_finish(&m->jit, dst, 6);
+}
+
+static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, int need_base, uint32_t slot_base, uint32_t **hot_at, uint32_t **cold_at, uint32_t **tramp_at, uint32_t *va_idx_out) {
     uint64_t gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
+    size_t extra_tramp = (need_base && chunk.m == m && chunk.instance_id == m->instance_id && chunk.gen == gen &&
+                          chunk.hot && chunk.slot_base_set && chunk.slot_base != slot_base) ? 6u : 0u;
     if (chunk.m != m || chunk.instance_id != m->instance_id || chunk.gen != gen || !chunk.hot ||
-        (size_t)(chunk.cold - chunk.hot) < (size_t)hot + cold) {
+        (size_t)(chunk.cold - chunk.hot) < (size_t)hot + cold + extra_tramp) {
         size_t need = (size_t)hot + cold + TRAMP_WORDS;
         size_t want = JIT_CHUNK_WORDS;
         if (want > m->jit.capacity) want = m->jit.capacity;
@@ -3792,6 +3911,7 @@ static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_
             LDR_X(6, 28, HV_CPU_EXIT_X15),      BR_X(6),
             LDR_X(6, 28, HV_CPU_RET_MISS),      BR_X(6),
             LDR_X(15, 28, HV_CPU_HELPER_THUNK), 0x910011efu, BR_X(15), 0xd503201fu, /* add x15, x15, #4; br x15; nop */
+            0xd503201fu, 0xd503201fu, 0xd503201fu, 0xd503201fu, 0xd503201fu, 0xd503201fu, /* filled on first rel stub */
         };
         hv_jit_write(&m->jit, p, tramp, sizeof tramp);
         hv_jit_finish(&m->jit, p, TRAMP_WORDS);
@@ -3807,9 +3927,33 @@ static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_
                 __atomic_store_n(&m->cold_va[va_idx].end, end, __ATOMIC_RELEASE);
             }
         }
+        uint32_t *hot0 = p + TRAMP_WORDS;
+        uint32_t slab = (uint32_t)((size_t)(hot0 - m->jit.base) >> HV_JIT_SLAB_SHIFT);
+        if (slab < HV_JIT_MAX_SLABS && want >= need + HV_RELAY_WORDS &&
+            ((size_t)((hot0 + HV_RELAY_WORDS - 1) - m->jit.base) >> HV_JIT_SLAB_SHIFT) == slab &&
+            !__atomic_load_n(&m->demote_relay_base[slab], __ATOMIC_ACQUIRE)) {
+            uint32_t *expect = NULL;
+            if (__atomic_compare_exchange_n(&m->demote_relay_base[slab], &expect, hot0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                hot0 += HV_RELAY_WORDS;
+        }
         chunk.m = m, chunk.instance_id = m->instance_id, chunk.gen = gen;
-        chunk.tramp = p, chunk.hot = p + TRAMP_WORDS, chunk.cold = end;
+        chunk.tramp = p, chunk.hot = hot0, chunk.cold = end;
+        chunk.tramp_xrel = p + 16, chunk.tramp_crel = p + 17;
+        chunk.slot_base = 0, chunk.slot_base_set = 0;
         chunk.va_idx = va_idx;
+    }
+    if (need_base) {
+        if (!chunk.slot_base_set) {
+            write_rel_tramp(m, chunk.tramp + 16, slot_base);
+            chunk.slot_base = slot_base;
+            chunk.slot_base_set = 1;
+        } else if (chunk.slot_base != slot_base) {
+            chunk.cold -= 6;
+            write_rel_tramp(m, chunk.cold, slot_base);
+            chunk.tramp_xrel = chunk.cold;
+            chunk.tramp_crel = chunk.cold + 1;
+            chunk.slot_base = slot_base;
+        }
     }
     *hot_at = chunk.hot;
     chunk.hot += hot;
@@ -3824,16 +3968,21 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     Emit *e = &E;
     uint32_t pad = hv_knob[HV_K_TEST1] & ~1u; /* HV_K1: words of nothing after each block's hot part, to see what density is worth */
     uint32_t *dst, *cold, *tramp, va_idx;
-    if (chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold, &tramp, &va_idx) != 0) return -1;
+    if (chunk_take(m, e->nhot + pad, e->ncold, e->slot_base_used, e->slot_base, &dst, &cold, &tramp, &va_idx) != 0) return -1;
     for (uint32_t k = 0; k < e->nrel; k++) {
         uint32_t at = e->rel[k].at, target = e->rel[k].target;
         if (e->rel[k].from_cold) patch_branch(&e->cold[at], (dst + target) - (cold + at));
         else patch_branch(&e->hot[at], (cold + target) - (dst + at));
     }
+    static const uint8_t tramp_off[TRAMP_COUNT] = {0, 2, 4, 6, 8, 10, 12, 16, 17};
     for (uint32_t k = 0; k < e->ntrel; k++) {
         uint32_t at = e->trel[k].at;
         int is_cold = e->trel[k].cold;
-        patch_branch(&(is_cold ? e->cold : e->hot)[at], (tramp + (uint32_t)e->trel[k].kind * 2) - ((is_cold ? cold : dst) + at));
+        uint8_t kind = e->trel[k].kind;
+        uint32_t *tptr = kind == TRAMP_XJUMP_REL ? chunk.tramp_xrel :
+                         kind == TRAMP_CHAIN_REL ? chunk.tramp_crel :
+                         tramp + tramp_off[kind];
+        patch_branch(&(is_cold ? e->cold : e->hot)[at], tptr - ((is_cold ? cold : dst) + at));
     }
     for (uint32_t k = 0; k < e->nmfix; k++) {
         uint32_t *meta_dst = e->mfix[k].cold ? cold : dst;

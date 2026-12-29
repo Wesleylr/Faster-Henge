@@ -84,15 +84,28 @@ int main(void) {
     check("dma to code chunk: generation bumped", __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE), gen0 + 1);
     check("dma to code chunk: one flush", m.stats.flush_smc, flush0 + 1);
 
-    /* 4. A translation in flight (xlating) makes even a data-chunk write invalidate. */
+    /* 4. A translation in flight (xlating + xlate_page): a data-chunk write records its
+       chunk in xlate_wmask without dropping the whole page; a code-chunk write still drops. */
     run_fine();
     gen0 = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     flush0 = m.stats.flush_smc;
+    uint64_t key = (ram->pa + (pg << HV_TLB_PAGE_BITS)) | 1ull;
+    HvPerCpu *pcs = &m.percpu[0];
+    __atomic_store_n(&pcs->xlate_wmask, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&pcs->xlate_page, key, __ATOMIC_SEQ_CST);
     __atomic_store_n(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
     hv_phys_write(&m, pa + 0x3000, &word, 4);
+    uint64_t wmask = __atomic_exchange_n(&pcs->xlate_wmask, 0, __ATOMIC_SEQ_CST);
+    check("xlating data chunk: no page generation bump", __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE), gen0);
+    check("xlating data chunk: no page flush", m.stats.flush_smc, flush0);
+    check("xlating data chunk: recorded in xlate_wmask", (wmask & (1ull << (0x3000 >> 8))) != 0, 1);
+    hv_phys_write(&m, pa, &word, 4);
+    wmask = __atomic_exchange_n(&pcs->xlate_wmask, 0, __ATOMIC_SEQ_CST);
+    check("xlating code chunk: generation bumped", __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE), gen0 + 1);
+    check("xlating code chunk: one flush", m.stats.flush_smc, flush0 + 1);
+    check("xlating code chunk: recorded in xlate_wmask", (wmask & 1ull) != 0, 1);
+    __atomic_store_n(&pcs->xlate_page, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&ram->xlating[pg], 0, __ATOMIC_SEQ_CST);
-    check("xlating: generation bumped", __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE), gen0 + 1);
-    check("xlating: one flush", m.stats.flush_smc, flush0 + 1);
 
     /* 5. HV_SMC_FINE=0: the old page-granular behaviour (both stores invalidate). */
     hv_knob[HV_K_SMCFINE] = 0;

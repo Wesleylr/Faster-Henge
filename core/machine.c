@@ -871,13 +871,23 @@ static int smc_fine_on(HvRam *r) { return hv_knob[HV_K_SMCFINE] && r->smc_mask &
 /* Does a write to [lo, hi) of this page need its translations dropped? Coarse mode: any write to
    a code page does. Fine mode: only a chunk marked as holding translated code, or an in-flight
    translation of the page (its block's chunks are not known until translation ends). */
-static int smc_page_dirty(HvRam *r, uint64_t pg, uint64_t lo, uint64_t hi, int fine) {
+static int smc_page_dirty(HvMachine *m, HvRam *r, uint64_t pg, uint64_t lo, uint64_t hi, int fine) {
     if (!fine) return __atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE) != 0;
     if (!__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&r->xlating[pg], __ATOMIC_ACQUIRE) == 0) return 0;
-    uint64_t m = smc_chunk_mask(lo, hi);
-    return (__atomic_load_n(&r->smc_mask[pg], __ATOMIC_ACQUIRE) & m) != 0 ||
-           __atomic_load_n(&r->xlating[pg], __ATOMIC_ACQUIRE) != 0;
+    uint64_t wmask = smc_chunk_mask(lo, hi);
+    /* Notify any in-flight translator on this page BEFORE checking smc_mask (Dekker pair
+       with lookup(): translator ORs bmask into smc_mask before exchanging xlate_wmask).
+       Writes to untouched chunks no longer force a whole-page invalidation. */
+    if (__atomic_load_n(&r->xlating[pg], __ATOMIC_SEQ_CST) != 0) {
+        uint64_t key = (r->pa + (pg << HV_TLB_PAGE_BITS)) | 1ull;
+        for (int i = 0; i < m->ncpus; i++) {
+            HvCpu *c = m->cpus[i];
+            if (c && c->pc_state && __atomic_load_n(&c->pc_state->xlate_page, __ATOMIC_SEQ_CST) == key)
+                __atomic_fetch_or(&c->pc_state->xlate_wmask, wmask, __ATOMIC_SEQ_CST);
+        }
+    }
+    return (__atomic_load_n(&r->smc_mask[pg], __ATOMIC_SEQ_CST) & wmask) != 0;
 }
 
 static void smc_invalidate_range(HvMachine *m, HvRam *r, uint64_t off, uint64_t len) {
@@ -887,7 +897,7 @@ static void smc_invalidate_range(HvMachine *m, HvRam *r, uint64_t off, uint64_t 
     for (uint64_t pg = first; pg <= last; pg++) {
         uint64_t lo = pg == first ? (off & ((1ull << HV_TLB_PAGE_BITS) - 1)) : 0;
         uint64_t hi = pg == last ? (((off + len - 1) & ((1ull << HV_TLB_PAGE_BITS) - 1)) + 1) : (1ull << HV_TLB_PAGE_BITS);
-        if (!smc_page_dirty(r, pg, lo, hi, fine)) {
+        if (!smc_page_dirty(m, r, pg, lo, hi, fine)) {
             if (fine && __atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) {
                 uint64_t sk = m->stats.smc_fine_skips++;
                 if (m->stats_interval && (sk & 255) == 0) {

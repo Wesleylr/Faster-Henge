@@ -376,6 +376,9 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
         b->vtdec = hv_vtdec_create(m, b->pcie);
         if (b->vtdec) hv_vtdec_set_pvg(b->vtdec, b->pvg);
     }
+    /* HV_VIRTIO_RNG=1: optional virtio-rng entropy device (off by default to keep existing snapshots valid). */
+    if (getenv("HV_VIRTIO_RNG") && atoi(getenv("HV_VIRTIO_RNG")) != 0)
+        b->rng = hv_virtio_rng_create(m, b->pcie);
 
     m->tick = tick;
     m->timer_tick = timer_tick;
@@ -418,6 +421,7 @@ void hv_vmapple_destroy(HvVmapple *b) {
         free(b->vusb);
     }
     if (b->snd) { free(b->snd->ring); free(b->snd); }
+    free(b->rng);
     free(b->balloon);
     if (b->keyboard) { pthread_mutex_destroy(&b->keyboard->mu); free(b->keyboard); }
     if (b->mouse) { pthread_mutex_destroy(&b->mouse->mu); free(b->mouse); }

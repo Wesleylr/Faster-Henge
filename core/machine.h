@@ -73,8 +73,9 @@ typedef struct HvBlock {
 #define HV_BLOCK_FPOFF 2u        /* CPACR_EL1.FPEN traps FP/SIMD at this EL */
 #define HV_BLOCK_SPX   4u        /* EL1 with SPSel = 1 (SP_EL1 in use, SP_EL0 banked) */
 #define HV_BLOCK_PAN   8u        /* EL1 with PSTATE.PAN set (selects TLB table 2) */
+#define HV_BLOCK_NOGROUP 16u     /* fallback block without HV_GROUPS (outside IJC_TABLES mask) */
 
-_Static_assert((HV_BLOCK_EL1 | HV_BLOCK_FPOFF | HV_BLOCK_SPX | HV_BLOCK_PAN) <= UINT16_MAX, "HvBlock.flags width");
+_Static_assert((HV_BLOCK_EL1 | HV_BLOCK_FPOFF | HV_BLOCK_SPX | HV_BLOCK_PAN | HV_BLOCK_NOGROUP) <= UINT16_MAX, "HvBlock.flags width");
 
 #define HV_MAX_RAM 8
 #define HV_MAX_MMIO 48
@@ -89,7 +90,8 @@ _Static_assert(HV_MAX_SLOTS < (1u << 31), "slot_index bit 31 flags xjump in hv_c
 typedef struct HvStats {
     uint64_t blocks, translations, block_flushes;
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
-    uint64_t smc_fine_skips, smc_fine_hits, smc_xlate_races; /* HV_SMC_FINE: writes to a code page that missed the mask, hit it, translations discarded */
+    uint64_t flush_cause[6];                   /* jit_cap, max_blocks, emit_fail, place_fail, other_pending, emit_single */
+    uint64_t smc_fine_skips, smc_fine_hits, smc_xlate_races, smc_race_bails; /* HV_SMC_FINE: writes skipped, hits, races retried, retry-limit bails (no full flush) */
     struct { uint64_t pa_chunk, pc, mask, hits; uint8_t el; } smc_skip_at[8]; /* sampled top skipped code-page writes per stats interval */
     uint64_t chained, ijc_fills, ijc_resets;
     uint64_t xchained;
@@ -105,6 +107,10 @@ typedef struct HvStats {
     uint64_t ool_words[6];    /* cold code words: group_copy, ool_group, ool_slow, ool_exit, ool_sys/mrs/msr, inline_cold */
     uint64_t icold_words[4];  /* inline_cold split: branch_stub, ijc_miss, ret_miss, hoist */
     uint64_t ool_slow_nc[5];  /* non-compact ool_slow words: no_refill, addr_or_reload, delta_join, rflags_mismatch, other */
+    uint64_t group_slow_exits;/* OOL_GROUP fallbacks dispatched without emit_group_copies */
+    uint64_t group_slow_why[5]; /* cross_page, last_15B, walk_fault, tag_invalid, no_refill */
+    uint64_t group_demoted[3];  /* hot GROUP_SLOW blocks demoted: direct B-patched, relay B-patched (>128MB), hash-only */
+    struct { uint64_t pc, hits; uint16_t span; uint8_t why, el; } group_slow_at[8];
     uint64_t refills;
     uint64_t l1_l2_hits;      /* L1 Micro-TLB misses satisfied from L2 without a page-table walk */
     uint64_t ijc_light;       /* branch-cache misses resolved without the dispatcher (hv_ijc_resolve) */         /* TLB misses filled by the light path (hv_tlb_refill) */
@@ -284,6 +290,12 @@ typedef struct HvPerCpu {
     uint32_t shared_ijc_miss_streak;
     uint64_t shared_code_chunks[2]; /* 128 bits: chunks in [0x180000000, 0x280000000) known to hold executable code */
     const uint8_t *vtimer_level; /* points to gic->cpu[c].level[HV_PPI_VTIMER] for lock-free CNTV_TVAL fast path */
+    uint64_t xlate_page;         /* HV_SMC_FINE: (page_pa | 1) while translating this page, 0 otherwise */
+    uint64_t xlate_wmask;        /* HV_SMC_FINE: chunk mask of concurrent writes to xlate_page */
+    uint8_t xlate_retry;         /* set by lookup() on smc_race_bails so run_loop retries without HV_EXIT_UNSUPPORTED */
+    uint16_t gs_span;            /* last OOL_GROUP refill failure span */
+    uint8_t gs_why, gs_first;    /* last OOL_GROUP failure reason (0..4) and grp->first insn index */
+    struct { uint64_t va; uint32_t hits; } gs_seen[1024]; /* repeat detector for auto-demoting hot GROUP_SLOW blocks */
 } HvPerCpu;
 
 /* Adaptive host QoS: with input idle and the guest lightly loaded, the CPU threads can
@@ -430,7 +442,15 @@ typedef struct HvMachine {
        mach_absolute_time) starts near 0 as on a Mac or under Virtualization.framework. With the host's own
        count (days of uptime) macOS 12 took the user as idle for that long and put itself to sleep while
        still starting up: its window server never drew. */
+#define HV_JIT_SLAB_SHIFT 25u     /* 32M words = 128 MB per B-reachable slab */
+#define HV_JIT_MAX_SLABS  16u     /* up to 2 GB JIT */
+#define HV_RELAY_COUNT    8192u   /* 4-word far-jump relays reserved per 128 MB slab (128 KB each) */
+#define HV_RELAY_WORDS    (HV_RELAY_COUNT * 4u)
+#define HV_NOGROUP_SIZE   16384u
     uint64_t cntvoff;
+    uint64_t nogroup_va[HV_NOGROUP_SIZE]; /* auto-demoted block VAs (va | 1) translated without HV_GROUPS */
+    uint32_t *demote_relay_base[HV_JIT_MAX_SLABS];
+    uint32_t demote_relay_used[HV_JIT_MAX_SLABS];
     HvQos qos;
 } HvMachine;
 
@@ -498,6 +518,10 @@ static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint
     for (HvBlock *b = __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE); b; b = __atomic_load_n(&b->next, __ATOMIC_ACQUIRE))
         if (b->va == va && b->pa == pa && b->flags == flags && b->gen == gen) return b;
     return NULL;
+}
+
+static inline int hv_nogroup_marked(const HvMachine *m, uint64_t va) {
+    return __atomic_load_n(&m->nogroup_va[((va >> 2) ^ (va >> 14)) & (HV_NOGROUP_SIZE - 1u)], __ATOMIC_RELAXED) == (va | 1ull);
 }
 
 int hv_machine_init(HvMachine *m, size_t jit_bytes);

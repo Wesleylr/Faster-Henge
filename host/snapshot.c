@@ -847,6 +847,7 @@ static void save_devices(W *w, HvVmapple *b) {
     w_section(w, TAG('P', 'V', 'G', 'D'), db, db ? dn : 0);
     free(db);
     double tp2 = mono();
+    if (b->rng) save_virtio(w, TAG('V', 'R', 'N', 'G'), &b->rng->vio);
     fprintf(stderr, "hengevm: snapshot: devices detail: vtdec %.1f ms (%llu B), pvg_state %.1f ms (%zu B), pvg_display %.1f ms (%zu B)\n",
             (tv1 - tv0) * 1e3, (unsigned long long)vbytes, (tp1 - tp0) * 1e3, b->pvg ? pn : 0, (tp2 - tp1) * 1e3, dn);
 }
@@ -899,6 +900,7 @@ static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_le
     if (pvg_bad) return r->err = EINVAL, -1;
     /* The screen once RAM is back: its surfaces are described in guest memory. */
     if (r_section_any(r, TAG('P', 'V', 'G', 'D'), display, display_len, 8u << 20)) return -1;
+    if (b->rng && load_virtio(r, TAG('V', 'R', 'N', 'G'), &b->rng->vio)) return -1;
     return 0;
 }
 

@@ -235,6 +235,8 @@ Lhelper_normal:
     sub x15, x6, #1
     cbnz x15, Lhelper_slow
     ldr w15, [x30, #12]
+    and w6, w15, #0x0f              // OOL_GROUP (op & 0x0f == 0) never uses single-access recheck; preserves NZCV
+    cbz w6, Lhelper_slow
     ubfx w6, w15, #4, #4            // recheck_delta = (at + 1) - retry (0 unless thunk-recheck)
     cbz w6, Lhelper_slow
     ubfx x15, x15, #11, #6          // bytes - 1 (from rflags bits 8..3)
@@ -569,10 +571,22 @@ Lfast_ret_status:
     cbz x7, Lfast_ok
     sub x15, x7, #2               // status == 2: page-end/cross-page memop completed in place (preserves NZCV)
     cbz x15, Lfast_resume_here
-    // status == 1: OOL_GROUP (op & 0x0f == 0) resumes at x30 (B copy_at), else full helper.
+    // status == 1: OOL_GROUP (op & 0x0f == 0) resumes at x30 when op & 0x10 == 0
+    // (legacy HV_GROUP_COPY=1), or leaves straight to run_loop with HV_EXIT_GROUP_SLOW
+    // (no SIMD save/restore, no emit_group_copies bloat) when op & 0x10 != 0.
     ldr w15, [x6, #12]
     and w15, w15, #0x0f
     cbnz w15, 3f
+    ldr w15, [x6, #12]
+    tbz w15, #4, Lfast_resume_here  // preserves NZCV
+    stp x0, x1, [x28]
+    ldr x0, [x6, #0]
+    str x0, [x28, #CPU_PC]
+    mov w0, #10                   // HV_EXIT_GROUP_SLOW
+    str w0, [x28, #0x138]
+    ldr x30, [x28, #240]          // restore guest x30 before _hv_exit saves it back
+    ldr x1, [x28, #CPU_EXIT]
+    br x1
 Lfast_resume_here:
     mov x6, x30
     ldr x30, [x28, #240]

@@ -1606,11 +1606,20 @@ static int try_fast_page_end_mem(HvCpu *cpu, uint64_t va, uint32_t insn, int wri
     return 2;
 }
 
+static inline int group_refill_fail(HvCpu *cpu, const HvHelperInfo *info, uint32_t bytes, uint8_t why) {
+    if (cpu->pc_state) {
+        cpu->pc_state->gs_why = why;
+        cpu->pc_state->gs_span = (uint16_t)bytes;
+        cpu->pc_state->gs_first = (uint8_t)((info->insn >> 16) & 0xffu);
+    }
+    return 1;
+}
+
 int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags, const HvHelperInfo *info) {
     int write = flags & 1, table = (flags >> 1) & 3;
     int is_group = (info->op & 0x0f) == 0;
     int align = is_group ? 0 : (int)((flags >> 10) & 1);
-    uint32_t bytes = is_group ? info->insn : (((flags >> 3) & 63) + 1);
+    uint32_t bytes = is_group ? (info->insn & 0xffffu) : (((flags >> 3) & 63) + 1);
     int el = table ? 1 : 0;
     uint64_t off = va & PAGE_MASK;
     if (align && (va & (bytes - 1))) return 1; /* misaligned aligned-access: the helper raises alignment fault */
@@ -1619,12 +1628,13 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags, const HvHelperInfo *i
         /* Crosses into the next page: complete plain integer loads/stores in place without SIMD save/restore. */
         if (!is_group && !align && (info->op & 0x0f) == HV_OP_MEM)
             return try_fast_page_end_mem(cpu, va, info->insn, write, table, el, bytes);
-        return 1;
+        return is_group ? group_refill_fail(cpu, info, bytes, 0) : 1;
     }
     /* In the page, but where the unaligned fast check cannot pass (it allows HV_TLB_ADJ bytes of every access, so a small
-       one in a page's last HV_TLB_ADJ bytes misses): complete plain integer loads/stores in place instead of full helper. */
-    if (!align && bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) {
-        if (!is_group && (info->op & 0x0f) == HV_OP_MEM)
+       one in a page's last HV_TLB_ADJ bytes misses): complete plain integer loads/stores in place instead of full helper.
+       OOL_GROUP uses an exact (len - 1 - HV_TLB_ADJ) end check, so after filling TLB it always passes on retry. */
+    if (!is_group && !align && bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) {
+        if ((info->op & 0x0f) == HV_OP_MEM)
             return try_fast_page_end_mem(cpu, va, info->insn, write, table, el, bytes);
         return 1;
     }
@@ -1645,10 +1655,11 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags, const HvHelperInfo *i
     mmu_walk(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w, 1);
     if (!w.fsc) tlb_fill(cpu, va, el, &w);
     walk_end(cpu);
-    if (w.fsc) return 1;
+    if (w.fsc) return is_group ? group_refill_fail(cpu, info, bytes, 2) : 1;
     uint64_t tag = write ? e->write_tag : e->read_tag;
     if (cpu->m->stats_interval) cpu->m->stats.refills++;
-    return tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == page_va ? 0 : 1;
+    if (tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == page_va) return 0;
+    return is_group ? group_refill_fail(cpu, info, bytes, 3) : 1;
 }
 
 /* Reconstruct hv_tlb_refill flags from a memory instruction and el_idx (0 on unsupported encodings).
