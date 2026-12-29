@@ -2,9 +2,9 @@
   <img src="docs/icon.png" width="120" height="120" alt="Henge">
 </p>
 
-<h1 align="center">Henge</h1>
+<h1 align="center">Faster-Henge</h1>
 
-<p align="center">macOS on your iPhone and iPad.</p>
+<p align="center">Performance-focused fork of <a href="https://github.com/Leviidev/Henge">Henge</a> — macOS on your iPhone and iPad.</p>
 
 <p align="center">
   <a href="#install">Install</a>
@@ -74,6 +74,37 @@ Then a Henge folder in the Mac's home folder is the same folder as Files › Hen
 </table>
 
 <sub>Captured on a Mac: the app's own screens with sample data, at iPad and iPhone sizes, showing a frame from Henge's renderer.</sub>
+
+## Faster-Henge Additions
+
+Built on top of upstream [Leviidev/Henge](https://github.com/Leviidev/Henge) (fork base `86c81d0`):
+
+- **JIT & MMU** — Copy-less `HV_GROUPS` with 128 MB slab far-jump relays (`HV_RELAY_COUNT=8192`) and auto-demotion (eliminates `hash-only` slow-exit spikes), fine-grained SMC invalidation (`HV_SMC_FINE`) with Dekker race fix, `HV_SHARED_IJC` / `HV_SHARED_KEEP`, compact `cold_va` out-of-line slow paths, 2-word branch stubs, PWC & 64-entry TLB stash, lock-free hash pruning, and 4M block hash buckets.
+- **HLE & Runtime Fast Paths** — Inline `objc_msgSend`, `objc_retain`, `objc_release`, `swift_retain`, `swift_release`, plus `libsystem_platform`/`libc`/`libz`/`libcompression`/`libm` HLE helpers.
+- **Graphics & Video** — Bounded async Metal command encoding FIFO, single-flight pipeline compilation with persistent binary archive caching, CPU-side swap fence completion, private texture recycling, and VideoToolbox H.264/HEVC decode (`HV_VTDEC=1`).
+- **Optional Device Passthrough** (disabled by default in snapshots; opt in via `Documents/henge-env.txt`, trailing `VRNG`/`VSNI`/`XBAT` snapshot sections keep old snapshots valid, requires one cold boot after enabling):
+  - `HV_VIRTIO_RNG=1` — `virtio-rng` entropy device (`AppleVirtIOEntropy`, VirtIO ID 4).
+  - `HV_SND_INPUT=1` — Microphone input passthrough via `virtio-snd` RXQ and lazy iOS `AVAudioSession` `.playAndRecord` switching.
+  - `HV_BATTERY=1` — Host battery level & charging state exposed as a USB HID Power Device (Port 3 on xHCI).
+- **Other** — Live `csr_config` hold (`HV_SIP`), trackpad backlog compression, and OOM-safe manual Save & Resume.
+
+## TODO
+
+### Verification
+- [ ] Confirm `HV_BATTERY=1` (`pmset -g batt` / menu bar), `HV_SND_INPUT=1` (Sound → Input, record permission prompt, no stuck orange dot), and `HV_VIRTIO_RNG=1` (`AppleVirtIOEntropy`) inside guest macOS; add opt-in / one-shot attach logs for easier verification.
+- [ ] Verify snapshot Save & Resume with the new trailing `VRNG`, `VSNI`, and `XBAT` sections.
+
+### Performance (WindowServer / Finder / WebKit / App Switching)
+- [ ] Investigate why `cpu0` host `cpu thread ran` drops to `56–80%` while guest `wfi=0%` (add per-vCPU `user+sys%` and QoS reporting to distinguish host throttling/preemption from hidden waits).
+- [ ] Sample `objc_retain` / `objc_release` bail causes (`raw_isa` ~50–58%, `no_drr` ~38% on retain) and `swift_retain` / `swift_release` (`slow_rc`, `rc_lim`) to expand safe inline fast paths.
+- [ ] Evaluate additional high-frequency runtime HLEs: `CFRetain`/`CFRelease`, `objc_retainAutoreleasedReturnValue`/`objc_autorelease*`, and `os_unfair_lock`.
+- [ ] Double `HV_BLOCK_HASH` from `4M` to `8M` buckets (+32 MB) to bring mean chain walk at 4M+ blocks back from `~2.0` to `~1.2`.
+- [ ] Prototype a non-moving two-zone JIT cache (`Old` pinned + `Young` reset) to eliminate the 10–20 s retranslation storm after filling 1 GB.
+- [ ] Further shrink cold JIT code (`branch_stub`, `ool_slow`, `ool_group`, `ool_exit`).
+
+### Devices & I/O
+- [ ] Implement `VirtioSocket` (`vsock`, VirtIO ID 19) to replace `10.0.2.4` HTTP polling for `henge-agent`.
+- [ ] Implement `VirtioFS` (VirtIO ID 26) for native POSIX shared folders (symlinks, file locks, `mmap`, xattrs).
 
 ## Building
 
