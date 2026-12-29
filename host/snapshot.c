@@ -848,6 +848,19 @@ static void save_devices(W *w, HvVmapple *b) {
     free(db);
     double tp2 = mono();
     if (b->rng) save_virtio(w, TAG('V', 'R', 'N', 'G'), &b->rng->vio);
+    if (b->snd && b->snd->input_enabled) {
+        HvVirtioSnd *d = b->snd;
+        w_section(w, TAG('V', 'S', 'N', 'I'), RANGE(d, cap_channels, cap_running));
+        w_section(w, TAG('V', 'S', 'N', 'I'), d->cap_ring, HV_VSND_RING);
+        uint64_t cwc[4] = {atomic_load(&d->cap_written), atomic_load(&d->cap_consumed), d->cap_overruns, d->cap_xfers};
+        w_section(w, TAG('V', 'S', 'N', 'I'), cwc, sizeof cwc);
+        w_section(w, TAG('V', 'S', 'N', 'I'), RANGE(d, cap_pending, cap_ptail));
+    }
+    if (b->usb && b->usb->bat) {
+        pthread_mutex_lock(&b->usb->mu);
+        w_section(w, TAG('X', 'B', 'A', 'T'), b->usb->bat, sizeof *b->usb->bat);
+        pthread_mutex_unlock(&b->usb->mu);
+    }
     fprintf(stderr, "hengevm: snapshot: devices detail: vtdec %.1f ms (%llu B), pvg_state %.1f ms (%zu B), pvg_display %.1f ms (%zu B)\n",
             (tv1 - tv0) * 1e3, (unsigned long long)vbytes, (tp1 - tp0) * 1e3, b->pvg ? pn : 0, (tp2 - tp1) * 1e3, dn);
 }
@@ -901,6 +914,21 @@ static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_le
     /* The screen once RAM is back: its surfaces are described in guest memory. */
     if (r_section_any(r, TAG('P', 'V', 'G', 'D'), display, display_len, 8u << 20)) return -1;
     if (b->rng && load_virtio(r, TAG('V', 'R', 'N', 'G'), &b->rng->vio)) return -1;
+    if (b->snd && b->snd->input_enabled) {
+        HvVirtioSnd *d = b->snd;
+        uint64_t cwc[4];
+        if (R_RANGE(r, TAG('V', 'S', 'N', 'I'), d, cap_channels, cap_running) ||
+            r_section(r, TAG('V', 'S', 'N', 'I'), d->cap_ring, HV_VSND_RING) ||
+            r_section(r, TAG('V', 'S', 'N', 'I'), cwc, sizeof cwc) ||
+            R_RANGE(r, TAG('V', 'S', 'N', 'I'), d, cap_pending, cap_ptail))
+            return -1;
+        atomic_store(&d->cap_written, cwc[0]), atomic_store(&d->cap_consumed, cwc[1]);
+        d->cap_overruns = cwc[2], d->cap_xfers = cwc[3];
+    }
+    if (b->usb && b->usb->bat) {
+        if (r_section(r, TAG('X', 'B', 'A', 'T'), b->usb->bat, sizeof *b->usb->bat)) return -1;
+        b->usb->bat->dirty = 1;
+    }
     return 0;
 }
 

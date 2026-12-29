@@ -15,6 +15,7 @@
 #define HV_XHCI_SLOTS 8
 #define HV_XHCI_PORTS 2
 #define HV_XHCI_DEVICES 2
+#define HV_XHCI_MAX_DEVICES 3 /* port 3: optional USB HID Power Device / UPS (HV_BATTERY=1) */
 #define HV_XHCI_INTRS 4
 #define HV_XHCI_EPS 32 /* device context index 1..31 */
 #define HV_XHCI_REPORTS 256
@@ -32,9 +33,19 @@ typedef struct HvXhciRing {
     int ccs;          /* consumer cycle state */
 } HvXhciRing;
 
+typedef struct HvXhciBat {
+    uint32_t portsc;
+    int level;       /* 0..100 percent */
+    int charging;    /* 1 if actively charging */
+    int ac_present;  /* 1 if plugged in (charging or full on AC) */
+    int dirty;       /* pending interrupt IN report */
+    uint64_t delivered;
+} HvXhciBat;
+
 typedef struct HvXhci {
     HvPciDev pci;
     HvMachine *m;
+    HvXhciBat *bat;  /* optional port 3 HID battery (HV_BATTERY=1); kept before usbcmd so snapshot layout is unchanged */
     /* operational */
     uint32_t usbcmd, usbsts, dnctrl, config;
     uint64_t dcbaap;
@@ -129,6 +140,8 @@ void hv_xhci_touch(HvXhci *x, int id, int phase, int px, int py, uint32_t ts_ms)
 void hv_xhci_touch_frame(HvXhci *x, uint32_t ts_ms);
 /* Any thread: the pad's full press (a click), down or up. */
 void hv_xhci_touch_button(HvXhci *x, int down);
+/* Any thread: host battery state for optional port 3 HID UPS (HV_BATTERY=1). level: 0..100. */
+void hv_xhci_battery(HvXhci *x, int level, int charging, int ac_present);
 /* CPU thread: hand waiting reports to the guest. */
 void hv_xhci_poll(HvXhci *x);
 

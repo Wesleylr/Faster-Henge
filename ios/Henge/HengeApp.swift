@@ -19,6 +19,32 @@ struct HengeApp: App {
         // Without the guard, a brk no debugger answers kills the app instead of failing.
         JITBootstrap.installTrapGuard()
         try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
+        // Lazily switch AVAudioSession to .playAndRecord only when the guest starts mic capture (HV_SND_INPUT=1).
+        henge_vm_set_mic_session_cb { active in
+            let session = AVAudioSession.sharedInstance()
+            if active != 0 {
+                let sem = DispatchSemaphore(value: 0)
+                var granted = false
+                session.requestRecordPermission { ok in
+                    granted = ok
+                    sem.signal()
+                }
+                sem.wait()
+                guard granted else { return -1 }
+                do {
+                    try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers])
+                    try session.setActive(true)
+                    return 0
+                } catch {
+                    HengeLog.log("audio", "mic session failed: \(error.localizedDescription)")
+                    return -1
+                }
+            } else {
+                try? session.setCategory(.playback, options: [.mixWithOthers])
+                return 0
+            }
+        }
+        HostBatteryBridge.shared.start()
         Machines.shared.collectImports()
         // The display question: does this iOS have Apple's paravirtualized graphics at all?
         for path in ["/System/Library/Frameworks/ParavirtualizedGraphics.framework/ParavirtualizedGraphics",
@@ -32,6 +58,33 @@ struct HengeApp: App {
             RootView()
                 .onOpenURL { url in HengeLog.log("app", "opened with \(url.absoluteString)") } // henge:// back from LocalDevVPN
         }
+    }
+}
+
+private final class HostBatteryBridge {
+    static let shared = HostBatteryBridge()
+    private var started = false
+    private var timer: Timer?
+
+    func start() {
+        guard !started else { return }
+        started = true
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: UIDevice.batteryLevelDidChangeNotification, object: nil, queue: .main) { [weak self] _ in self?.push() }
+        nc.addObserver(forName: UIDevice.batteryStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in self?.push() }
+        // Push periodically so a newly booted/resumed VM picks up current host battery state promptly.
+        timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in self?.push() }
+        push()
+    }
+
+    private func push() {
+        let lvl = UIDevice.current.batteryLevel
+        let pct = lvl >= 0 ? Int32((lvl * 100.0).rounded()) : 100
+        let st = UIDevice.current.batteryState
+        let charging: Int32 = (st == .charging) ? 1 : 0
+        let ac: Int32 = (st == .charging || st == .full || st == .unknown) ? 1 : 0
+        henge_vm_battery(pct, charging, ac)
     }
 }
 

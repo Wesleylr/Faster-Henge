@@ -1,4 +1,5 @@
 #include "pvg_lite.h"
+#include "audio_mac.h"
 #include "share.h"
 #include "net_slirp.h"
 #include <sys/mman.h>
@@ -496,6 +497,14 @@ void henge_vm_touch_button(int down) {
     if (!lock_running()) return;
     hv_vm_touch_button(down);
     pthread_rwlock_unlock(&api_lock);
+}
+void henge_vm_battery(int level, int charging, int ac_present) {
+    if (!lock_running()) return;
+    hv_vm_battery(level, charging, ac_present);
+    pthread_rwlock_unlock(&api_lock);
+}
+void henge_vm_set_mic_session_cb(int (*cb)(int active)) {
+    hv_audio_set_input_session_cb(cb);
 }
 void henge_vm_set_display_layer(void *layer) {
     /* vm.c serializes this with unpublishing the old display before free.

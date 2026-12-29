@@ -126,6 +126,100 @@ static const uint8_t tp_config_desc[34] = {
 
 static const char *const tp_strings[] = {NULL, "Apple Inc.", "Magic Trackpad 2", "HengeVM"};
 
+/* Port 3 (optional, HV_BATTERY=1): USB HID Power Device (0x84/0x85) exposing host battery
+   percent and AC/charging flags to macOS powerd / IOHIDPowerSource. */
+static const uint8_t bat_report_desc[] = {
+    0x05, 0x84,       /* Usage Page (Power Device) */
+    0x09, 0x04,       /* Usage (UPS) */
+    0xa1, 0x01,       /* Collection (Application) */
+    0x09, 0x24,       /*   Usage (PowerSummary) */
+    0xa1, 0x02,       /*   Collection (Logical) */
+    0x85, 0x01,       /*     Report ID (1): status bits + RemainingCapacity % */
+    0x05, 0x85,       /*     Usage Page (Battery System) */
+    0x09, 0x44,       /*     Usage (Charging) */
+    0x09, 0x45,       /*     Usage (Discharging) */
+    0x09, 0xd0,       /*     Usage (ACPresent) */
+    0x09, 0xd1,       /*     Usage (BatteryPresent) */
+    0x09, 0x4b,       /*     Usage (NeedReplacement) */
+    0x15, 0x00,       /*     Logical Minimum (0) */
+    0x25, 0x01,       /*     Logical Maximum (1) */
+    0x75, 0x01,       /*     Report Size (1) */
+    0x95, 0x05,       /*     Report Count (5) */
+    0x81, 0x02,       /*     Input (Data, Var, Abs) */
+    0x95, 0x05,       /*     Report Count (5) */
+    0xb1, 0x02,       /*     Feature (Data, Var, Abs) */
+    0x75, 0x03,       /*     Report Size (3) */
+    0x95, 0x01,       /*     Report Count (1) */
+    0x81, 0x03,       /*     Input (Const, Var, Abs) */
+    0x95, 0x01,       /*     Report Count (1) */
+    0xb1, 0x03,       /*     Feature (Const, Var, Abs) */
+    0x09, 0x66,       /*     Usage (RemainingCapacity) */
+    0x15, 0x00,       /*     Logical Minimum (0) */
+    0x25, 0x64,       /*     Logical Maximum (100) */
+    0x75, 0x08,       /*     Report Size (8) */
+    0x95, 0x01,       /*     Report Count (1) */
+    0x81, 0x02,       /*     Input (Data, Var, Abs) */
+    0x95, 0x01,       /*     Report Count (1) */
+    0xb1, 0x02,       /*     Feature (Data, Var, Abs) */
+    0x85, 0x02,       /*     Report ID (2): FullChargeCapacity (100%) */
+    0x09, 0x67,       /*     Usage (FullChargeCapacity) */
+    0x15, 0x00,       /*     Logical Minimum (0) */
+    0x25, 0x64,       /*     Logical Maximum (100) */
+    0x75, 0x08,       /*     Report Size (8) */
+    0x95, 0x01,       /*     Report Count (1) */
+    0xb1, 0x02,       /*     Feature (Data, Var, Abs) */
+    0x85, 0x03,       /*     Report ID (3): DesignCapacity (100%) */
+    0x09, 0x83,       /*     Usage (DesignCapacity) */
+    0xb1, 0x02,       /*     Feature (Data, Var, Abs) */
+    0x85, 0x04,       /*     Report ID (4): CapacityMode (2 = percent) */
+    0x05, 0x84,       /*     Usage Page (Power Device) */
+    0x09, 0x2c,       /*     Usage (CapacityMode) */
+    0x15, 0x00,       /*     Logical Minimum (0) */
+    0x25, 0x03,       /*     Logical Maximum (3) */
+    0xb1, 0x02,       /*     Feature (Data, Var, Abs) */
+    0x85, 0x05,       /*     Report ID (5): Rechargeable (1) */
+    0x05, 0x85,       /*     Usage Page (Battery System) */
+    0x09, 0x8b,       /*     Usage (Rechargeable) */
+    0x15, 0x00,       /*     Logical Minimum (0) */
+    0x25, 0x01,       /*     Logical Maximum (1) */
+    0xb1, 0x02,       /*     Feature (Data, Var, Abs) */
+    0x85, 0x06,       /*     Report ID (6): RunTimeToEmpty (uint16 minutes) */
+    0x09, 0x68,       /*     Usage (RunTimeToEmpty) */
+    0x15, 0x00,       /*     Logical Minimum (0) */
+    0x27, 0xff, 0xff, 0x00, 0x00, /* Logical Maximum (65535) */
+    0x75, 0x10,       /*     Report Size (16) */
+    0x95, 0x01,       /*     Report Count (1) */
+    0xb1, 0x02,       /*     Feature (Data, Var, Abs) */
+    0xc0,             /*   End Collection */
+    0xc0,             /* End Collection */
+};
+
+static const uint8_t bat_device_desc[18] = {
+    18, 1, 0x00, 0x02, 0, 0, 0, 64,
+    0x09, 0x12, 0x42, 0x48,         /* generic VID 0x1209, PID 0x4842 */
+    0x00, 0x01, 1, 2, 3, 1,
+};
+
+static const uint8_t bat_config_desc[34] = {
+    9, 2, 34, 0, 1, 1, 0, 0xe0, 0,  /* self-powered, 0 mA */
+    9, 4, 0, 0, 1, 3, 0, 0, 0,      /* interface 0: HID */
+    9, 0x21, 0x11, 0x01, 0, 1, 0x22, sizeof bat_report_desc, 0,
+    7, 5, 0x81, 3, 8, 0, 100,       /* EP1 IN, interrupt, 8 bytes, 100 ms */
+};
+
+static const char *const bat_strings[] = {NULL, "HengeVM", "HengeVM Host Battery", "1"};
+
+static void bat_build_status(const HvXhciBat *b, uint8_t out[3]) {
+    uint8_t flags = 0x08; /* BatteryPresent */
+    if (b->charging) flags |= 0x01;
+    else if (!b->ac_present) flags |= 0x02; /* Discharging */
+    if (b->ac_present || b->charging) flags |= 0x04; /* ACPresent */
+    int lvl = b->level < 0 ? 0 : b->level > 100 ? 100 : b->level;
+    out[0] = 0x01;
+    out[1] = flags;
+    out[2] = (uint8_t)lvl;
+}
+
 struct HvXhciDev {
     const char *const *strings;
     const uint8_t *device_desc;
@@ -133,9 +227,10 @@ struct HvXhciDev {
     const uint8_t *report_desc;
     unsigned report_desc_len;
 };
-static const struct HvXhciDev devs[HV_XHCI_DEVICES] = {
+static const struct HvXhciDev devs[HV_XHCI_MAX_DEVICES] = {
     {kbd_strings, kbd_device_desc, kbd_config_desc, kbd_report_desc, sizeof kbd_report_desc},
     {tp_strings, tp_device_desc, tp_config_desc, tp_report_desc, sizeof tp_report_desc},
+    {bat_strings, bat_device_desc, bat_config_desc, bat_report_desc, sizeof bat_report_desc},
 };
 
 static int xlog(void) {
@@ -377,7 +472,28 @@ static int control(HvXhci *x, int slot, const uint8_t setup[8], uint8_t *out, in
         src = tmp, len = 1;
     } else if (type == 0xa1 && req == 1) { /* GET_REPORT: wValue is (type << 8) | report ID */
         if (x->slots[slot].dev == 0) src = x->state, len = 8;
-        else {
+        else if (x->slots[slot].dev == 2 && x->bat) {
+            int rid = value & 0xff;
+            pthread_mutex_lock(&x->mu);
+            if (rid == 1) {
+                bat_build_status(x->bat, tmp);
+                len = 3;
+            } else if (rid == 2 || rid == 3) {
+                tmp[0] = (uint8_t)rid; tmp[1] = 100; len = 2; /* Full/DesignCapacity = 100% */
+            } else if (rid == 4) {
+                tmp[0] = 4; tmp[1] = 2; len = 2; /* CapacityMode = percent */
+            } else if (rid == 5) {
+                tmp[0] = 5; tmp[1] = 1; len = 2; /* Rechargeable = 1 */
+            } else if (rid == 6) {
+                uint16_t mins = (x->bat->ac_present || x->bat->charging) ? 0xffffu : (uint16_t)(x->bat->level * 3);
+                tmp[0] = 6; tmp[1] = (uint8_t)(mins & 0xff); tmp[2] = (uint8_t)(mins >> 8); len = 3;
+            } else {
+                pthread_mutex_unlock(&x->mu);
+                return -1;
+            }
+            pthread_mutex_unlock(&x->mu);
+            src = tmp;
+        } else {
             int rtype = value >> 8, rid = value & 0xff;
             if (rtype == 3) { /* feature: the sensor-configuration registers */
                 if (rid == 0x01) { /* the header for the register just selected */
@@ -511,6 +627,22 @@ static void run_ep_in(HvXhci *x, int slot) {
             x->delivered++;
             transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, dci);
         }
+    } else if (s->dev == 2 && x->bat) {
+        if (x->bat->dirty && ring_peek(x, r, trb, &at)) {
+            int type = (trb[3] >> 10) & 0x3f;
+            ring_advance(r);
+            if (type == TRB_NORMAL) {
+                uint64_t buf = (uint64_t)trb[1] << 32 | trb[0];
+                uint32_t want = trb[2] & 0x1ffff;
+                uint8_t rep[3];
+                bat_build_status(x->bat, rep);
+                uint32_t n = want < sizeof rep ? want : (uint32_t)sizeof rep;
+                wr(x, buf, rep, n);
+                x->bat->dirty = 0;
+                x->bat->delivered++;
+                transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, dci);
+            }
+        }
     } else {
         uint32_t sent = 0, first_ts = 0, last_ts = 0;
         int deferred = 0, pace = tp_pace_on();
@@ -619,7 +751,8 @@ static int address_device(HvXhci *x, int slot, uint64_t input, int bsr) {
     rd(x, input + 64, ep0, 32);
     int port = slot_ctx[6]; /* root hub port number, dword 1 bits 23:16 */
     int dev = port - 1;
-    if (dev < 0 || dev >= HV_XHCI_DEVICES) return CC_TRB_ERROR;
+    int max_dev = x->bat ? HV_XHCI_MAX_DEVICES : HV_XHCI_DEVICES;
+    if (dev < 0 || dev >= max_dev) return CC_TRB_ERROR;
     x->slots[slot].dev = dev;
     uint32_t dw3 = (uint32_t)(bsr ? 1 : 2) << 27 | (uint32_t)(bsr ? 0 : slot); /* default or addressed; address = slot */
     memcpy(slot_ctx + 12, &dw3, 4);
@@ -764,21 +897,35 @@ static void run_commands(HvXhci *x) {
 
 /* Port 1 is the full-speed keyboard; port 2 is the high-speed trackpad, as the real
    Magic Trackpad 2 is. */
+static uint32_t *portsc_ptr(HvXhci *x, int p) {
+    if (p >= 0 && p < HV_XHCI_PORTS) return &x->portsc[p];
+    if (p == HV_XHCI_PORTS && x->bat) return &x->bat->portsc;
+    return NULL;
+}
+
+static int xhci_nports(const HvXhci *x) {
+    return x->bat ? HV_XHCI_MAX_DEVICES : HV_XHCI_PORTS;
+}
+
 static void port_connect(HvXhci *x) {
-    for (int p = 0; p < HV_XHCI_PORTS; p++) {
-        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+    int np = xhci_nports(x);
+    for (int p = 0; p < np; p++) {
+        uint32_t *ps = portsc_ptr(x, p);
+        *ps = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 1 ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
         port_event(x, p);
     }
 }
 
 static void port_write(HvXhci *x, int p, uint32_t v) {
-    if (xlog()) fprintf(stderr, "xhci: portsc write %08x (was %08x)\n", v, x->portsc[p]);
-    uint32_t s = x->portsc[p];
+    uint32_t *ps = portsc_ptr(x, p);
+    if (!ps) return;
+    if (xlog()) fprintf(stderr, "xhci: portsc write %08x (was %08x)\n", v, *ps);
+    uint32_t s = *ps;
     s &= ~(v & PORT_CHANGES); /* write 1 to clear */
     if (v & PORT_PED) s &= ~PORT_PED;
     if (v & PORT_PR) { /* reset: enabled, in U0 */
         s = (s & ~(0xfu << PORT_PLS_SHIFT)) | PORT_PED | PORT_PRC;
-        x->portsc[p] = s;
+        *ps = s;
         port_event(x, p);
         return;
     }
@@ -787,13 +934,13 @@ static void port_write(HvXhci *x, int p, uint32_t v) {
         s = (s & ~(0xfu << PORT_PLS_SHIFT)) | pls << PORT_PLS_SHIFT;
         if (pls == 0 || pls == 15) { /* U0 or resume: report the link change */
             s = (s & ~(0xfu << PORT_PLS_SHIFT)) | PORT_PLC;
-            x->portsc[p] = s;
+            *ps = s;
             port_event(x, p);
             return;
         }
     }
     s = (s & ~PORT_PP) | (v & PORT_PP);
-    x->portsc[p] = s;
+    *ps = s;
 }
 
 /* ---- registers ---- */
@@ -826,23 +973,27 @@ static void reset(HvXhci *x) {
     x->tp_multi_logs = 0;
     memset(&x->tp_diag, 0, sizeof x->tp_diag);
     x->tp_f1_len = 0;
-    for (int p = 0; p < HV_XHCI_PORTS; p++)
-        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+    for (int p = 0; p < xhci_nports(x); p++) {
+        uint32_t *ps = portsc_ptr(x, p);
+        *ps = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 1 ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+    }
+    if (x->bat) x->bat->dirty = 1;
     update_irq(x);
 }
 
 static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
     HvXhci *x = d->opaque;
     if (bar != 0) return 0;
+    uint32_t nports = (uint32_t)xhci_nports(x);
     uint64_t v = 0;
     if (xlog()) {
         static int n;
         if (n++ < 60) fprintf(stderr, "xhci: read +%llx (%u)\n", (unsigned long long)off, size);
     }
     if (off < CAPLENGTH) {
-        static const uint32_t cap[8] = {
+        const uint32_t cap[8] = {
             CAPLENGTH | 0x0100u << 16,                           /* CAPLENGTH, HCIVERSION 1.0 */
-            HV_XHCI_SLOTS | (uint32_t)HV_XHCI_INTRS << 8 | (uint32_t)HV_XHCI_PORTS << 24, /* slots, interrupters, ports */
+            HV_XHCI_SLOTS | (uint32_t)HV_XHCI_INTRS << 8 | nports << 24, /* slots, interrupters, ports */
             1u << 4,                                             /* ERST max 2 segments */
             0,
             1u | (uint32_t)(XECP / 4) << 16,                     /* 64-bit addressing, extended caps */
@@ -855,7 +1006,7 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
         if (size == 8 && i + 1 < 8) v |= (uint64_t)cap[i + 1] << 32;
         v >>= 8 * (off & 3);
     } else if (off >= XECP && off < XECP + 16) { /* Supported Protocol: USB 2.0 on every port */
-        static const uint32_t ext[4] = {2u | 0x0200u << 16, 0x20425355, 1u | ((1u << HV_XHCI_PORTS) - 1u) << 8, 0};
+        const uint32_t ext[4] = {2u | 0x0200u << 16, 0x20425355, 1u | nports << 8, 0};
         uint32_t i = (uint32_t)(off - XECP) / 4;
         v = ext[i];
         if (size == 8 && i + 1 < 4) v |= (uint64_t)ext[i + 1] << 32;
@@ -871,9 +1022,10 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
         case 0x34: v = x->dcbaap >> 32; break;
         case 0x38: v = x->config; break;
         }
-    } else if (off >= PORTREGS && off < PORTREGS + 16u * HV_XHCI_PORTS) {
+    } else if (off >= PORTREGS && off < PORTREGS + 16u * nports) {
         int p = (int)(off - PORTREGS) / 16;
-        v = (off - PORTREGS) % 16 == 0 ? x->portsc[p] : 0;
+        uint32_t *ps = portsc_ptr(x, p);
+        v = (off - PORTREGS) % 16 == 0 && ps ? *ps : 0;
     } else if (off >= RT && off < RT + 0x20 + 32u * HV_XHCI_INTRS) {
         if (off - RT < 0x20) return 0; /* MFINDEX */
         struct HvXhciIntr *it = &x->intr[(off - RT - 0x20) / 32];
@@ -945,7 +1097,7 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
         case 0x34: set64(&x->dcbaap, r - 0x30, v, size); x->dcbaap &= ~0x3full; break;
         case 0x38: x->config = (uint32_t)v; break;
         }
-    } else if (off >= PORTREGS && off < PORTREGS + 16u * HV_XHCI_PORTS) {
+    } else if (off >= PORTREGS && off < PORTREGS + 16u * (uint64_t)xhci_nports(x)) {
         if ((off - PORTREGS) % 16 == 0) port_write(x, (int)(off - PORTREGS) / 16, (uint32_t)v);
     } else if (off >= RT + 0x20 && off < RT + 0x20 + 32u * HV_XHCI_INTRS) {
         struct HvXhciIntr *it = &x->intr[(off - RT - 0x20) / 32];
@@ -1426,6 +1578,23 @@ void hv_xhci_touch_button(HvXhci *x, int down) {
     hv_machine_wake(x->m);
 }
 
+void hv_xhci_battery(HvXhci *x, int level, int charging, int ac_present) {
+    if (!x || !x->bat) return;
+    if (level < 0) level = 0;
+    if (level > 100) level = 100;
+    charging = charging ? 1 : 0;
+    ac_present = ac_present ? 1 : 0;
+    pthread_mutex_lock(&x->mu);
+    if (x->bat->level != level || x->bat->charging != charging || x->bat->ac_present != ac_present) {
+        x->bat->level = level;
+        x->bat->charging = charging;
+        x->bat->ac_present = ac_present;
+        x->bat->dirty = 1;
+    }
+    pthread_mutex_unlock(&x->mu);
+    hv_machine_wake(x->m);
+}
+
 void hv_xhci_poll(HvXhci *x) {
     if (!x) return;
     for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++)
@@ -1435,6 +1604,14 @@ void hv_xhci_poll(HvXhci *x) {
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus) {
     HvXhci *x = calloc(1, sizeof *x);
     x->m = m;
+    if (getenv("HV_BATTERY") && atoi(getenv("HV_BATTERY")) != 0) {
+        x->bat = calloc(1, sizeof *x->bat);
+        if (x->bat) {
+            x->bat->level = 100;
+            x->bat->ac_present = 1;
+            x->bat->dirty = 1;
+        }
+    }
     pthread_mutex_init(&x->mu, NULL);
     /* QEMU's xHCI IDs. Class 0x0c0330 with revision 0: macOS's IOPCIClassMatch compares all 32 bits. */
     hv_pci_init(&x->pci, 0x1b36, 0x000d, 0x0c033000, 0x1af4, 0x1100);
@@ -1445,6 +1622,7 @@ HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus) {
     x->pci.config[0x60] = 0x30; /* SBRN: USB 3.0 controller */
     x->pci.config[0x61] = 0x20; /* FLADJ default */
     if (hv_pcie_attach(bus, &x->pci) < 0) {
+        free(x->bat);
         free(x);
         return NULL;
     }
