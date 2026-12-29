@@ -45,6 +45,11 @@ void hv_flush_blocks(HvMachine *m) {
     m->nblocks = 0;
     m->nslots = 0;
     m->nxchained = 0;
+    if (m->cold_va)
+        for (uint32_t i = 0; i < m->cold_va_nchunks; i++) {
+            m->cold_va[i].count = 0;
+            m->cold_va[i].end = NULL;
+        }
     for (int i = 0; i < m->nram; i++) {
         memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead); /* slots restart from 0 */
         if (m->ram[i].smc_mask) memset(m->ram[i].smc_mask, 0, m->ram[i].npages * sizeof *m->ram[i].smc_mask); /* no blocks left to depend on them */
@@ -767,6 +772,25 @@ static void print_stats(HvCpu *cpu, int force) {
             double tw = RATE(words_inline) + RATE(words_ool) + RATE(words_pool) + 1e-9;
             fprintf(stderr, "  code words: inline %.0f%% out of line %.0f%% literals %.0f%%\n", 100 * RATE(words_inline) / tw,
                     100 * RATE(words_ool) / tw, 100 * RATE(words_pool) / tw);
+            double ow = RATE(ool_words[0]) + RATE(ool_words[1]) + RATE(ool_words[2]) +
+                        RATE(ool_words[3]) + RATE(ool_words[4]) + RATE(ool_words[5]);
+            if (ow > 0)
+                fprintf(stderr, "  ool words: group_copy %.0f%% ool_group %.0f%% ool_slow %.0f%% ool_exit %.0f%% ool_sys %.0f%% inline_cold %.0f%%\n",
+                        100 * RATE(ool_words[0]) / ow, 100 * RATE(ool_words[1]) / ow, 100 * RATE(ool_words[2]) / ow,
+                        100 * RATE(ool_words[3]) / ow, 100 * RATE(ool_words[4]) / ow, 100 * RATE(ool_words[5]) / ow);
+            double iw = RATE(icold_words[0]) + RATE(icold_words[1]) + RATE(icold_words[2]) + RATE(icold_words[3]);
+            if (iw > 0)
+                fprintf(stderr, "  inline_cold: branch_stub %.0f%% ijc_miss %.0f%% ret_miss %.0f%% hoist %.0f%%\n",
+                        100 * RATE(icold_words[0]) / iw, 100 * RATE(icold_words[1]) / iw,
+                        100 * RATE(icold_words[2]) / iw, 100 * RATE(icold_words[3]) / iw);
+            double ncw = RATE(ool_slow_nc[0]) + RATE(ool_slow_nc[1]) + RATE(ool_slow_nc[2]) +
+                         RATE(ool_slow_nc[3]) + RATE(ool_slow_nc[4]);
+            if (ncw > 0)
+                fprintf(stderr, "  ool_slow nc: %.0f/s (%.0f%% of ool_slow) no_refill %.0f%% addr_reload %.0f%% delta_join %.0f%% rflags_mm %.0f%% other %.0f%%\n",
+                        ncw, 100 * ncw / (RATE(ool_words[2]) + 1e-9),
+                        100 * RATE(ool_slow_nc[0]) / ncw, 100 * RATE(ool_slow_nc[1]) / ncw,
+                        100 * RATE(ool_slow_nc[2]) / ncw, 100 * RATE(ool_slow_nc[3]) / ncw,
+                        100 * RATE(ool_slow_nc[4]) / ncw);
         }
         fprintf(stderr, "  new code pages %.0f/s; waits: tlbi acks %.0f/s %.1f%%, device lock %.0f/s %.1f%%, translation lock %.0f/s %.1f%% (of one CPU)\n",
                 RATE(code_protects), RATE(syncs), RATE(sync_ticks) / 240000.0, RATE(dev_waits), RATE(dev_wait_ticks) / 240000.0,

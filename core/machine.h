@@ -83,6 +83,7 @@ _Static_assert((HV_BLOCK_EL1 | HV_BLOCK_FPOFF | HV_BLOCK_SPX | HV_BLOCK_PAN) <= 
 #define HV_MAX_BLOCKS (3 << 20) /* a macOS boot runs well over a million distinct blocks; a full flush retranslates them all */
 #define HV_PROF_RING (1 << 16)
 #define HV_MAX_SLOTS (6 << 20)  /* chainable exits: about two per block */
+_Static_assert(HV_MAX_SLOTS < (1u << 31), "slot_index bit 31 flags xjump in hv_chain_thunk");
 
 /* Counters for --stats: where the time goes. */
 typedef struct HvStats {
@@ -101,6 +102,9 @@ typedef struct HvStats {
     uint64_t dev_waits, dev_wait_ticks; /* device lock taken while another CPU held it */
     uint64_t tr_waits, tr_wait_ticks;   /* translation lock likewise */
     uint64_t words_inline, words_ool, words_pool; /* translated code size by part */
+    uint64_t ool_words[6];    /* cold code words: group_copy, ool_group, ool_slow, ool_exit, ool_sys/mrs/msr, inline_cold */
+    uint64_t icold_words[4];  /* inline_cold split: branch_stub, ijc_miss, ret_miss, hoist */
+    uint64_t ool_slow_nc[5];  /* non-compact ool_slow words: no_refill, addr_or_reload, delta_join, rflags_mismatch, other */
     uint64_t refills;
     uint64_t l1_l2_hits;      /* L1 Micro-TLB misses satisfied from L2 without a page-table walk */
     uint64_t ijc_light;       /* branch-cache misses resolved without the dispatcher (hv_ijc_resolve) */         /* TLB misses filled by the light path (hv_tlb_refill) */
@@ -233,7 +237,7 @@ typedef struct HvPerCpu {
     int active, tlb_live;
     uint32_t ack_waiters;        /* CPUs asleep in hv_cpu_sync waiting for ack_seq to move (HV_SYNC_WAIT) */
     uint32_t walk_seq;           /* odd while it walks page tables and fills its TLB (see hv_tlbi_drop_remote_va) */
-    uint64_t walk_page[8];       /* the page walk k (walk_seq 2k -> 2k+1) fills, at [k % 8]; HV_WALK_ANY: a process switch */
+    uint64_t walk_page[16];      /* the page walk k (walk_seq 2k -> 2k+1) fills, at [k % 16]; HV_WALK_ANY: a process switch */
     uint32_t ijc_seq;            /* odd while it checks a block's mapping in its TLB and caches it (hv_ijc_fill_checked) */
     uint32_t ijc_meta_seq;       /* odd while this CPU mutates asid_log/asid_cid/shared_ijc/ucode (remote all-ASID IJC drop) */
     uint32_t ijc_meta_depth;     /* owner-only nesting depth for ijc_meta_seq */
@@ -304,6 +308,16 @@ enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHAS
 #define HV_REQ_TLB_ALL 1u        /* drop the whole TLB and branch cache */
 #define HV_REQ_IJC_RESET 2u      /* drop both halves of the branch cache (code changed) */
 #define HV_REQ_IJC_USER_RESET 4u /* drop only the user half of the branch cache (user-only multi-VA code change) */
+
+#define HV_JIT_CHUNK_WORDS (256u * 1024) /* 1 MB chunks: CBZ, B.cond and LDR (literal) reach across a chunk */
+#define HV_COLD_VA_SLAB 1024u
+#define HV_COLD_VA_SLABS 16u
+
+typedef struct HvColdVaChunk {
+    uint32_t *end;                     /* exclusive top of this chunk's cold area */
+    uint32_t count;                    /* entries published (release) */
+    uint64_t *slabs[HV_COLD_VA_SLABS]; /* ((end_off - 1) << 46) | ((b->va >> 2) & ((1ull << 46) - 1)) */
+} HvColdVaChunk;
 
 /* What a chainable exit goes to, kept once per slot (hv_chain_thunk reads it). */
 typedef struct HvExitInfo {
@@ -379,6 +393,8 @@ typedef struct HvMachine {
     uint64_t *slot_xa, *slot_xpa;
     uint32_t *slot_xnext, nxchained;
     uint32_t nslots;
+    HvColdVaChunk *cold_va;   /* per-chunk block VA side table for 4-word compact OOL_SLOW fallback */
+    uint32_t cold_va_nchunks;
     HvCpu *cpu;              /* CPU 0: the one that polls devices */
     HvCpu *cpus[HV_MAX_CPUS]; /* every CPU, so device and invalidation code can ask them to leave */
     int ncpus;

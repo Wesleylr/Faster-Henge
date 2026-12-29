@@ -315,7 +315,9 @@ static int init_rest(HvMachine *m) {
     m->slot_xa = calloc(m->max_slots, sizeof *m->slot_xa);
     m->slot_xpa = calloc(m->max_slots, sizeof *m->slot_xpa);
     m->slot_xnext = calloc(m->max_slots, sizeof *m->slot_xnext);
-    if (!m->slots || !m->slot_info || !m->slot_site.entries || !m->slot_stub.entries || !m->slot_cond.entries || !m->slot_xa || !m->slot_xpa || !m->slot_xnext) return -1;
+    m->cold_va_nchunks = (uint32_t)((m->jit.capacity + HV_JIT_CHUNK_WORDS - 1) / HV_JIT_CHUNK_WORDS);
+    m->cold_va = calloc(m->cold_va_nchunks ? m->cold_va_nchunks : 1, sizeof *m->cold_va);
+    if (!m->slots || !m->slot_info || !m->slot_site.entries || !m->slot_stub.entries || !m->slot_cond.entries || !m->slot_xa || !m->slot_xpa || !m->slot_xnext || !m->cold_va) return -1;
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
         HvPerCpu *p = &m->percpu[i];
         p->ijc = calloc(HV_IJC_TABLES * HV_IJC_TABLE_BYTES / 8, 8);
@@ -703,6 +705,11 @@ void hv_machine_free(HvMachine *m) {
     free(m->slot_xa);
     free(m->slot_xpa);
     free(m->slot_xnext);
+    if (m->cold_va) {
+        for (uint32_t i = 0; i < m->cold_va_nchunks; i++)
+            for (uint32_t s = 0; s < HV_COLD_VA_SLABS; s++) free(m->cold_va[i].slabs[s]);
+        free(m->cold_va);
+    }
     if (m->locks_initialized) {
         pthread_mutex_destroy(&m->big_mu);
         pthread_cond_destroy(&m->big_cv);

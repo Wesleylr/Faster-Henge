@@ -440,7 +440,7 @@ int main(void) {
         hv_knob[HV_K_RANGEDROP] = 0;
         /* A target in the middle of a page walk (of a page in the range): raced, so it is queued instead. */
         hv_tlb_flush(&cpu2);
-        p2->walk_page[(p2->walk_seq >> 1) & 7] = base + (3ull << 14);
+        p2->walk_page[(p2->walk_seq >> 1) & (sizeof p2->walk_page / sizeof p2->walk_page[0] - 1)] = base + (3ull << 14);
         __atomic_store_n(&p2->walk_seq, p2->walk_seq | 1, __ATOMIC_SEQ_CST);
         checks++;
         if (hv_tlbi_drop_remote_range(&cpu2, base, 64, 5) != 0) printf("  FAIL remote range ignored a page walk in progress\n"), failures++;
@@ -465,7 +465,7 @@ int main(void) {
             hv_knob[HV_K_WALKLOG] = cases[c].knob;
             uint32_t seq = __atomic_load_n(&p3->walk_seq, __ATOMIC_SEQ_CST) & ~1u;
             uint64_t pg = cases[c].walked == ~0ull ? ~0ull : cases[c].walked & 0x00ffffffffffc000ull;
-            p3->walk_page[(seq >> 1) & 7] = pg;
+            p3->walk_page[(seq >> 1) & (sizeof p3->walk_page / sizeof p3->walk_page[0] - 1)] = pg;
             __atomic_store_n(&p3->walk_seq, seq + 1, __ATOMIC_SEQ_CST);
             int r = cases[c].range ? hv_tlbi_drop_remote_range(&cpu3, P, 2, 5) : hv_tlbi_drop_remote_va(&cpu3, P, 5);
             __atomic_store_n(&p3->walk_seq, seq + 2, __ATOMIC_SEQ_CST);

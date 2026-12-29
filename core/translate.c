@@ -27,7 +27,7 @@
 #define MAX_OOL 1024
 #define WORDS_PER_INSN_MAX 96 /* stop the block before the buffer could overflow */
 #define MAX_RELS 8192
-#define JIT_CHUNK_WORDS (256u * 1024) /* 1 MB: CBZ, B.cond and LDR (literal) reach both ways from anywhere in it */
+#define JIT_CHUNK_WORDS HV_JIT_CHUNK_WORDS /* 1 MB: CBZ, B.cond and LDR (literal) reach both ways from anywhere in it */
 
 /* The out-of-line exact recheck ends in a cbz back into the hot part, and that cbz
    reaches imm19 words: -1 MB .. +1 MB. The cold part sits at the far end of a chunk
@@ -37,8 +37,8 @@
 _Static_assert(JIT_CHUNK_WORDS - 2 <= (1u << 18), "the out-of-line recheck's cbz must reach the hot part");
 
 enum { FIX_LDR, FIX_ADR };
-enum { TRAMP_HELPER, TRAMP_CHAIN, TRAMP_XJUMP, TRAMP_IJC, TRAMP_EXIT15, TRAMP_RET, TRAMP_COUNT };
-#define TRAMP_WORDS (TRAMP_COUNT * 2) /* 12 words (48 bytes, 8-byte aligned) at start of each 1 MB chunk */
+enum { TRAMP_HELPER, TRAMP_CHAIN, TRAMP_XJUMP, TRAMP_IJC, TRAMP_EXIT15, TRAMP_RET, TRAMP_MEM_SLOW, TRAMP_COUNT };
+#define TRAMP_WORDS 16 /* 6 x 2-word stubs + 1 x 4-word compact mem-slow stub at start of each 1 MB chunk */
 
 typedef struct {
     uint32_t at, kind, idx;
@@ -99,6 +99,8 @@ typedef struct {
     uint32_t nrel;
     struct { uint32_t at; uint8_t kind, cold; } trel[MAX_RELS]; /* direct B/BL to chunk.tramp */
     uint32_t ntrel;
+    struct { uint32_t at, retry; uint8_t cold, retry_cold; } mfix[MAX_OOL]; /* compact OOL_SLOW patchups */
+    uint32_t nmfix;
     uint32_t nhot, ncold; /* the finished block's parts in words, ncold with the pool */
     uint64_t pool[MAX_LITS];
     uint32_t npool;
@@ -114,6 +116,7 @@ typedef struct {
     uint32_t flags;
     int slow_mem;
     uint64_t page;       /* guest VA of the 16 KB page the block is in */
+    uint64_t va;         /* guest VA of the block entry */
     int no_ijc;          /* indirect branches always go to the dispatcher (breakpoints, tests' stop PC) */
     HvMachine *m;
     uint64_t cur_pc;     /* guest PC of the instruction being translated (or whose out-of-line exit is) */
@@ -358,6 +361,7 @@ static void put_ijc_jump(Emit *e, int check) {
     put(e, LDR_X(6, 6, 8));
     put(e, BR_X(6));                                        /* hit: x0, x1 are the guest's */
     if (!p0) cold_on(e);
+    uint32_t ic0 = e->n;
     link_here(e, to_way1, p0);
     /* Way-1 check, miss resolution and dispatcher exit all live in hv_ijc_thunk. */
     put(e, STR_X(15, 28, HV_CPU_SPILL(3)));
@@ -368,7 +372,10 @@ static void put_ijc_jump(Emit *e, int check) {
         link_here(e, to_exit, p0); /* exit_req: x15 is the raw VA */
         put_tramp(e, B_OP, TRAMP_EXIT15);
     }
-    if (!p0) cold_off(e);
+    if (!p0) {
+        if (!e->flat && e->m->stats_interval) e->m->stats.icold_words[1] += e->n - ic0;
+        cold_off(e);
+    }
 }
 
 /* A direct branch to another page through hv_xjump_thunk (the cache lookup in
@@ -501,6 +508,7 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     uint32_t site_at = e->n;
     put(e, B_OP | 1);
     if (!p0) cold_on(e);
+    uint32_t ic0 = e->n;
     link_here(e, site_at, p0);
     if (e->nsite < MAX_OOL) {
         e->site[e->nsite].slot = slot_index;
@@ -518,13 +526,18 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     put_tramp(e, B_OP, TRAMP_CHAIN);
     if (xa) {
         link_here(e, to_miss, p0);
-        if (use_xjump()) put_xjump(e, target, 0); /* exit_req was checked above if it had to be */
-        else {
+        if (use_xjump()) {
+            put_small(e, 7, slot_index | (1u << 31)); /* bit 31: IJC lookup via slot_info in hv_chain_thunk */
+            put_tramp(e, B_OP, TRAMP_CHAIN);
+        } else {
             put_lit(e, 15, target);
             put_ijc_jump(e, 0);
         }
     }
-    if (!p0) cold_off(e);
+    if (!p0) {
+        if (!e->flat && e->m->stats_interval) e->m->stats.icold_words[0] += e->n - ic0;
+        cold_off(e);
+    }
 }
 
 /* Call hv_helper(cpu, info) and continue unless it leaves. */
@@ -828,6 +841,7 @@ static void put_return(Emit *e) {
     put(e, 0xd65f0000u | 6 << 5);                                         /* ret x6 */
     int p0 = e->in_cold;
     if (!p0) cold_on(e);
+    uint32_t ic0 = e->n;
     link_here(e, to_miss, p0);
     put(e, MOV_X(15, 30));
     if (e->no_ijc) {
@@ -837,7 +851,10 @@ static void put_return(Emit *e) {
         put_small(e, 7, (uint32_t)(e->flags & 0x7fffu) | (shared_ijc ? 1u << 15 : 0));
         put_tramp(e, B_OP, TRAMP_RET);
     }
-    if (!p0) cold_off(e);
+    if (!p0) {
+        if (!e->flat && e->m->stats_interval) e->m->stats.icold_words[2] += e->n - ic0;
+        cold_off(e);
+    }
 }
 
 /* HV_HOIST_CHECK: a conditional branch back (a loop's) tests exit_req before it, in the hot part, where the test is
@@ -859,13 +876,31 @@ static void put_hoisted_check(Emit *e, uint32_t bare, uint64_t target, uint64_t 
     put(e, 0x35000000u | 15);                                         /* cbnz w15, asked (below) */
     int p0 = e->in_cold;
     if (!p0) cold_on(e);
+    uint32_t ic0 = e->n;
     link_here(e, to_req, p0);
-    uint32_t to_taken = e->n;
-    put(e, bare);                                                     /* the guest's condition: taken? */
-    put_exit_to(e, pc + 4);
-    patch_branch(&e->w[to_taken], (int64_t)e->n - to_taken);
-    put_exit_to(e, target);
-    if (!p0) cold_off(e);
+    int64_t diff = (int64_t)target - (int64_t)(pc + 4);
+    uint32_t inv = 0;
+    if ((bare & 0xff000000u) == 0x54000000u) inv = bare ^ 1u;
+    else if ((bare & 0x7c000000u) == 0x34000000u) inv = bare ^ (1u << 24);
+    if (diff == 0) {
+        put_exit_to(e, pc + 4);
+    } else if (inv && diff >= -4095 && diff <= 4095) {
+        put_lit(e, 15, pc + 4);
+        put(e, inv | (2u << 5)); /* skip delta adjust when branch not taken */
+        uint32_t ad = diff >= 0 ? (uint32_t)diff : (uint32_t)(-diff);
+        put(e, (diff >= 0 ? 0x91000000u : 0xd1000000u) | (ad << 10) | (15u << 5) | 15u);
+        put_tramp(e, B_OP, TRAMP_EXIT15);
+    } else {
+        uint32_t to_taken = e->n;
+        put(e, bare);                                                     /* the guest's condition: taken? */
+        put_exit_to(e, pc + 4);
+        patch_branch(&e->w[to_taken], (int64_t)e->n - to_taken);
+        put_exit_to(e, target);
+    }
+    if (!p0) {
+        if (!e->flat && e->m->stats_interval) e->m->stats.icold_words[3] += e->n - ic0;
+        cold_off(e);
+    }
 }
 
 /* Ends the block (returns 1), or 0 for a conditional branch the block goes on past. */
@@ -3267,10 +3302,51 @@ static uint32_t link_site(Emit *e, uint32_t at) {
 
 /* Written in the cold part; branches back to hot (or cold, when emitted from a cold group copy). */
 static void emit_ool(Emit *e) {
+    int stats_on = e->m->stats_interval != 0;
     for (uint32_t i = 0; i < e->nool; i++) {
+        uint32_t ool0 = e->n;
         Ool *o = &e->ool[i];
         int to_cold = o->in_cold;
         int refill = (o->kind == OOL_SLOW || o->kind == OOL_SYS || o->kind == OOL_GROUP) && o->rflags;
+        uint32_t delta_join = o->join >= o->retry ? o->join - o->retry : 0;
+        int no_spill = 1;
+        for (int r = 0; r < o->nrestore; r++)
+            if (!is_free(o->restore[r])) no_spill = 0;
+        uint64_t insn_off = o->pc >= e->va ? o->pc - e->va : ~0ull;
+        int va_canon = ((int64_t)(e->va << 16) >> 16) == (int64_t)e->va && !(e->va & 3);
+        int rf_ok = refill && !(o->rflags & ~0x7ffu) &&
+                    hv_mem_rflags_from_insn(o->insn, (o->rflags >> 1) & 3u) == o->rflags;
+        int can_compact = o->kind == OOL_SLOW && rf_ok && !o->recheck && !o->reload && o->addr < 31 && no_spill &&
+                          delta_join >= 1 && delta_join <= 15 && va_canon &&
+                          insn_off != ~0ull && !(insn_off & 3) && (insn_off >> 2) < HV_MAX_BLOCK_INSNS &&
+                          e->nmfix < MAX_OOL && e->m->cold_va != NULL;
+        if (can_compact) {
+            if (to_cold) link_here(e, o->at, 1);
+            else link_site(e, o->at);
+            uint32_t insn_idx = (uint32_t)(insn_off >> 2);
+            uint32_t el_idx = (o->rflags >> 1) & 3u;
+            if (o->addr != 7) put(e, MOV_X(7, o->addr));
+            put(e, STR_X(30, 28, HV_CPU_X(30)));
+            put_tramp(e, BL_OP, TRAMP_MEM_SLOW);
+            uint32_t meta_at = e->n + 1;
+            put(e, o->insn);
+            put(e, (el_idx << 1) | (insn_idx << 3) | (delta_join << 10));
+            e->mfix[e->nmfix].at = meta_at;
+            e->mfix[e->nmfix].retry = o->retry;
+            e->mfix[e->nmfix].cold = (uint8_t)(!e->flat);
+            e->mfix[e->nmfix].retry_cold = (uint8_t)(to_cold && !e->flat);
+            e->nmfix++;
+            if (stats_on) e->m->stats.ool_words[2] += e->n - ool0;
+            continue;
+        }
+        int nc_why = -1;
+        if (stats_on && o->kind == OOL_SLOW) {
+            if (!refill) nc_why = 0;
+            else if (o->addr >= 31 || o->reload) nc_why = 1;
+            else if (delta_join < 1 || delta_join > 15) nc_why = 2;
+            else if (!rf_ok) nc_why = 3;
+            else nc_why = 4;
+        }
         uint32_t retry = o->retry;
         if (refill && ((!e->flat && !to_cold) || o->reload)) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
@@ -3308,6 +3384,7 @@ static void emit_ool(Emit *e) {
             }
             put(e, B_OP);
             plink(e, e->n - 1, 1, e->grp[o->pc].copy_at, 1);
+            if (stats_on) e->m->stats.ool_words[1] += e->n - ool0;
             continue;
         }
         if (refill) {
@@ -3320,6 +3397,10 @@ static void emit_ool(Emit *e) {
             put_helper_refill(e, o->pc, o->insn, hop, o->rflags, retry);
             put(e, B_OP);
             plink(e, e->n - 1, 1, o->join, to_cold);
+            if (stats_on) {
+                e->m->stats.ool_words[o->kind == OOL_SLOW ? 2 : 4] += e->n - ool0;
+                if (nc_why >= 0) e->m->stats.ool_slow_nc[nc_why] += e->n - ool0;
+            }
             continue;
         }
         unspill(e, o->restore, o->nrestore);
@@ -3327,6 +3408,7 @@ static void emit_ool(Emit *e) {
             if (!o->plain) {
                 /* Interrupt/exit_req check after MSR: must leave for the dispatcher, never chain. */
                 put_exit(e, o->pc);
+                if (stats_on) e->m->stats.ool_words[3] += e->n - ool0;
                 continue;
             }
             e->cur_pc = o->site;
@@ -3337,13 +3419,19 @@ static void emit_ool(Emit *e) {
                 e->site[e->nsite - 1].has_cond = 1;
                 e->site[e->nsite - 1].cond_at = site_at;
             }
+            if (stats_on) e->m->stats.ool_words[3] += e->n - ool0;
         } else if (o->kind == OOL_MSR) {
             put_helper(e, o->pc, o->insn, HV_OP_MSR);
             put_exit(e, o->pc + 4);
+            if (stats_on) e->m->stats.ool_words[4] += e->n - ool0;
         } else {
             put_helper(e, o->pc, o->insn, o->kind == OOL_SYS ? HV_OP_SYS : o->kind == OOL_MRS ? HV_OP_MRS : HV_OP_MEM);
             put(e, B_OP);
             plink(e, e->n - 1, 1, o->join, to_cold);
+            if (stats_on) {
+                e->m->stats.ool_words[o->kind == OOL_SLOW ? 2 : 4] += e->n - ool0;
+                if (nc_why >= 0) e->m->stats.ool_slow_nc[nc_why] += e->n - ool0;
+            }
         }
     }
 }
@@ -3510,7 +3598,7 @@ int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t a
 
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup) {
     Emit *e = &E;
-    e->n = e->other_n = e->npool = e->nfix = e->nool = e->nsite = e->nrel = e->ntrel = 0;
+    e->n = e->other_n = e->npool = e->nfix = e->nool = e->nsite = e->nrel = e->ntrel = e->nmfix = 0;
     e->w = e->hot;
     e->in_cold = 0;
     e->flat = hv_knob[HV_K_TEST2];
@@ -3518,6 +3606,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->flags = b->flags;
     e->slow_mem = m->slow_mem || hv_knob[HV_K_PREDSTAT]; /* HV_PREDSTAT (measuring): every access through hv_mem_emulate */
     e->page = b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+    e->va = b->va;
     e->no_ijc = !m->chain;
     e->m = m;
     e->nogroup = nogroup;
@@ -3627,12 +3716,16 @@ finish_block:
             e->smc_chunks = (~0ull << a) & (~0ull >> (63 - z));
         }
     }
+    uint32_t cold0 = e->n;
     if (!e->nogroup && e->ngrp && emit_group_copies(e, code, b->va, i) != 0) return -1;
+    uint32_t gcopy_words = e->n - cold0;
     emit_ool(e);
     if (m->stats_interval) {
         m->stats.words_inline += inline_words;
         m->stats.words_ool += e->n - (e->flat ? inline_words : 0);
         m->stats.words_pool += e->npool * 2;
+        m->stats.ool_words[0] += gcopy_words;
+        m->stats.ool_words[5] += e->flat ? 0 : cold0;
     }
 
     /* Pool after the cold code, 8-byte aligned; both parts start 8-byte aligned. */
@@ -3675,9 +3768,10 @@ static __thread struct {
     HvMachine *m;
     uint64_t instance_id, gen;
     uint32_t *tramp, *hot, *cold;
+    uint32_t va_idx;
 } chunk;
 
-static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_at, uint32_t **cold_at, uint32_t **tramp_at) {
+static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_at, uint32_t **cold_at, uint32_t **tramp_at, uint32_t *va_idx_out) {
     uint64_t gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
     if (chunk.m != m || chunk.instance_id != m->instance_id || chunk.gen != gen || !chunk.hot ||
         (size_t)(chunk.cold - chunk.hot) < (size_t)hot + cold) {
@@ -3697,25 +3791,40 @@ static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_
             LDR_X(15, 28, HV_CPU_IJC_THUNK),    BR_X(15),
             LDR_X(6, 28, HV_CPU_EXIT_X15),      BR_X(6),
             LDR_X(6, 28, HV_CPU_RET_MISS),      BR_X(6),
+            LDR_X(15, 28, HV_CPU_HELPER_THUNK), 0x910011efu, BR_X(15), 0xd503201fu, /* add x15, x15, #4; br x15; nop */
         };
         hv_jit_write(&m->jit, p, tramp, sizeof tramp);
         hv_jit_finish(&m->jit, p, TRAMP_WORDS);
+        size_t actual_words = (want + 1) & ~(size_t)1;
+        uint32_t *end = p + actual_words;
+        uint32_t va_idx = ~0u;
+        if (m->cold_va && actual_words <= HV_JIT_CHUNK_WORDS) {
+            size_t off = (size_t)(p - m->jit.base);
+            size_t idx = off / HV_JIT_CHUNK_WORDS;
+            if (idx < m->cold_va_nchunks && off == idx * HV_JIT_CHUNK_WORDS) {
+                va_idx = (uint32_t)idx;
+                __atomic_store_n(&m->cold_va[va_idx].count, 0, __ATOMIC_RELAXED);
+                __atomic_store_n(&m->cold_va[va_idx].end, end, __ATOMIC_RELEASE);
+            }
+        }
         chunk.m = m, chunk.instance_id = m->instance_id, chunk.gen = gen;
-        chunk.tramp = p, chunk.hot = p + TRAMP_WORDS, chunk.cold = p + ((want + 1) & ~(size_t)1);
+        chunk.tramp = p, chunk.hot = p + TRAMP_WORDS, chunk.cold = end;
+        chunk.va_idx = va_idx;
     }
     *hot_at = chunk.hot;
     chunk.hot += hot;
     chunk.cold -= cold;
     *cold_at = chunk.cold;
     *tramp_at = chunk.tramp;
+    *va_idx_out = chunk.va_idx;
     return 0;
 }
 
 int hv_translate_place(HvMachine *m, HvBlock *b) {
     Emit *e = &E;
     uint32_t pad = hv_knob[HV_K_TEST1] & ~1u; /* HV_K1: words of nothing after each block's hot part, to see what density is worth */
-    uint32_t *dst, *cold, *tramp;
-    if (chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold, &tramp) != 0) return -1;
+    uint32_t *dst, *cold, *tramp, va_idx;
+    if (chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold, &tramp, &va_idx) != 0) return -1;
     for (uint32_t k = 0; k < e->nrel; k++) {
         uint32_t at = e->rel[k].at, target = e->rel[k].target;
         if (e->rel[k].from_cold) patch_branch(&e->cold[at], (dst + target) - (cold + at));
@@ -3725,6 +3834,31 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         uint32_t at = e->trel[k].at;
         int is_cold = e->trel[k].cold;
         patch_branch(&(is_cold ? e->cold : e->hot)[at], (tramp + (uint32_t)e->trel[k].kind * 2) - ((is_cold ? cold : dst) + at));
+    }
+    for (uint32_t k = 0; k < e->nmfix; k++) {
+        uint32_t *meta_dst = e->mfix[k].cold ? cold : dst;
+        uint32_t *meta_buf = e->mfix[k].cold ? e->cold : e->hot;
+        uint32_t *retry_ptr = (e->mfix[k].retry_cold ? cold : dst) + e->mfix[k].retry;
+        uint32_t *resume_ptr = meta_dst + e->mfix[k].at + 1;
+        int64_t back_retry = resume_ptr - retry_ptr;
+        if (back_retry <= 0 || back_retry > (1 << 18)) return -1;
+        meta_buf[e->mfix[k].at] = (meta_buf[e->mfix[k].at] & 0x3fffu) | ((uint32_t)(back_retry - 1) << 14);
+    }
+    if (e->nmfix) {
+        if (va_idx == ~0u || !m->cold_va || ((int64_t)(b->va << 16) >> 16) != (int64_t)b->va || (b->va & 3))
+            return -1;
+        HvColdVaChunk *vc = &m->cold_va[va_idx];
+        uint32_t cnt = vc->count;
+        if (cnt >= HV_COLD_VA_SLAB * HV_COLD_VA_SLABS) return -1;
+        uint32_t si = cnt / HV_COLD_VA_SLAB;
+        if (!vc->slabs[si]) {
+            vc->slabs[si] = calloc(HV_COLD_VA_SLAB, sizeof *vc->slabs[si]);
+            if (!vc->slabs[si]) return -1;
+        }
+        uint64_t end_off = (uint64_t)(vc->end - cold);
+        if (!end_off || end_off > HV_JIT_CHUNK_WORDS) return -1;
+        vc->slabs[si][cnt % HV_COLD_VA_SLAB] = ((end_off - 1) << 46) | ((b->va >> 2) & ((1ull << 46) - 1));
+        __atomic_store_n(&vc->count, cnt + 1, __ATOMIC_RELEASE);
     }
     /* Exits in the page to blocks that exist already (or back to this one's
        start) are chained now, in the copy about to be written: no trip through

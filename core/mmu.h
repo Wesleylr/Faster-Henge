@@ -72,6 +72,8 @@ void hv_ijc_drop_va(HvCpu *cpu, uint64_t va, int asid);
 /* Translated code's TLB miss: walk and fill without the full helper (see mmu.c). */
 struct HvHelperInfo;
 int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags, const struct HvHelperInfo *info);
+uint32_t hv_mem_rflags_from_insn(uint32_t insn, uint32_t el_idx);
+int hv_tlb_refill_compact(HvCpu *cpu, uint64_t va, uint32_t insn, uint32_t meta0, const uint32_t *resume, struct HvHelperInfo *info);
 struct HvBlock;
 void hv_ijc_fill(HvCpu *cpu, struct HvBlock *b);
 int hv_ijc_fill_checked(HvCpu *cpu, struct HvBlock *b); /* only if the TLB still maps it (0: not cached) */

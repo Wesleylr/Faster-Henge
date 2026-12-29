@@ -1157,7 +1157,10 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
    HV_WALK_ANY: a process switch, which saves and restores many entries and the stashes. */
 #define HV_WALK_ANY      (~0ull)
 #define HV_WALK_USER_ANY (~1ull) /* process switch: only touches user VAs (!((va >> 55) & 1)) */
-#define WALK_LOG 8
+#define WALK_LOG 16
+#define IJC_LOG 8
+_Static_assert(WALK_LOG == (int)(sizeof(((HvPerCpu *)0)->walk_page) / sizeof(((HvPerCpu *)0)->walk_page[0])), "WALK_LOG mismatch");
+_Static_assert(IJC_LOG == (int)(sizeof(((HvPerCpu *)0)->ijc_va) / sizeof(((HvPerCpu *)0)->ijc_va[0])), "IJC_LOG mismatch");
 #define WALK_PAGE_BITS 0x00ffffffffffc000ull /* by the low 56 bits, as drops compare tagged addresses */
 
 static void walk_begin(HvCpu *cpu, uint64_t va) {
@@ -1236,18 +1239,18 @@ static int ijc_fills_elsewhere(HvCpu *target, uint32_t c1, uint32_t c2, uint64_t
     if (!hv_knob[HV_K_WALKLOG]) return 0;
     HvPerCpu *p = target->pc_state;
     uint32_t k1 = c1 >> 1, k2 = (c2 + 1) >> 1; /* fills k1 .. k2 - 1 */
-    if (k2 - k1 > WALK_LOG) return 0;
+    if (k2 - k1 > IJC_LOG) return 0;
     uint64_t lo = va & WALK_PAGE_BITS, span = npages << HV_TLB_PAGE_BITS;
     const uint64_t page_sz = 1ull << HV_TLB_PAGE_BITS;
     for (uint32_t k = k1; k != k2; k++) {
-        uint64_t pg = __atomic_load_n(&p->ijc_va[k & (WALK_LOG - 1)], __ATOMIC_RELAXED) & WALK_PAGE_BITS;
+        uint64_t pg = __atomic_load_n(&p->ijc_va[k & (IJC_LOG - 1)], __ATOMIC_RELAXED) & WALK_PAGE_BITS;
         if (((pg - lo) & 0x00ffffffffffffffull) < span ||
             (((pg + page_sz) - lo) & 0x00ffffffffffffffull) < span)
             return 0;
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     uint32_t c3 = __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST);
-    if ((c3 >> 1) - k1 >= WALK_LOG) return 0;
+    if ((c3 >> 1) - k1 >= IJC_LOG) return 0;
     return 1;
 }
 
@@ -1648,6 +1651,98 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags, const HvHelperInfo *i
     return tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == page_va ? 0 : 1;
 }
 
+/* Reconstruct hv_tlb_refill flags from a memory instruction and el_idx (0 on unsupported encodings).
+   Matches translate_mem's rflags bit-for-bit; pure integer (-mgeneral-regs-only safe). */
+uint32_t hv_mem_rflags_from_insn(uint32_t insn, uint32_t el_idx) {
+    uint32_t size = insn >> 30, v = (insn >> 26) & 1u, opc = (insn >> 22) & 3u;
+    uint32_t bytes = 0, store = 0, align = 0;
+    if ((insn & 0x3b000000u) == 0x18000000u) { /* literal */
+        if (size == 3) return 0;
+        bytes = 1u << (v ? 2u + size : (size == 1 ? 3u : 2u));
+    } else if ((insn & 0x3f200c00u) == 0x19000000u) { /* LDAPUR/STLUR */
+        if (v || (opc == 2 && size == 3) || (opc == 3 && size >= 2)) return 0;
+        bytes = 1u << size;
+        store = opc == 0;
+    } else if ((insn & 0x38000000u) == 0x28000000u) { /* pair */
+        uint32_t l = (insn >> 22) & 1u, mode = (insn >> 23) & 3u;
+        if (size == 3 || (!v && size == 1 && (!l || mode == 0))) return 0;
+        uint32_t sz = v ? 2u + size : (size == 1 ? 2u : size ? 3u : 2u);
+        bytes = 2u << sz;
+        store = !l;
+    } else if ((insn & 0x38000000u) == 0x38000000u) { /* single / atomic / LDRA */
+        int atomic = !((insn >> 24) & 1u) && ((insn >> 21) & 1u) && ((insn >> 10) & 3u) == 0;
+        int ldra = !((insn >> 24) & 1u) && ((insn >> 21) & 1u) && ((insn >> 10) & 1u);
+        if (atomic) {
+            if (v) return 0;
+            uint32_t o3 = (insn >> 15) & 1u, aop = (insn >> 12) & 7u;
+            uint32_t a = (insn >> 23) & 1u, r = (insn >> 22) & 1u, rs = (insn >> 16) & 31u;
+            if (o3 && aop == 4 && a && !r && rs == 31) store = 0; /* LDAPR */
+            else if (o3 && aop != 0) return 0;
+            else store = 1;
+            bytes = 1u << size;
+            align = 1;
+        } else if (ldra) {
+            if (v || size != 3) return 0;
+            bytes = 8;
+        } else {
+            if (v) {
+                if ((opc & 2u) && size != 0) return 0;
+                bytes = 1u << ((opc & 2u) ? 4u : size);
+                store = !(opc & 1u);
+            } else {
+                if ((opc == 2 && size == 3) || (opc == 3 && size >= 2)) return 0;
+                bytes = 1u << size;
+                store = opc == 0;
+            }
+            if (!((insn >> 24) & 1u)) {
+                if ((insn >> 21) & 1u) {
+                    if (((insn >> 10) & 3u) != 2 || !(((insn >> 13) & 7u) & 2u)) return 0;
+                } else if (((insn >> 10) & 3u) == 2 && v) {
+                    return 0;
+                }
+            }
+        }
+    } else {
+        return 0;
+    }
+    if (!bytes || bytes > 64) return 0;
+    if (bytes == 1) align = 0;
+    return (1u << 9) | (align << 10) | store | ((el_idx & 3u) << 1) | ((bytes - 1) << 3);
+}
+
+static uint64_t cold_va_lookup(HvMachine *m, const uint32_t *resume, uint32_t meta0) {
+    if (!m || !m->cold_va || !m->jit.base || resume <= m->jit.base) return 0;
+    size_t idx = (size_t)(resume - m->jit.base) / HV_JIT_CHUNK_WORDS;
+    if (idx >= m->cold_va_nchunks) return 0;
+    HvColdVaChunk *c = &m->cold_va[idx];
+    uint32_t n = __atomic_load_n(&c->count, __ATOMIC_ACQUIRE);
+    uint32_t *end = c->end;
+    if (!end || !n || resume > end) return 0;
+    uint32_t pos = (uint32_t)(end - resume);
+    uint32_t lo = 0, hi = n;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        uint64_t val = c->slabs[mid / HV_COLD_VA_SLAB][mid % HV_COLD_VA_SLAB];
+        uint32_t end_off = (uint32_t)((val >> 46) + 1);
+        if (end_off <= pos) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo >= n) return 0;
+    uint64_t val = c->slabs[lo / HV_COLD_VA_SLAB][lo % HV_COLD_VA_SLAB];
+    uint64_t bva = (uint64_t)((int64_t)(val << 18) >> 16);
+    return bva + (((uint64_t)(meta0 >> 3) & 127u) << 2);
+}
+
+int hv_tlb_refill_compact(HvCpu *cpu, uint64_t va, uint32_t insn, uint32_t meta0, const uint32_t *resume, HvHelperInfo *info) {
+    uint32_t rflags = hv_mem_rflags_from_insn(insn, (meta0 >> 1) & 3u);
+    info->insn = insn;
+    info->op = HV_OP_MEM | (rflags << 8);
+    int r = rflags ? hv_tlb_refill(cpu, va, rflags, info) : 1;
+    if (r == 0 || r == 2) return r;
+    info->pc = cold_va_lookup(cpu->m, resume, meta0);
+    return 1;
+}
+
 /* Put block b in this CPU's indirect-branch cache under its VA (b->va must be in
    the half its flags say: kernel blocks, kernel VAs). */
 void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
@@ -1814,7 +1909,7 @@ int hv_ijc_fill_checked(HvCpu *cpu, HvBlock *b) {
     }
     if (!ijc_note_page(b)) return 0;
     uint32_t ik = __atomic_load_n(&p->ijc_seq, __ATOMIC_RELAXED) >> 1;
-    __atomic_store_n(&p->ijc_va[ik & (WALK_LOG - 1)], b->va & ~(uint64_t)PAGE_MASK, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->ijc_va[ik & (IJC_LOG - 1)], b->va & ~(uint64_t)PAGE_MASK, __ATOMIC_RELEASE);
     __atomic_add_fetch(&p->ijc_seq, 1, __ATOMIC_SEQ_CST);
     int ok = tlb_maps_block(cpu, b);
     if (ok) hv_ijc_fill(cpu, b);

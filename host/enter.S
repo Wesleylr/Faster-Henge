@@ -226,6 +226,9 @@ _hv_helper_entry:
 // x30 points at HvHelperInfo; we move it to x6 and advance x30 past the 16 bytes
 // so returning goes straight to the instruction after HvHelperInfo.
 _hv_helper_thunk:
+    b Lhelper_normal
+    b Lhelper_mem_compact
+Lhelper_normal:
     // Shared page-end recheck for OOL_SLOW (<16B accesses in a page's last 15 bytes):
     // fast check left x6 == 1 iff TLB hit in [page + 0x3ff1 .. page + 0x3fff] and x7 = addr.
     // Preserves NZCV and all guest registers; reloads U (x15 = addend) from L1 TLB.
@@ -260,6 +263,115 @@ _hv_helper_thunk:
     ldr x15, [x30, #8]              // restore U (x15 = addend)
     ldr x30, [x28, #240]            // restore guest x30
     ret x6
+Lhelper_mem_compact:
+    // Compact OOL_SLOW stub (4 words instead of 8, no per-block page quad):
+    //   [x30+0]: insn
+    //   [x30+4]: meta0 (el_idx[2:1] | insn_idx[9:3] | delta_join[13:10] | (back_retry-1)[31:14])
+    // Guest x30 is already saved in [x28, #240]; x7 holds the guest VA; NZCV is live.
+    stp x0, x1, [x28, #0]
+    stp x2, x3, [x28, #16]
+    stp x4, x5, [x28, #32]
+    stp x8, x9, [x28, #64]
+    stp x10, x11, [x28, #80]
+    stp x12, x13, [x28, #96]
+    str x14, [x28, #112]
+    stp x16, x17, [x28, #128]
+    mrs x15, nzcv
+    str x15, [x28, #CPU_NZCV]
+    mov x15, sp
+    str x15, [x28, #CPU_SP]
+    ldr x15, [x28, #CPU_HOST_SP]
+    mov sp, x15
+    sub sp, sp, #16
+    ldr w6, [x30, #0]               // insn
+    ldr w2, [x30, #4]               // meta0
+    add x30, x30, #8                // resume = x30 + 8
+    lsr w4, w2, #14                 // back_retry - 1 (18 bits)
+    add w4, w4, #1                  // back_retry (1..262144)
+    sub x4, x30, x4, lsl #2         // hot_retry
+    ubfx w5, w2, #10, #4            // delta_join
+    add x5, x4, x5, lsl #2          // hot_join
+    str x4, [x28, #CPU_SPILL3]
+    str x5, [x28, #CPU_REFILL_RET]
+    mov x4, x30                     // arg4: resume
+    mov w3, w2                      // arg3: meta0
+    mov w2, w6                      // arg2: insn
+    mov x5, sp                      // arg5: &HvHelperInfo
+    mov x0, x28                     // arg0: cpu
+    mov x1, x7                      // arg1: va
+    bl _hv_tlb_refill_compact
+    mov x7, x0
+    cbz x7, Lcm_retry
+    sub x15, x7, #2
+    cbz x15, Lcm_join
+    // Fallback to full hv_helper(cpu, sp): NZCV and x0..x17/x30/SP are already saved.
+    ldr x15, [x28, #CPU_REFILL_RET]
+    str x15, [x28, #CPU_HELPER_RET]
+    str x15, [x28, #CPU_HELPER_FROM]
+    stp x19, x20, [x28, #152]
+    stp x21, x22, [x28, #168]
+    stp x23, x24, [x28, #184]
+    stp x25, x26, [x28, #200]
+    str x27, [x28, #216]
+    str x29, [x28, #232]
+    stp q0, q1, [x28, #320]
+    stp q2, q3, [x28, #352]
+    stp q4, q5, [x28, #384]
+    stp q6, q7, [x28, #416]
+    stp q8, q9, [x28, #448]
+    stp q10, q11, [x28, #480]
+    stp q12, q13, [x28, #512]
+    stp q14, q15, [x28, #544]
+    stp q16, q17, [x28, #576]
+    stp q18, q19, [x28, #608]
+    stp q20, q21, [x28, #640]
+    stp q22, q23, [x28, #672]
+    stp q24, q25, [x28, #704]
+    stp q26, q27, [x28, #736]
+    stp q28, q29, [x28, #768]
+    stp q30, q31, [x28, #800]
+    mov x0, x28
+    mov x1, sp
+    bl _hv_helper
+    add sp, sp, #16
+    cbnz w0, Lrestore_host
+    ldr x15, [x28, #CPU_HELPER_RET]
+    ldr x0, [x28, #CPU_HELPER_FROM]
+    eor x15, x15, x0
+    LOAD_FLAGS_FP
+    LOAD_X1_X30
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    cbnz x15, 1f
+    ldr x15, [x28, #CPU_HELPER_RET]
+    ldr x0, [x28]
+    ret x15
+1:  ldr x15, [x28, #CPU_HELPER_RET]
+    ldr x0, [x28]
+    isb
+    ret x15
+Lcm_retry:
+    ldr x6, [x28, #CPU_SPILL3]
+    b Lcm_restore
+Lcm_join:
+    ldr x6, [x28, #CPU_REFILL_RET]
+Lcm_restore:
+    add sp, sp, #16
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x0, [x28, #CPU_NZCV]
+    msr nzcv, x0
+    ldp x0, x1, [x28, #0]
+    ldp x2, x3, [x28, #16]
+    ldp x4, x5, [x28, #32]
+    ldp x8, x9, [x28, #64]
+    ldp x10, x11, [x28, #80]
+    ldp x12, x13, [x28, #96]
+    ldr x14, [x28, #112]
+    ldp x16, x17, [x28, #128]
+    ldr x30, [x28, #240]
+    ret x6
+
 Lhelper_direct:
     mov x6, x30
     add x30, x30, #16
@@ -508,6 +620,7 @@ Lfast_ret_target:
 // tries lock-free same-page chaining in hv_chain_resolve (no SIMD save/restore) before
 // falling back to the dispatcher.
 _hv_chain_thunk:
+    tbnz w7, #31, Lchain_xjump
     ldr w15, [x28, #CPU_EXIT_REQ]
     cbnz w15, 1f
     ldr x6, [x28, #CPU_SLOTS]
@@ -569,6 +682,47 @@ _hv_chain_thunk:
 // hv_ijc_thunk: shared way-1 check + miss resolution + exit tail for put_ijc_jump.
 // Entry: x6 = IJC set pointer, w7 = flags | (shared_ijc << 15), [x28, #CPU_SPILL3] = tag.
 // Guest x30 is untouched on a way-1 hit.
+Lchain_xjump:
+    // w7 = slot_index | (1 << 31): look up slot_info[slot].target via IJC (replaces 5-word put_xjump stub).
+    bic w7, w7, #0x80000000
+    ldr x15, [x28, #CPU_SLOT_INFO]
+    add x15, x15, x7, lsl #4
+    ldr w6, [x15, #0]
+    ldr x7, [x15, #8]
+    str w6, [x28, #CPU_SPILL2]
+    and w15, w6, #1
+    add x15, x28, x15, lsl #3
+    ldr x15, [x15, #CPU_IJC_SALT]
+    tbnz w6, #0, 10f
+    lsr x6, x7, #31
+    sub x6, x6, #3
+    lsr x6, x6, #1
+    cbnz x6, 10f
+    ldr x15, [x28, #CPU_IJC_SHARED_SALT]
+    ldr w6, [x28, #CPU_SPILL2]
+    orr w6, w6, #0x8000
+    str w6, [x28, #CPU_SPILL2]
+10: eor x7, x7, x15                  // tag = target ^ salt
+    str x7, [x28, #CPU_SPILL3]
+    eor x6, x7, x7, lsr #16
+    eor x6, x6, x7, lsr #46
+    ubfx x6, x6, #2, #(IJC_BITS - 1)
+    ldr w15, [x28, #CPU_SPILL2]
+    and w15, w15, #15
+    add x15, x28, x15, lsl #3
+    ldr x15, [x15, #CPU_IJC_TAB]
+    add x6, x15, x6, lsl #5
+    ldr x15, [x6]
+    eor x15, x15, x7
+    cbnz x15, 11f
+    ldr x6, [x6, #8]
+    br x6
+11: ldr x15, [x6, #16]
+    eor x15, x15, x7
+    cbnz x15, Lijc_resolve
+    ldr x6, [x6, #24]
+    br x6
+
 _hv_ijc_thunk:
     str x7, [x28, #CPU_SPILL2]
     ldr x7, [x28, #CPU_SPILL3]

@@ -36,11 +36,7 @@
 #define PAGE 0x4000ull
 #define CHUNK_PAGES 256u
 #define CHUNK_BYTES ((uint64_t)CHUNK_PAGES * PAGE)
-#if TARGET_OS_IPHONE
-#define BATCH 4 /* iOS: keep compression working buffers to 64 MB (vs 128 MB) while improving M1 scan/decompress parallelism */
-#else
-#define BATCH 8 /* chunks compressed at once: 2 x 32 MB of buffers */
-#endif
+#define BATCH 8 /* chunks compressed at once: 2 x 64 MB of buffers (raised from 2 -> 4 -> 8 after iOS Jetsam headroom check) */
 
 #define TAG(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
 
@@ -919,6 +915,11 @@ static void release_jit_metadata(HvMachine *m) {
     free(m->slot_xa); m->slot_xa = NULL;
     free(m->slot_xpa); m->slot_xpa = NULL;
     free(m->slot_xnext); m->slot_xnext = NULL;
+    if (m->cold_va) {
+        for (uint32_t i = 0; i < m->cold_va_nchunks; i++)
+            for (uint32_t s = 0; s < HV_COLD_VA_SLABS; s++) free(m->cold_va[i].slabs[s]);
+        free(m->cold_va); m->cold_va = NULL;
+    }
     madvise(m->hash, sizeof m->hash, MADV_FREE);
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages); m->ram[i].code_pages = NULL;
