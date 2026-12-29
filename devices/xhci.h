@@ -79,9 +79,34 @@ typedef struct HvXhci {
     int tp_mt;         /* the guest switched us to multitouch mode (feature report 2) */
     uint64_t tp_delivered;
     uint64_t tp_compressed; /* full-queue compressions (diagnostic, first few logged) */
+    uint64_t tp_last_send_ns;
+    uint32_t tp_last_send_wts;
+    int tp_last_send_valid;
     uint32_t tp_reqs;   /* control requests logged, capped */
     uint32_t tp_db;     /* doorbells logged, capped */
     uint32_t tp_multi_logs; /* multi-finger deliveries logged, capped */
+    struct {
+        int active;
+        uint32_t start_wall_ms, last_send_wall_ms;
+        uint64_t last_send_ns_in_gest, send_min_us, send_max_us;
+        uint32_t send_fast, paced;
+        uint32_t ts_first, prev_ts, last_move_ts;
+        uint32_t frames, move_frames, clamped;
+        uint32_t dt_min, dt_max, last_dt;
+        int32_t last_dx, last_dy, lift_raw_dt;
+        int saw_stop, has_prev_center;
+        int32_t prev_cx, prev_cy;
+        uint32_t prev_mask;
+        double v_max;
+        int max_fingers;
+        uint32_t q_max;
+        uint64_t comp_start;
+        uint32_t burst_max, burst_ge3, gap_max_ms, no_trb;
+        uint32_t burst_logs, fast_gest_logs;
+        uint32_t last_burst_log_ms;
+        struct { uint32_t ts, wall_ms; int32_t cx, cy; uint8_t nf, has_stop; } hist[8];
+        uint32_t hist_n;
+    } tp_diag;
     uint8_t tp_f1[8];   /* feature report 1: the header for the selected sensor register */
     int tp_f1_len;
 } HvXhci;
@@ -91,14 +116,15 @@ HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus);
 void hv_xhci_key(HvXhci *x, uint8_t usage, int down);
 /* The same, by Linux input key code (what the host UI produces). */
 void hv_xhci_key_linux(HvXhci *x, uint16_t code, int down);
-/* Any thread: a Magic Trackpad 2 touch. phase: 0 down, 1 move, 2 up. id: a
-   stable 1..15 for this touch; x, y in sensor units (HV_TP_SENSOR_*). Down and up
-   report at once; a move only updates the finger, and hv_xhci_touch_frame commits
-   one report for all the fingers that moved together. ts_ms is the touch sample's
-   own clock (ms); the guest divides position deltas by timestamp deltas to get
-   speed, so it must be the sample time, not the moment we happen to process it. */
+/* Any thread: a Magic Trackpad 2 touch. phase: 0 down, 1 move, 2 up, 3 batched
+   down, 4 batched up. id: a stable 1..15 for this touch; x, y in sensor units
+   (HV_TP_SENSOR_*). 0 and 2 report at once; 1, 3 and 4 only update the finger,
+   and hv_xhci_touch_frame commits one report for all fingers in the batch. ts_ms
+   is the touch sample's own clock (ms); the guest divides position deltas by
+   timestamp deltas to get speed, so it must be the sample time, not the moment we
+   happen to process it. */
 void hv_xhci_touch(HvXhci *x, int id, int phase, int px, int py, uint32_t ts_ms);
-/* Any thread: send one frame with every finger's current state (ends a move batch),
+/* Any thread: send one frame with every finger's current state (ends a batch),
    stamped with the touch sample's own clock (ms). */
 void hv_xhci_touch_frame(HvXhci *x, uint32_t ts_ms);
 /* Any thread: the pad's full press (a click), down or up. */

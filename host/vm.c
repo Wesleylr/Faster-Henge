@@ -261,18 +261,75 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                 (unsigned long long)m.stats.block_flushes, (unsigned long long)uc->uc_mcontext->__ss.__lr, info->si_addr);
         for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%llx%c", i, (unsigned long long)uc->uc_mcontext->__ss.__x[i], i % 6 == 5 ? '\n' : ' ');
         fprintf(stderr, "\n");
-        fprintf(stderr, "sp=%llx ram %llx size %llx\n", (unsigned long long)uc->uc_mcontext->__ss.__sp, (unsigned long long)(uintptr_t)board.ram, (unsigned long long)board.ram_size);
+        fprintf(stderr, "sp=%llx ram %llx size %llx hv_tlb_tmajor %d nram %d\n", (unsigned long long)uc->uc_mcontext->__ss.__sp, (unsigned long long)(uintptr_t)board.ram, (unsigned long long)board.ram_size, hv_tlb_tmajor, m.nram);
+        for (int r = 0; r < m.nram && r < HV_MAX_RAM; r++) {
+            uint64_t h = (uint64_t)(uintptr_t)m.ram[r].host;
+            fprintf(stderr, "  ram[%d]: pa %llx size %llx host %llx..%llx ro %d\n", r,
+                    (unsigned long long)m.ram[r].pa, (unsigned long long)m.ram[r].size,
+                    (unsigned long long)h, (unsigned long long)(h + m.ram[r].size), m.ram[r].readonly);
+        }
         {
             uint64_t x7 = uc->uc_mcontext->__ss.__x[7], x28 = uc->uc_mcontext->__ss.__x[28];
+            uint64_t x14 = uc->uc_mcontext->__ss.__x[14], x15 = uc->uc_mcontext->__ss.__x[15];
+            uint64_t x23 = uc->uc_mcontext->__ss.__x[23], fa = (uint64_t)(uintptr_t)info->si_addr;
             if (x7 >= x28 && x7 < x28 + sizeof(HvCpu)) {
                 const uint64_t *ent = (const uint64_t *)(uintptr_t)(x7 + 0x500);
                 fprintf(stderr, "tlb entry at +%llx:", (unsigned long long)(x7 - x28));
                 for (int i = 0; i < 16; i++) fprintf(stderr, " %llx", (unsigned long long)ent[i]);
                 fprintf(stderr, "\n");
             }
+            int fault_cpu = -1;
+            for (int i = 0; i < ncpus; i++) {
+                if ((uint64_t)(uintptr_t)&cpus[i] == x28) fault_cpu = i;
+                fprintf(stderr, "  cpu %d (%p): guest pc %llx el%u miss site %llx ttbr0 %llx tcr %llx sctlr %llx gaddend %llx %llx %llx %llx\n",
+                        i, (void *)&cpus[i], (unsigned long long)cpus[i].pc, cpus[i].el, (unsigned long long)cpus[i].miss_site,
+                        (unsigned long long)cpus[i].ttbr0_el1, (unsigned long long)cpus[i].tcr_el1, (unsigned long long)cpus[i].sctlr_el1,
+                        (unsigned long long)cpus[i].gaddend[0], (unsigned long long)cpus[i].gaddend[1],
+                        (unsigned long long)cpus[i].gaddend[2], (unsigned long long)cpus[i].gaddend[3]);
+            }
+            fprintf(stderr, "  fault_cpu %d (x28 %llx) (x14_pg+x15)=%llx (fa-x15)=%llx\n",
+                    fault_cpu, (unsigned long long)x28,
+                    (unsigned long long)((x14 & ~((1ull << HV_TLB_PAGE_BITS) - 1)) + x15),
+                    (unsigned long long)(x15 ? fa - x15 : 0));
+            if (fault_cpu >= 0) {
+                HvCpu *fc = &cpus[fault_cpu];
+                fprintf(stderr, "  fc saved: x6=%llx x7=%llx x14=%llx x15=%llx x23=%llx sp=%llx\n",
+                        (unsigned long long)fc->x[6], (unsigned long long)fc->x[7],
+                        (unsigned long long)fc->x[14], (unsigned long long)fc->x[15],
+                        (unsigned long long)fc->x[23], (unsigned long long)fc->sp);
+                uint64_t cands[4] = {x14, x23, x15 ? fa - x15 : 0, x7};
+                const char *cname[4] = {"x14", "x23", "fa-x15", "x7"};
+                for (int ci = 0; ci < 4; ci++) {
+                    uint64_t va = cands[ci];
+                    if (va < 0x1000) continue;
+                    int dup = 0;
+                    for (int pj = 0; pj < ci; pj++)
+                        if ((cands[pj] >> HV_TLB_PAGE_BITS) == (va >> HV_TLB_PAGE_BITS)) dup = 1;
+                    if (dup) continue;
+                    uint64_t pva = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+                    uint32_t slot = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+                    fprintf(stderr, "  cand %s va=%llx pva=%llx slot=0x%x:\n", cname[ci], (unsigned long long)va, (unsigned long long)pva, slot);
+                    for (int t = 0; t < 6; t++) {
+                        HvL1TlbEntry le = fc->l1_tlb[t][slot];
+                        uint64_t eff = le.tag != HV_TLB_INVALID ? (pva + (uint64_t)le.addend) : 0;
+                        fprintf(stderr, "    l1[%d]: tag=%llx addend=%llx pva+add=%llx\n",
+                                t, (unsigned long long)le.tag, (unsigned long long)le.addend, (unsigned long long)eff);
+                    }
+                    for (int t = 0; t < 3; t++) {
+                        HvTlbEntry te = *hv_tlb_ent(fc, slot, t);
+                        fprintf(stderr, "    l2[%d]: r=%llx w=%llx x=%llx addend=%llx\n",
+                                t, (unsigned long long)te.read_tag, (unsigned long long)te.write_tag,
+                                (unsigned long long)te.exec_tag, (unsigned long long)te.addend);
+                    }
+                    HvWalk wr = {0}, ww = {0};
+                    hv_mmu_walk(fc, va, HV_ACC_READ, (int)fc->el, &wr);
+                    hv_mmu_walk(fc, va, HV_ACC_WRITE, (int)fc->el, &ww);
+                    fprintf(stderr, "    walk(el%u): R fsc=%x pa=%llx bs=%llx r=%u w=%u x=%u | W fsc=%x pa=%llx\n",
+                            fc->el, wr.fsc, (unsigned long long)wr.pa, (unsigned long long)wr.block_size,
+                            wr.r, wr.w, wr.x, ww.fsc, (unsigned long long)ww.pa);
+                }
+            }
         }
-        for (int i = 0; i < ncpus; i++)
-            fprintf(stderr, "  cpu %d: guest pc %llx el%u miss site %llx\n", i, (unsigned long long)cpus[i].pc, cpus[i].el, (unsigned long long)cpus[i].miss_site);
         if (in_rx) { /* the code it ran up to here, as it stands */
             uint64_t from = pc - 0x300 < rx ? rx : pc - 0x300;
             fprintf(stderr, "  words from rx+%llx:", (unsigned long long)(from - rx));
@@ -620,7 +677,14 @@ static int all_saving(void) {
     return 1;
 }
 
+static double pause_mono(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
 int hv_vm_finish_pause(void) {
+    double t0 = pause_mono();
     atomic_store(&kicker_stopped, 1);
     for (int i = 1; i < ncpus; i++)
         if (secondary_started[i]) pthread_join(secondary_threads[i], NULL);
@@ -628,20 +692,27 @@ int hv_vm_finish_pause(void) {
     kicker_started = 0;
     memset(secondary_started, 0, sizeof secondary_started);
     if (!all_saving()) return -1;
+    double t1 = pause_mono();
     paused_counter = hv_counter() - m.cntvoff;
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
     paused_wall_ns = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
     hv_virtio_blk_stop(board.root_blk);
     hv_virtio_blk_stop(board.aux_blk);
+    double t2 = pause_mono();
     if (sound_on) hv_audio_detach(); /* the host's player stops; the stream's state stays in the device */
+    double t3 = pause_mono();
     hv_pvg_lite_quiesce(board.pvg);
+    double t4 = pause_mono();
     hv_dev_lock(&m);
     int idle = hv_virtio_blk_idle(board.root_blk) && hv_virtio_blk_idle(board.aux_blk);
     hv_dev_unlock(&m);
     if (!idle) fprintf(stderr, "hengevm: pause: disk requests still in flight; it cannot be saved like this\n");
     pause_clean = idle;
     hv_vm_flush_disks();
+    double t5 = pause_mono();
+    fprintf(stderr, "hengevm: pause: %.2f s (join %.2f s, blk_stop %.2f s, audio %.2f s, pvg_quiesce %.2f s, flush_disks %.2f s, clean=%d)\n",
+            t5 - t0, t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4, idle);
     set_pause_state(2);
     return 0;
 }

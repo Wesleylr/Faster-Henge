@@ -255,6 +255,10 @@ static void set_ep_state(HvXhci *x, int slot, int dci, uint32_t state) {
 /* ---- endpoint 0: the devices' control requests ---- */
 
 static int tp_build_report(HvXhci *x, uint8_t *out);
+static uint32_t tp_now_ms(void);
+static uint64_t tp_now_ns(void);
+static int tp_pace_on(void);
+static uint32_t tp_wire_ms(const uint8_t *r);
 
 /* The Magic Trackpad 2's surface, in 0.01 mm (160.0 x 114.9 mm). The guest's driver
    reads it out of the sensor-surface register to scale touches into millimetres. */
@@ -508,7 +512,29 @@ static void run_ep_in(HvXhci *x, int slot) {
             transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, dci);
         }
     } else {
-        while (x->tp_rhead != x->tp_rtail && ring_peek(x, r, trb, &at)) {
+        uint32_t sent = 0, first_ts = 0, last_ts = 0;
+        int deferred = 0, pace = tp_pace_on();
+        while (x->tp_rhead != x->tp_rtail) {
+            uint32_t q_now = x->tp_rtail - x->tp_rhead;
+            const uint8_t *next_rep = x->tp_reports[x->tp_rhead % HV_TP_REPORTS];
+            uint32_t next_wts = tp_wire_ms(next_rep);
+            uint64_t now_ns = tp_now_ns();
+            if (pace && x->tp_last_send_valid) {
+                uint32_t wdt = (next_wts - x->tp_last_send_wts) & 0x1fffff;
+                uint32_t min_ms = 4; /* matches USB bInterval = 4 ms */
+                if (wdt > 0 && wdt <= 20) {
+                    uint32_t target = wdt < 16 ? wdt : 16;
+                    if (q_now >= 12) target = 4;
+                    else if (q_now >= 6 && target > 8) target = 8;
+                    if (target > min_ms) min_ms = target;
+                }
+                if (now_ns - x->tp_last_send_ns < (uint64_t)min_ms * 1000000ull) {
+                    deferred = 1;
+                    x->tp_diag.paced++;
+                    break;
+                }
+            }
+            if (!ring_peek(x, r, trb, &at)) break;
             int type = (trb[3] >> 10) & 0x3f;
             ring_advance(r);
             if (type != TRB_NORMAL) continue;
@@ -516,10 +542,26 @@ static void run_ep_in(HvXhci *x, int slot) {
             uint32_t want = trb[2] & 0x1ffff;
             uint32_t len = x->tp_rlen[x->tp_rhead % HV_TP_REPORTS];
             uint32_t n = want < len ? want : len;
-            const uint8_t *rep = x->tp_reports[x->tp_rhead % HV_TP_REPORTS];
+            const uint8_t *rep = next_rep;
+            uint32_t wts = next_wts;
+            if (!sent) first_ts = wts;
+            last_ts = wts;
             wr(x, buf, rep, n);
             x->tp_rhead++;
             x->tp_delivered++;
+            sent++;
+            if (x->tp_diag.active) {
+                if (x->tp_diag.last_send_ns_in_gest) {
+                    uint64_t gap_us = (now_ns - x->tp_diag.last_send_ns_in_gest) / 1000;
+                    if (gap_us < x->tp_diag.send_min_us) x->tp_diag.send_min_us = gap_us;
+                    if (gap_us > x->tp_diag.send_max_us) x->tp_diag.send_max_us = gap_us;
+                    if (gap_us < 4000) x->tp_diag.send_fast++;
+                }
+                x->tp_diag.last_send_ns_in_gest = now_ns;
+            }
+            x->tp_last_send_ns = now_ns;
+            x->tp_last_send_wts = wts;
+            x->tp_last_send_valid = 1;
             if (x->tp_delivered <= 16) fprintf(stderr, "hengevm: xhci: trackpad: %u bytes to the guest (delivered %llu)\n", n, (unsigned long long)x->tp_delivered);
             if (len >= 30 && x->tp_multi_logs < 40) { /* two fingers or more: dump the frame so we can watch them move */
                 x->tp_multi_logs++;
@@ -534,6 +576,26 @@ static void run_ep_in(HvXhci *x, int slot) {
                 fprintf(stderr, "\n");
             }
             transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, dci);
+        }
+        uint32_t q_rem = x->tp_rtail - x->tp_rhead;
+        if (q_rem && !deferred) x->tp_diag.no_trb++;
+        if (sent) {
+            uint32_t wall = tp_now_ms();
+            uint32_t wall_gap = x->tp_diag.last_send_wall_ms ? (wall - x->tp_diag.last_send_wall_ms) : 0;
+            uint32_t ts_span = (last_ts - first_ts) & 0x1fffff;
+            x->tp_diag.last_send_wall_ms = wall;
+            if (x->tp_diag.active) {
+                if (sent > x->tp_diag.burst_max) x->tp_diag.burst_max = sent;
+                if (sent >= 3) x->tp_diag.burst_ge3++;
+                if (wall_gap > x->tp_diag.gap_max_ms) x->tp_diag.gap_max_ms = wall_gap;
+            }
+            if (sent >= 3 && ((x->tp_diag.active && x->tp_diag.burst_logs < 4) ||
+                              (wall - x->tp_diag.last_burst_log_ms) >= 250)) {
+                x->tp_diag.burst_logs++;
+                x->tp_diag.last_burst_log_ms = wall;
+                fprintf(stderr, "hengevm: xhci: tp-burst: sent=%u q_rem=%u wall_gap=%ums ts_span=%ums no_trb=%u\n",
+                        sent, q_rem, wall_gap, ts_span, x->tp_diag.no_trb);
+            }
         }
     }
     pthread_mutex_unlock(&x->mu);
@@ -753,12 +815,16 @@ static void reset(HvXhci *x) {
     memset(x->tp_fingers, 0, sizeof x->tp_fingers);
     x->tp_button = 0;
     x->tp_ts = 0;
+    x->tp_last_send_ns = 0;
+    x->tp_last_send_wts = 0;
+    x->tp_last_send_valid = 0;
     x->tp_rhead = x->tp_rtail = 0;
     x->tp_mt = 0;
     x->tp_delivered = 0;
     x->tp_reqs = 0;
     x->tp_db = 0;
     x->tp_multi_logs = 0;
+    memset(&x->tp_diag, 0, sizeof x->tp_diag);
     x->tp_f1_len = 0;
     for (int p = 0; p < HV_XHCI_PORTS; p++)
         x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
@@ -1026,10 +1092,23 @@ static int tp_build_report(HvXhci *x, uint8_t *out) {
    wall-clock stamps them all ~1 ms apart and the guest reads a flick as enormous speed,
    which is what sends scroll inertia flying on release. tp_now_ms is only the fallback
    for the physical button, which has no sample clock. */
-static uint32_t tp_now_ms(void) {
+static uint64_t tp_now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint32_t)((uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static int tp_pace_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("HV_TP_PACE");
+        on = !(e && e[0] == '0' && e[1] == '\0');
+    }
+    return on;
+}
+
+static uint32_t tp_now_ms(void) {
+    return (uint32_t)(tp_now_ns() / 1000000ull);
 }
 
 /* Equal only for consecutive samples in the same contact/button phase.
@@ -1118,16 +1197,143 @@ static void tp_make_room(HvXhci *x) {
    ts_ms 0 falls back to the current time (the physical button). */
 static void tp_queue(HvXhci *x, uint32_t ts_ms) {
     uint8_t r[HV_TP_REPORT_LEN];
-    /* Strictly increasing: two frames with the same timestamp would give the guest a
-       zero time delta (speed = distance / 0) and it can throw the frame away. */
+    /* Keep timestamps spaced like a real 120 Hz Magic Trackpad 2 report stream (~8 ms).
+       iPadOS frequently delivers touchesEnded (especially the first finger of a two-finger
+       lift) with the same event timestamp as the preceding touchesMoved; clamping to +1 ms
+       shrinks dt by ~8x and makes AppleMultitouchDevice launch scroll inertia 5-8x too fast. */
     uint32_t now = ts_ms ? ts_ms : tp_now_ms();
-    x->tp_ts = now > x->tp_ts ? now : x->tp_ts + 1;
+    int clamped = 0;
+    if (!x->tp_ts) {
+        x->tp_ts = now;
+    } else if ((int32_t)(now - x->tp_ts) < 6) {
+        clamped = 1;
+        x->tp_ts += 8;
+    } else {
+        x->tp_ts = now;
+    }
     int len = tp_build_report(x, r);
     if (x->tp_rtail - x->tp_rhead == HV_TP_REPORTS) tp_make_room(x);
     unsigned at = x->tp_rtail % HV_TP_REPORTS;
     memcpy(x->tp_reports[at], r, (size_t)len);
     x->tp_rlen[at] = (uint8_t)len;
     x->tp_rtail++;
+    /* Per-gesture diagnostic summary (active contacts -> all lifted). */
+    int any_in = 0, active_nf = 0, has_stop = 0;
+    int64_t sum_x = 0, sum_y = 0;
+    uint32_t active_mask = 0;
+    for (int i = 0; i < HV_TP_FINGERS; i++) {
+        const struct HvTpFinger *f = &x->tp_fingers[i];
+        if (!f->in) continue;
+        any_in = 1;
+        if (f->state == 7) has_stop = 1;
+        if (f->state == 4) {
+            active_nf++;
+            active_mask |= 1u << (f->id & 15);
+            sum_x += f->x - HV_TP_SENSOR_X / 2;
+            sum_y += -(f->y - HV_TP_SENSOR_Y / 2);
+        }
+    }
+    uint32_t wall = tp_now_ms();
+    uint32_t q_depth = x->tp_rtail - x->tp_rhead;
+    if (any_in && !x->tp_diag.active) {
+        uint32_t prev_burst_log = x->tp_diag.last_burst_log_ms;
+        uint32_t prev_fast_logs = x->tp_diag.fast_gest_logs;
+        memset(&x->tp_diag, 0, sizeof x->tp_diag);
+        x->tp_diag.active = 1;
+        x->tp_diag.start_wall_ms = wall;
+        x->tp_diag.last_burst_log_ms = prev_burst_log;
+        x->tp_diag.fast_gest_logs = prev_fast_logs;
+        x->tp_diag.send_min_us = UINT64_MAX;
+        x->tp_diag.ts_first = x->tp_ts;
+        x->tp_diag.prev_ts = x->tp_ts;
+        x->tp_diag.last_move_ts = x->tp_ts;
+        x->tp_diag.comp_start = x->tp_compressed;
+        x->tp_diag.dt_min = UINT32_MAX;
+    }
+    if (x->tp_diag.active) {
+        x->tp_diag.frames++;
+        if (clamped) x->tp_diag.clamped++;
+        if (active_nf > x->tp_diag.max_fingers) x->tp_diag.max_fingers = active_nf;
+        if (q_depth > x->tp_diag.q_max) x->tp_diag.q_max = q_depth;
+        if (has_stop && !x->tp_diag.saw_stop) {
+            x->tp_diag.saw_stop = 1;
+            x->tp_diag.lift_raw_dt = (int32_t)(now - x->tp_diag.last_move_ts);
+        }
+        int32_t hist_cx = 0, hist_cy = 0;
+        if (active_nf > 0) {
+            hist_cx = (int32_t)(sum_x / active_nf);
+            hist_cy = (int32_t)(sum_y / active_nf);
+        }
+        x->tp_diag.hist[x->tp_diag.hist_n % 8].ts = x->tp_ts;
+        x->tp_diag.hist[x->tp_diag.hist_n % 8].wall_ms = wall - x->tp_diag.start_wall_ms;
+        x->tp_diag.hist[x->tp_diag.hist_n % 8].cx = hist_cx;
+        x->tp_diag.hist[x->tp_diag.hist_n % 8].cy = hist_cy;
+        x->tp_diag.hist[x->tp_diag.hist_n % 8].nf = (uint8_t)active_nf;
+        x->tp_diag.hist[x->tp_diag.hist_n % 8].has_stop = (uint8_t)has_stop;
+        x->tp_diag.hist_n++;
+        if (active_nf > 0) {
+            int32_t cx = hist_cx;
+            int32_t cy = hist_cy;
+            if (x->tp_diag.has_prev_center && active_mask == x->tp_diag.prev_mask) {
+                uint32_t dt = x->tp_ts - x->tp_diag.prev_ts;
+                int32_t dx = cx - x->tp_diag.prev_cx;
+                int32_t dy = cy - x->tp_diag.prev_cy;
+                if (dt > 0) {
+                    x->tp_diag.move_frames++;
+                    if (dt < x->tp_diag.dt_min) x->tp_diag.dt_min = dt;
+                    if (dt > x->tp_diag.dt_max) x->tp_diag.dt_max = dt;
+                    x->tp_diag.last_dt = dt;
+                    x->tp_diag.last_dx = dx;
+                    x->tp_diag.last_dy = dy;
+                    double v = (double)(dy < 0 ? -dy : dy) / (double)dt;
+                    if (v > x->tp_diag.v_max) x->tp_diag.v_max = v;
+                }
+            }
+            x->tp_diag.has_prev_center = 1;
+            x->tp_diag.prev_cx = cx;
+            x->tp_diag.prev_cy = cy;
+            x->tp_diag.prev_mask = active_mask;
+            x->tp_diag.last_move_ts = x->tp_ts;
+        } else {
+            x->tp_diag.has_prev_center = 0;
+        }
+        x->tp_diag.prev_ts = x->tp_ts;
+        if (!any_in) {
+            double v_last = x->tp_diag.last_dt ? (double)(x->tp_diag.last_dy < 0 ? -x->tp_diag.last_dy : x->tp_diag.last_dy) / (double)x->tp_diag.last_dt : 0.0;
+            uint32_t dt_min = x->tp_diag.move_frames ? x->tp_diag.dt_min : 0;
+            double send_min_ms = x->tp_diag.send_min_us == UINT64_MAX ? 0.0 : (double)x->tp_diag.send_min_us / 1000.0;
+            double send_max_ms = (double)x->tp_diag.send_max_us / 1000.0;
+            fprintf(stderr,
+                    "hengevm: xhci: tp-gest: f=%d frames=%u move=%u dur=%u/%ums clamped=%u dt=%u/%u/%u "
+                    "dy_last=%d v_last=%.2f v_max=%.2f lift_dt=%d q=%u/%u comp=%llu burst=%u/%u gap=%ums "
+                    "no_trb=%u paced=%u send=%.1f/%.1fms fast=%u\n",
+                    x->tp_diag.max_fingers, x->tp_diag.frames, x->tp_diag.move_frames,
+                    x->tp_ts - x->tp_diag.ts_first, wall - x->tp_diag.start_wall_ms,
+                    x->tp_diag.clamped, dt_min, x->tp_diag.dt_max, x->tp_diag.last_dt,
+                    x->tp_diag.last_dy, v_last, x->tp_diag.v_max, x->tp_diag.lift_raw_dt,
+                    q_depth, x->tp_diag.q_max,
+                    (unsigned long long)(x->tp_compressed - x->tp_diag.comp_start),
+                    x->tp_diag.burst_max, x->tp_diag.burst_ge3, x->tp_diag.gap_max_ms,
+                    x->tp_diag.no_trb, x->tp_diag.paced, send_min_ms, send_max_ms, x->tp_diag.send_fast);
+            if (x->tp_diag.max_fingers >= 2 && x->tp_diag.v_max >= 12.0 && x->tp_diag.fast_gest_logs < 6) {
+                x->tp_diag.fast_gest_logs++;
+                uint32_t cnt = x->tp_diag.hist_n < 8 ? x->tp_diag.hist_n : 8;
+                uint32_t start = x->tp_diag.hist_n - cnt;
+                fprintf(stderr, "hengevm: xhci: tp-tail:");
+                for (uint32_t k = 0; k < cnt; k++) {
+                    unsigned idx = (start + k) % 8;
+                    fprintf(stderr, " [ts=%u w=%u nf=%u s=%u cy=%d]",
+                            x->tp_diag.hist[idx].ts - x->tp_diag.ts_first,
+                            x->tp_diag.hist[idx].wall_ms,
+                            x->tp_diag.hist[idx].nf,
+                            x->tp_diag.hist[idx].has_stop,
+                            x->tp_diag.hist[idx].cy);
+                }
+                fprintf(stderr, "\n");
+            }
+            x->tp_diag.active = 0;
+        }
+    }
 }
 
 static struct HvTpFinger *tp_new_finger(HvXhci *x) {
@@ -1138,7 +1344,7 @@ static struct HvTpFinger *tp_new_finger(HvXhci *x) {
 void hv_xhci_touch(HvXhci *x, int id, int phase, int px, int py, uint32_t ts_ms) {
     if (!x || id < 1 || id > 15) return;
     pthread_mutex_lock(&x->mu);
-    if (phase == 0) {
+    if (phase == 0 || phase == 3) {
         struct HvTpFinger *f = tp_new_finger(x);
         if (f) {
             f->in = 1;
@@ -1146,7 +1352,7 @@ void hv_xhci_touch(HvXhci *x, int id, int phase, int px, int py, uint32_t ts_ms)
             f->x = px;
             f->y = py;
             f->state = 4; /* contact: a touch, not a hover, so the guest tracks it at once */
-            tp_queue(x, ts_ms);
+            if (phase == 0) tp_queue(x, ts_ms);
         }
     } else {
         for (int i = 0; i < HV_TP_FINGERS; i++) {
@@ -1159,25 +1365,52 @@ void hv_xhci_touch(HvXhci *x, int id, int phase, int px, int py, uint32_t ts_ms)
                 /* no report yet: the caller commits one frame holding every finger that
                    moved, so the guest sees them move together instead of one at a time */
             } else {
+                f->x = px;
+                f->y = py;
                 f->state = 7; /* stop */
-                tp_queue(x, ts_ms);
-                f->in = 0;
-                f->state = 0; /* none */
-                tp_queue(x, ts_ms);
+                if (phase == 2) {
+                    tp_queue(x, ts_ms);
+                    f->in = 0;
+                    f->state = 0; /* none */
+                    int any_left = 0;
+                    for (int j = 0; j < HV_TP_FINGERS; j++)
+                        if (x->tp_fingers[j].in) { any_left = 1; break; }
+                    if (!any_left) tp_queue(x, ts_ms);
+                }
             }
             break;
         }
     }
     pthread_mutex_unlock(&x->mu);
-    if (phase != 1) hv_machine_wake(x->m); /* moves are published by touch_frame */
+    if (phase == 0 || phase == 2) hv_machine_wake(x->m); /* batched phases wake in touch_frame */
 }
 
-/* Commit one frame with the current state of all the fingers: a move batch ends
-   here, so a gesture's fingers all land in the same report. */
+/* Commit one frame with the current state of all the fingers: a down/move/up batch
+   ends here, so simultaneous fingers land in the same report. Stopping fingers (s7)
+   are retired right after the frame; an idle empty frame is only queued once no
+   fingers remain, so lifting one finger of a multi-finger gesture does not inject a
+   synthetic +1 ms frame that shrinks the remaining finger's next dt. */
 void hv_xhci_touch_frame(HvXhci *x, uint32_t ts_ms) {
     if (!x) return;
     pthread_mutex_lock(&x->mu);
+    int had_stop = 0, any_left = 0;
+    for (int i = 0; i < HV_TP_FINGERS; i++) {
+        if (x->tp_fingers[i].in && x->tp_fingers[i].state == 7) had_stop = 1;
+    }
     tp_queue(x, ts_ms);
+    if (had_stop) {
+        for (int i = 0; i < HV_TP_FINGERS; i++) {
+            struct HvTpFinger *f = &x->tp_fingers[i];
+            if (!f->in) continue;
+            if (f->state == 7) {
+                f->in = 0;
+                f->state = 0;
+            } else {
+                any_left = 1;
+            }
+        }
+        if (!any_left) tp_queue(x, ts_ms);
+    }
     pthread_mutex_unlock(&x->mu);
     hv_machine_wake(x->m);
 }

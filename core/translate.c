@@ -1,5 +1,6 @@
 #include "translate.h"
 
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -960,27 +961,42 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
 
 typedef struct {
     uint32_t at[64];
+    uint8_t why[64];
     int n;
 } InlineBails;
 
-static void inl_bail_b(Emit *e, InlineBails *b) {
-    if (b->n < (int)(sizeof b->at / sizeof b->at[0])) b->at[b->n++] = e->n;
-    else e->overflow = 1;
+static void inl_bail_b_w(Emit *e, InlineBails *b, uint8_t why) {
+    if (b->n < (int)(sizeof b->at / sizeof b->at[0])) {
+        b->why[b->n] = why;
+        b->at[b->n++] = e->n;
+    } else e->overflow = 1;
     put(e, B_OP);
+}
+
+static void inl_bail_b(Emit *e, InlineBails *b) {
+    inl_bail_b_w(e, b, 0);
 }
 
 /* Branch to the fallback when reg is zero / non-zero.  The target is patched
    when the prefix ends, so each check is one CBZ/CBNZ in the hot part. */
-static void inl_bail_if_zero(Emit *e, InlineBails *b, int reg) {
-    if (b->n < (int)(sizeof b->at / sizeof b->at[0])) b->at[b->n++] = e->n;
-    else e->overflow = 1;
+static void inl_bail_if_zero_w(Emit *e, InlineBails *b, int reg, uint8_t why) {
+    if (b->n < (int)(sizeof b->at / sizeof b->at[0])) {
+        b->why[b->n] = why;
+        b->at[b->n++] = e->n;
+    } else e->overflow = 1;
     put(e, CBZ_X(reg));
 }
 
-static void inl_bail_if_nonzero(Emit *e, InlineBails *b, int reg) {
-    if (b->n < (int)(sizeof b->at / sizeof b->at[0])) b->at[b->n++] = e->n;
-    else e->overflow = 1;
+static void inl_bail_if_nonzero_w(Emit *e, InlineBails *b, int reg, uint8_t why) {
+    if (b->n < (int)(sizeof b->at / sizeof b->at[0])) {
+        b->why[b->n] = why;
+        b->at[b->n++] = e->n;
+    } else e->overflow = 1;
     put(e, CBNZ_X(reg));
+}
+
+static void inl_bail_if_nonzero(Emit *e, InlineBails *b, int reg) {
+    inl_bail_if_nonzero_w(e, b, reg, 0);
 }
 
 static void inl_patch_bails(Emit *e, InlineBails *b, uint32_t target) {
@@ -1026,34 +1042,38 @@ static void inl_return_if_nonpositive(Emit *e) {
 /* Host address of an up-to-16-byte EL0 access at va_reg; bails if the small TLB
    check fails (same tag/offset rule as translate_mem).  Uses x6/x7/x15: x6 may
    hold the address (it is read, not written); the result is in x15. */
-static void inl_guest_addr(Emit *e, InlineBails *b, int va_reg, int write, unsigned bytes) {
+static void inl_guest_addr_w(Emit *e, InlineBails *b, int va_reg, int write, unsigned bytes, uint8_t why) {
     put_l1_slot(e, 7, va_reg, 0, write);
     put(e, LDP_X(7, 15, 7, 0));
     put(e, SUB_X(7, va_reg, 7));
     put_add_imm(e, 7, 7, (int64_t)bytes - 1 - HV_TLB_ADJ); /* exact end, even in a page's last bytes */
     put(e, UBFM_X(7, 7, HV_TLB_PAGE_BITS, 63));
-    inl_bail_if_nonzero(e, b, 7);
+    inl_bail_if_nonzero_w(e, b, 7, why);
     put(e, ADD_LSL(15, va_reg, 15, 0));
 }
 
+static void inl_guest_addr(Emit *e, InlineBails *b, int va_reg, int write, unsigned bytes) {
+    inl_guest_addr_w(e, b, va_reg, write, bytes, 0);
+}
+
 /* Signed positive, non-tagged object pointer in x0. */
-static void inl_check_obj(Emit *e, InlineBails *b) {
-    inl_bail_if_zero(e, b, 0);
+static void inl_check_obj_w(Emit *e, InlineBails *b, uint8_t why_nil, uint8_t why_tagged) {
+    inl_bail_if_zero_w(e, b, 0, why_nil);
     put(e, UBFM_X(6, 0, 63, 63));
-    inl_bail_if_nonzero(e, b, 6);
+    inl_bail_if_nonzero_w(e, b, 6, why_tagged);
 }
 
 /* Swift native HeapObject: positive, canonical 47-bit, spare bits clear, and at
    least one 4 KB guard page away from zero.  Anything else goes back to the
    runtime's own validity checks. */
 static void inl_check_swift_obj(Emit *e, InlineBails *b) {
-    inl_check_obj(e, b);
+    inl_check_obj_w(e, b, 2, 2);
     put(e, UBFM_X(6, 0, 0, 2));
-    inl_bail_if_nonzero(e, b, 6);
+    inl_bail_if_nonzero_w(e, b, 6, 2);
     put(e, UBFM_X(6, 0, 47, 63));
-    inl_bail_if_nonzero(e, b, 6);
+    inl_bail_if_nonzero_w(e, b, 6, 2);
     inl_lsr_imm(e, 6, 0, 12);
-    inl_bail_if_zero(e, b, 6);
+    inl_bail_if_zero_w(e, b, 6, 2);
 }
 
 /* The ObjC class's class_data_bits at +0x20 must have FAST_HAS_DEFAULT_RR (bit 2):
@@ -1062,73 +1082,75 @@ static void inl_check_swift_obj(Emit *e, InlineBails *b) {
 static void inl_objc_default_rr(Emit *e, InlineBails *b) {
     put(e, UBFM_X(6, 15, 3, 46)); /* isa.shiftcls: bits 3..46 */
     inl_lsl_imm(e, 6, 6, 3);
-    inl_bail_if_zero(e, b, 6);
+    inl_bail_if_zero_w(e, b, 6, 1); /* raw_isa / zero shiftcls */
     inl_add_imm(e, 6, 6, 0x20);
-    inl_guest_addr(e, b, 6, 0, 8);
+    inl_guest_addr_w(e, b, 6, 0, 8, 5); /* tlb_cls */
     put(e, LDR_X(15, 15, 0));
     put(e, UBFM_X(6, 15, 2, 2));
-    inl_bail_if_zero(e, b, 6);
+    inl_bail_if_zero_w(e, b, 6, 6); /* no_default_rr */
 }
 
 /* objc_retain: increment the inline extra_rc field in the object's isa word with a
    relaxed CAS.  Only nonpointer isas, extra_rc 1..254, no sidetable, and classes
-   with the default RR implementation qualify. */
+   with the default RR implementation qualify.  Check write permission only right
+   before the CAS so read-only constant objects bail on their real reason instead
+   of risking a write fault on a read-only page.
+   rt_bail_why[1]: 0 tlb_obj, 1 raw_isa, 2 sidetable, 3 rc_low, 4 rc_overflow, 5 tlb_cls, 6 no_default_rr, 7 cas_fail. */
 static void inl_objc_retain(Emit *e, InlineBails *b) {
     inl_return_if_nonpositive(e);
-    inl_guest_addr(e, b, 0, 0, 8);
-    put(e, STR_X(15, 28, HV_CPU_SPILL(0))); /* host address of the isa word */
+    inl_guest_addr_w(e, b, 0, 0, 8, 0);
     put(e, LDR_X(15, 15, 0));
     put(e, STR_X(15, 28, HV_CPU_SPILL(1))); /* raw isa */
     put(e, UBFM_X(6, 15, 0, 0));
-    inl_bail_if_zero(e, b, 6); /* nonpointer */
+    inl_bail_if_zero_w(e, b, 6, 1); /* nonpointer */
     put(e, UBFM_X(6, 15, 55, 55));
-    inl_bail_if_nonzero(e, b, 6); /* has_sidetable_rc: slow path */
+    inl_bail_if_nonzero_w(e, b, 6, 2); /* has_sidetable_rc: slow path */
     put(e, UBFM_X(6, 15, 56, 63));
-    inl_bail_if_zero(e, b, 6);
+    inl_bail_if_zero_w(e, b, 6, 3); /* extra_rc == 0 */
     inl_add_imm(e, 7, 6, 1);
     put(e, UBFM_X(7, 7, 8, 8));
-    inl_bail_if_nonzero(e, b, 7); /* extra_rc == 0xff: overflow */
+    inl_bail_if_nonzero_w(e, b, 7, 4); /* extra_rc == 0xff: overflow */
     inl_objc_default_rr(e, b);
+    inl_guest_addr_w(e, b, 0, 1, 8, 0); /* verify writable host mapping before CAS */
     put(e, LDR_X(6, 28, HV_CPU_SPILL(1)));
-    put(e, STR_X(6, 28, HV_CPU_SPILL(2)));
-    put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
     put_mov_imm(e, 7, 1ull << 56, 1);
     put(e, ADD_LSL(7, 6, 7, 0));
     put(e, 0xc8a0fc00u | (6u << 16) | (15u << 5) | 7u); /* cas x6, x7, [x15] */
-    put(e, LDR_X(7, 28, HV_CPU_SPILL(2)));
+    put(e, LDR_X(7, 28, HV_CPU_SPILL(1)));
     put(e, SUB_X(7, 6, 7));
-    inl_bail_if_nonzero(e, b, 7);
+    inl_bail_if_nonzero_w(e, b, 7, 7); /* cas_fail */
     inl_inc_counter(e, HV_CPU_RT_HITS, e->inline_slot);
     put_return(e);
 }
 
 /* objc_release: decrement extra_rc with a release CAS, but only when the result
    stays at least 1, so the last reference and side-table/dealloc cases always go
-   through the guest runtime. */
+   through the guest runtime.  Read via the read TLB first so constant objects on
+   read-only pages bail on raw_isa/sidetable/rc<2/no_drr rather than failing an
+   eager write-TLB check.
+   rt_bail_why[2]: 0 tlb_obj, 1 raw_isa, 2 sidetable, 3 rc_low, 4 -, 5 tlb_cls, 6 no_default_rr, 7 cas_fail. */
 static void inl_objc_release(Emit *e, InlineBails *b) {
     inl_return_if_nonpositive(e);
-    inl_guest_addr(e, b, 0, 1, 8);
-    put(e, STR_X(15, 28, HV_CPU_SPILL(0)));
+    inl_guest_addr_w(e, b, 0, 0, 8, 0);
     put(e, LDR_X(15, 15, 0));
     put(e, STR_X(15, 28, HV_CPU_SPILL(1)));
     put(e, UBFM_X(6, 15, 0, 0));
-    inl_bail_if_zero(e, b, 6);
+    inl_bail_if_zero_w(e, b, 6, 1);
     put(e, UBFM_X(6, 15, 55, 55));
-    inl_bail_if_nonzero(e, b, 6);
+    inl_bail_if_nonzero_w(e, b, 6, 2);
     put(e, UBFM_X(6, 15, 56, 63));
     inl_sub_imm(e, 7, 6, 2);
     put(e, UBFM_X(7, 7, 63, 63));
-    inl_bail_if_nonzero(e, b, 7); /* extra_rc < 2: leave the last reference to runtime */
+    inl_bail_if_nonzero_w(e, b, 7, 3); /* extra_rc < 2: leave the last reference to runtime */
     inl_objc_default_rr(e, b);
+    inl_guest_addr_w(e, b, 0, 1, 8, 0); /* verify writable host mapping before CASAL */
     put(e, LDR_X(6, 28, HV_CPU_SPILL(1)));
-    put(e, STR_X(6, 28, HV_CPU_SPILL(2)));
-    put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
     put_mov_imm(e, 7, 1ull << 56, 1);
     put(e, SUB_X(7, 6, 7));
     put(e, 0xc8e0fc00u | (6u << 16) | (15u << 5) | 7u); /* casal x6, x7, [x15] */
-    put(e, LDR_X(7, 28, HV_CPU_SPILL(2)));
+    put(e, LDR_X(7, 28, HV_CPU_SPILL(1)));
     put(e, SUB_X(7, 6, 7));
-    inl_bail_if_nonzero(e, b, 7);
+    inl_bail_if_nonzero_w(e, b, 7, 7); /* cas_fail */
     inl_inc_counter(e, HV_CPU_RT_HITS, e->inline_slot);
     put_return(e);
 }
@@ -1145,36 +1167,37 @@ static int inl_swift_global_zero(Emit *e, InlineBails *b, const uint32_t *code, 
     int64_t imm = sext(((uint64_t)immhi << 2) | immlo, 21);
     uint64_t addr = (pc & ~0xfffull) + ((uint64_t)imm << 12) + ((c >> 10) & 0xfffu);
     if (!put_mov_imm(e, 6, addr, 4)) return 0;
-    inl_guest_addr(e, b, 6, 0, 1);
+    inl_guest_addr_w(e, b, 6, 0, 1, 1); /* tlb_swizzle */
     put(e, 0x39400000u | (15u << 5) | 6u); /* ldrb w6, [x15] */
-    inl_bail_if_nonzero(e, b, 6);
+    inl_bail_if_nonzero_w(e, b, 6, 0); /* swizzle */
     return 1;
 }
 
 /* swift_retain: relaxed increment of the 33-bit strong extra refcount at +8.
    UseSlowRC (bit 63) or an overflow into it, and any uncommon pointer/tag bits,
-   fall back to libswiftCore. */
+   fall back to libswiftCore.
+   rt_bail_why[3/4]: 0 swizzle, 1 tlb_swizzle, 2 bad_ptr, 3 tlb_rc, 4 slow_rc, 5 rc_limit, 6 cas_fail. */
 static int inl_swift_retain(Emit *e, InlineBails *b, const uint32_t *code, uint64_t pc) {
     if (!inl_swift_global_zero(e, b, code, pc)) return 0;
     inl_return_if_nonpositive(e);
     inl_check_swift_obj(e, b);
     inl_add_imm(e, 6, 0, 8);
-    inl_guest_addr(e, b, 6, 1, 8);
+    inl_guest_addr_w(e, b, 6, 1, 8, 3); /* tlb_rc */
     put(e, STR_X(15, 28, HV_CPU_SPILL(0)));
     put(e, LDR_X(6, 15, 0));
     put(e, STR_X(6, 28, HV_CPU_SPILL(1)));
     put(e, UBFM_X(7, 6, 63, 63));
-    inl_bail_if_nonzero(e, b, 7);
+    inl_bail_if_nonzero_w(e, b, 7, 4); /* slow_rc */
     put_mov_imm(e, 7, 1ull << 33, 1);
     put(e, ADD_LSL(7, 6, 7, 0));
     put(e, UBFM_X(15, 7, 63, 63));
-    inl_bail_if_nonzero(e, b, 15);
+    inl_bail_if_nonzero_w(e, b, 15, 5); /* rc_limit */
     put(e, STR_X(6, 28, HV_CPU_SPILL(2)));
     put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
     put(e, 0xc8a0fc00u | (6u << 16) | (15u << 5) | 7u); /* cas x6, x7, [x15] */
     put(e, LDR_X(7, 28, HV_CPU_SPILL(2)));
     put(e, SUB_X(7, 6, 7));
-    inl_bail_if_nonzero(e, b, 7);
+    inl_bail_if_nonzero_w(e, b, 7, 6); /* cas_fail */
     inl_inc_counter(e, HV_CPU_RT_HITS, e->inline_slot);
     put_return(e);
     return 1;
@@ -1185,22 +1208,22 @@ static int inl_swift_release(Emit *e, InlineBails *b, const uint32_t *code, uint
     inl_return_if_nonpositive(e);
     inl_check_swift_obj(e, b);
     inl_add_imm(e, 6, 0, 8);
-    inl_guest_addr(e, b, 6, 1, 8);
+    inl_guest_addr_w(e, b, 6, 1, 8, 3); /* tlb_rc */
     put(e, STR_X(15, 28, HV_CPU_SPILL(0)));
     put(e, LDR_X(6, 15, 0));
     put(e, STR_X(6, 28, HV_CPU_SPILL(1)));
     put(e, UBFM_X(7, 6, 63, 63));
-    inl_bail_if_nonzero(e, b, 7);
+    inl_bail_if_nonzero_w(e, b, 7, 4); /* slow_rc */
     put_mov_imm(e, 7, 1ull << 33, 1);
     put(e, SUB_X(7, 6, 7));
     put(e, UBFM_X(15, 7, 63, 63));
-    inl_bail_if_nonzero(e, b, 15);
+    inl_bail_if_nonzero_w(e, b, 15, 5); /* rc_limit */
     put(e, STR_X(6, 28, HV_CPU_SPILL(2)));
     put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
     put(e, 0xc8e0fc00u | (6u << 16) | (15u << 5) | 7u); /* casal x6, x7, [x15] */
     put(e, LDR_X(7, 28, HV_CPU_SPILL(2)));
     put(e, SUB_X(7, 6, 7));
-    inl_bail_if_nonzero(e, b, 7);
+    inl_bail_if_nonzero_w(e, b, 7, 6); /* cas_fail */
     inl_inc_counter(e, HV_CPU_RT_HITS, e->inline_slot);
     put_return(e);
     return 1;
@@ -1239,7 +1262,83 @@ static void inl_cmp_sub(Emit *e, int n, int m) {
    masked directly.  The 64-byte entry signature already selected the build;
    verify the sequence here too so a future third layout simply does not
    install the inline prefix. */
-static int inl_objc_msgsend(Emit *e, InlineBails *b, const uint32_t *code) {
+/* Decode the tagged-pointer class lookup sequence reached from objc_msgSend's
+   leading `cmp x0, #0; b.le <LNilOrTagged>`.  Returns:
+     0: unrecognized (leave tagged pointers on the bail path)
+     1: unified table indexed by `(x0 & 7) == 7 ? asr(x0, 55) : (x0 & 7)` (macOS 27.4 layout)
+     2: basic table indexed by `x0 & 7` for `slot < 7` (ext slot 7 bails)
+   When returning 1 or 2, *sym_va is either the GOT/pointer slot holding the
+   table base (*is_ptr == 1) or the table base itself (*is_ptr == 0). */
+static int match_msgsend_tagged(const uint32_t *code, uint32_t avail, uint64_t va,
+                                uint64_t *sym_va, int *is_ptr, int *logged) {
+    if (avail < 16 || code[0] != 0xf100001fu || (code[1] & 0xff00001fu) != 0x5400000du)
+        return 0;
+    int64_t t = 1 + sext((code[1] >> 5) & 0x7ffffu, 19);
+    if (t < 2 || (uint64_t)t + 9 > avail || (code[t] & 0xff00001fu) != 0x54000000u)
+        return 0;
+    const uint32_t *p = code + t + 1;
+    /* Pattern 1: and xA,x0,#7; asr xB,x0,#55; cmp xA,#7; csel xC,xB,xA,eq; adrp xT; (ldr|add) xT; add xT,xT,xC,lsl#3; ldr xD,[xT] */
+    if ((p[0] & 0xfffffc00u) == 0x92400800u && ((p[0] >> 5) & 31) == 0 &&
+        (p[1] & 0xfffffc00u) == 0x9377fc00u && ((p[1] >> 5) & 31) == 0) {
+        uint32_t rA = p[0] & 31, rB = p[1] & 31;
+        if (p[2] == (0xf1001c1fu | (rA << 5)) && (p[3] & 0xffffffe0u) == (0x9a800000u | (rA << 16) | (rB << 5))) {
+            uint32_t rC = p[3] & 31;
+            if ((p[4] & 0x9f000000u) == 0x90000000u) {
+                uint32_t rT = p[4] & 31;
+                uint64_t pc_adrp = va + 4ull * (uint64_t)(t + 5);
+                uint64_t page_va = (pc_adrp & ~0xfffull) +
+                                   ((uint64_t)sext((((uint64_t)(p[4] >> 5) & 0x7ffffu) << 2) | ((p[4] >> 29) & 3u), 21) << 12);
+                int ptr = -1;
+                uint64_t addr = 0;
+                if ((p[5] & 0xffc003ffu) == (0xf9400000u | (rT << 5) | rT))
+                    ptr = 1, addr = page_va + (((p[5] >> 10) & 0xfffu) << 3);
+                else if ((p[5] & 0xffc003ffu) == (0x91000000u | (rT << 5) | rT))
+                    ptr = 0, addr = page_va + ((p[5] >> 10) & 0xfffu);
+                if (ptr >= 0 && p[6] == (0x8b000c00u | (rC << 16) | (rT << 5) | rT) &&
+                    (p[7] & 0xffffffe0u) == (0xf9400000u | (rT << 5))) {
+                    *sym_va = addr;
+                    *is_ptr = ptr;
+                    return 1;
+                }
+            }
+        }
+    }
+    /* Pattern 2: and xA,x0,#7; cmp xA,#7; b.eq <ext>; adrp xT; (ldr|add) xT; add xT,xT,xA,lsl#3; ldr xD,[xT] */
+    if ((p[0] & 0xfffffc00u) == 0x92400800u && ((p[0] >> 5) & 31) == 0) {
+        uint32_t rA = p[0] & 31;
+        if (p[1] == (0xf1001c1fu | (rA << 5)) && (p[2] & 0xff00001fu) == 0x54000000u &&
+            (p[3] & 0x9f000000u) == 0x90000000u) {
+            uint32_t rT = p[3] & 31;
+            uint64_t pc_adrp = va + 4ull * (uint64_t)(t + 4);
+            uint64_t page_va = (pc_adrp & ~0xfffull) +
+                               ((uint64_t)sext((((uint64_t)(p[3] >> 5) & 0x7ffffu) << 2) | ((p[3] >> 29) & 3u), 21) << 12);
+            int ptr = -1;
+            uint64_t addr = 0;
+            if ((p[4] & 0xffc003ffu) == (0xf9400000u | (rT << 5) | rT))
+                ptr = 1, addr = page_va + (((p[4] >> 10) & 0xfffu) << 3);
+            else if ((p[4] & 0xffc003ffu) == (0x91000000u | (rT << 5) | rT))
+                ptr = 0, addr = page_va + ((p[4] >> 10) & 0xfffu);
+            if (ptr >= 0 && p[5] == (0x8b000c00u | (rA << 16) | (rT << 5) | rT) &&
+                (p[6] & 0xffffffe0u) == (0xf9400000u | (rT << 5))) {
+                *sym_va = addr;
+                *is_ptr = ptr;
+                return 2;
+            }
+        }
+    }
+    if (logged && !*logged) {
+        *logged = 1;
+        fprintf(stderr, "hengevm: msgSend tagged layout unmatched at va=%llx (t=%lld avail=%u):",
+                (unsigned long long)va, (long long)t, avail);
+        for (int k = 0; k < 12 && (uint64_t)t + k < avail; k++)
+            fprintf(stderr, " %08x", code[t + k]);
+        fprintf(stderr, "\n");
+    }
+    return 0;
+}
+
+/* rt_bail_why[0]: 0 nil, 1 tagged, 2 tlb, 3 isa, 4 bad_buckets, 5 empty_bucket, 6 full_walk, 7 bad_imp. */
+static int inl_objc_msgsend(Emit *e, InlineBails *b, const uint32_t *code, uint32_t avail, uint64_t va) {
     int legacy_hash;
     if (code[8] == 0xf9400a0bu && code[11] == 0xca411c2cu && code[12] == 0x0a0b018cu)
         legacy_hash = 1;
@@ -1247,25 +1346,75 @@ static int inl_objc_msgsend(Emit *e, InlineBails *b, const uint32_t *code) {
         legacy_hash = 0;
     else
         return 0;
-    inl_check_obj(e, b);
-    inl_guest_addr(e, b, 0, 0, 8);
-    put(e, LDR_X(15, 15, 0)); /* isa */
-    put(e, UBFM_X(6, 15, 0, 0));
-    inl_bail_if_zero(e, b, 6); /* nonpointer isa */
+    static int tagged_logged;
+    uint64_t tagged_sym_va = 0;
+    int tagged_is_ptr = 0;
+    int tagged_mode = match_msgsend_tagged(code, avail, va, &tagged_sym_va, &tagged_is_ptr,
+                                           e->m->hle_rt_stats ? &tagged_logged : NULL);
+    /* Messages to nil return zero in x0, x1 and d0..d3 (matching libobjc's LNil). */
+    put(e, 0xf100001fu); /* cmp x0, #0 */
+    uint32_t not_nil = inl_bcond(e, 1); /* B.NE */
+    put(e, 0xd2800001u); /* mov x1, #0 */
+    put(e, 0x2f00e400u); /* movi d0, #0 */
+    put(e, 0x2f00e401u); /* movi d1, #0 */
+    put(e, 0x2f00e402u); /* movi d2, #0 */
+    put(e, 0x2f00e403u); /* movi d3, #0 */
+    inl_inc_counter(e, HV_CPU_RT_HITS, e->inline_slot);
+    put_return(e);
+    patch_branch(&e->w[not_nil], (int64_t)e->n - not_nil);
+    uint32_t to_have_isa = 0;
+    if (!tagged_mode) {
+        put(e, UBFM_X(6, 0, 63, 63));
+        inl_bail_if_nonzero_w(e, b, 6, 1); /* tagged */
+    } else {
+        put(e, UBFM_X(6, 0, 63, 63));
+        uint32_t not_tagged = inl_cbz(e, 6);
+        if (tagged_mode == 2) {
+            put(e, 0x92400806u); /* and x6, x0, #7 */
+            put(e, 0xf1001cdfu); /* cmp x6, #7 */
+            uint32_t not_ext = inl_bcond(e, 1); /* B.NE */
+            inl_bail_b_w(e, b, 1); /* extended tagged pointer: guest runtime */
+            patch_branch(&e->w[not_ext], (int64_t)e->n - not_ext);
+        }
+        put_mov_imm(e, 6, tagged_sym_va, 4);
+        if (tagged_is_ptr) {
+            inl_guest_addr_w(e, b, 6, 0, 8, 2); /* tlb */
+            put(e, LDR_X(15, 15, 0));
+        } else {
+            put(e, MOV_X(15, 6));
+        }
+        put(e, STR_X(15, 28, HV_CPU_SPILL(0)));
+        put(e, 0x92400806u); /* and x6, x0, #7 */
+        if (tagged_mode == 1) {
+            put(e, 0x9377fc07u); /* asr x7, x0, #55 */
+            put(e, 0xf1001cdfu); /* cmp x6, #7 */
+            put(e, 0x9a8600e6u); /* csel x6, x7, x6, eq */
+        }
+        put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
+        put(e, ADD_LSL(6, 15, 6, 3));       /* &classes[idx] */
+        inl_guest_addr_w(e, b, 6, 0, 8, 2); /* tlb */
+        put(e, LDR_X(15, 15, 0));           /* signed Class ptr in x15 */
+        to_have_isa = e->n;
+        put(e, B_OP);
+        patch_branch(&e->w[not_tagged], (int64_t)e->n - not_tagged);
+    }
+    inl_guest_addr_w(e, b, 0, 0, 8, 2);
+    put(e, LDR_X(15, 15, 0)); /* isa (nonpointer or raw Class pointer; both mask to bits 3..46) */
+    if (to_have_isa) patch_branch(&e->w[to_have_isa], (int64_t)e->n - to_have_isa);
     put(e, UBFM_X(6, 15, 3, 46));
     inl_lsl_imm(e, 6, 6, 3); /* class pointer */
-    inl_bail_if_zero(e, b, 6);
+    inl_bail_if_zero_w(e, b, 6, 3);
     inl_add_imm(e, 6, 6, 0x10); /* &class->cache */
-    inl_guest_addr(e, b, 6, 0, 8);
+    inl_guest_addr_w(e, b, 6, 0, 8, 2);
     put(e, LDR_X(15, 15, 0)); /* buckets | mask << 48 */
     put(e, STR_X(15, 28, HV_CPU_SPILL(0)));
     inl_lsl_imm(e, 7, 15, 16);
     inl_lsr_imm(e, 7, 7, 16); /* buckets */
     inl_lsr_imm(e, 6, 15, 48); /* mask */
     inl_lsr_imm(e, 15, 7, 47);
-    inl_bail_if_nonzero(e, b, 15); /* canonical user pointer */
+    inl_bail_if_nonzero_w(e, b, 15, 4); /* canonical user pointer */
     put(e, UBFM_X(15, 7, 0, 3));
-    inl_bail_if_nonzero(e, b, 15); /* 16-byte aligned buckets */
+    inl_bail_if_nonzero_w(e, b, 15, 4); /* 16-byte aligned buckets */
     if (legacy_hash) {
         inl_lsr_imm(e, 15, 1, 7);
         put(e, 0xca000000u | (15u << 16) | (1u << 5) | 15u); /* eor x15, x1, x15 */
@@ -1284,11 +1433,11 @@ static int inl_objc_msgsend(Emit *e, InlineBails *b, const uint32_t *code) {
     /* First phase: from the hashed bucket down to bucket 0. */
     uint32_t lin_start = e->n;
     put(e, LDR_X(6, 28, HV_CPU_SPILL(0)));
-    inl_guest_addr(e, b, 6, 0, 16);
+    inl_guest_addr_w(e, b, 6, 0, 16, 2);
     put(e, LDP_X(7, 6, 15, 0)); /* x7 = IMP, x6 = SEL */
     put(e, SUB_X(15, 6, 1));
     hit_at[nhit++] = inl_cbz(e, 15); /* SEL matched */
-    inl_bail_if_zero(e, b, 6);        /* empty bucket: uncached */
+    inl_bail_if_zero_w(e, b, 6, 5);   /* empty bucket: uncached */
     put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
     inl_sub_imm(e, 15, 15, 16);
     put(e, STR_X(15, 28, HV_CPU_SPILL(0))); /* advance after loading */
@@ -1309,11 +1458,11 @@ static int inl_objc_msgsend(Emit *e, InlineBails *b, const uint32_t *code) {
     /* Second phase: last bucket down to (but not including) the first. */
     uint32_t wrap_start = e->n;
     put(e, LDR_X(6, 28, HV_CPU_SPILL(0)));
-    inl_guest_addr(e, b, 6, 0, 16);
+    inl_guest_addr_w(e, b, 6, 0, 16, 2);
     put(e, LDP_X(7, 6, 15, 0));
     put(e, SUB_X(15, 6, 1));
     hit_at[nhit++] = inl_cbz(e, 15);
-    inl_bail_if_zero(e, b, 6);
+    inl_bail_if_zero_w(e, b, 6, 5);
     put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
     inl_sub_imm(e, 15, 15, 16);
     put(e, STR_X(15, 28, HV_CPU_SPILL(0)));
@@ -1321,15 +1470,15 @@ static int inl_objc_msgsend(Emit *e, InlineBails *b, const uint32_t *code) {
     inl_cmp_sub(e, 15, 6);
     uint32_t wrap_back = inl_bcond(e, 8); /* HI: still above first bucket */
     patch_branch(&e->w[wrap_back], (int64_t)wrap_start - wrap_back);
-    inl_bail_b(e, b); /* full cache walk: let the guest goto uncached */
+    inl_bail_b_w(e, b, 6); /* full cache walk: let the guest goto uncached */
 
     uint32_t hit_idx = e->n;
     for (int i = 0; i < nhit; i++)
         patch_branch(&e->w[hit_at[i]], (int64_t)hit_idx - hit_at[i]);
     put(e, UBFM_X(15, 7, 0, 46)); /* strip IMP signature/tag bits */
-    inl_bail_if_zero(e, b, 15);
+    inl_bail_if_zero_w(e, b, 15, 7);
     put(e, UBFM_X(6, 15, 0, 1));
-    inl_bail_if_nonzero(e, b, 6); /* 4-byte aligned IMP */
+    inl_bail_if_nonzero_w(e, b, 6, 7); /* 4-byte aligned IMP */
     inl_inc_counter(e, HV_CPU_RT_HITS, e->inline_slot);
     put_ijc_jump(e, 1);
     return 1;
@@ -1808,14 +1957,14 @@ static int emit_inline_mem_hle(Emit *e, uint8_t id) {
     }
 }
 
-static int emit_inline_hle(Emit *e, uint8_t id, const uint32_t *code, uint64_t va) {
+static int emit_inline_hle(Emit *e, uint8_t id, const uint32_t *code, uint32_t avail, uint64_t va) {
     if (!e->m->hle_rt) return 0;
     InlineBails b;
     memset(&b, 0, sizeof b);
     e->inline_slot = (int)id - (int)HV_HLE_OBJC_MSGSEND;
     switch (id) {
     case HV_HLE_OBJC_MSGSEND:
-        if (!inl_objc_msgsend(e, &b, code)) return 0;
+        if (!inl_objc_msgsend(e, &b, code, avail, va)) return 0;
         break;
     case HV_HLE_OBJC_RETAIN: inl_objc_retain(e, &b); break;
     case HV_HLE_OBJC_RELEASE: inl_objc_release(e, &b); break;
@@ -1830,9 +1979,37 @@ static int emit_inline_hle(Emit *e, uint8_t id, const uint32_t *code, uint64_t v
         break;
     default: return 0;
     }
-    uint32_t fail_at = e->n;
-    if (e->m->hle_rt_stats) inl_inc_counter(e, HV_CPU_RT_BAILS, e->inline_slot);
-    inl_patch_bails(e, &b, fail_at);
+    if (e->m->hle_rt_stats && e->inline_slot >= 0 && e->inline_slot < 5) {
+        _Static_assert(offsetof(HvStats, rt_bail_why) + sizeof(((HvStats *)0)->rt_bail_why) <= 32760u, "rt_bail_why offset");
+        uint32_t stub_at[8] = {0};
+        uint32_t to_fail[8] = {0};
+        int has_why[8] = {0}, n_stubs = 0;
+        for (int i = 0; i < b.n; i++)
+            if (b.why[i] < 8) has_why[b.why[i]] = 1;
+        for (int w = 0; w < 8; w++) {
+            if (!has_why[w]) continue;
+            stub_at[w] = e->n;
+            uint32_t off = (uint32_t)offsetof(HvStats, rt_bail_why) + ((uint32_t)e->inline_slot * 8u + (uint32_t)w) * 8u;
+            put(e, LDR_X(6, 28, HV_CPU_STATS_PTR));
+            put(e, LDR_X(7, 6, off));
+            inl_add_imm(e, 7, 7, 1);
+            put(e, STR_X(7, 6, off));
+            to_fail[n_stubs++] = e->n;
+            put(e, B_OP);
+        }
+        uint32_t fail_at = e->n;
+        for (int i = 0; i < n_stubs; i++)
+            patch_branch(&e->w[to_fail[i]], (int64_t)fail_at - to_fail[i]);
+        inl_inc_counter(e, HV_CPU_RT_BAILS, e->inline_slot);
+        for (int i = 0; i < b.n; i++) {
+            uint8_t w = b.why[i];
+            uint32_t target = w < 8 && has_why[w] ? stub_at[w] : fail_at;
+            patch_branch(&e->w[b.at[i]], (int64_t)target - b.at[i]);
+        }
+    } else {
+        uint32_t fail_at = e->n;
+        inl_patch_bails(e, &b, fail_at);
+    }
     return 1;
 }
 
@@ -3385,7 +3562,8 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
                 e->has_store = 1;
                 e->cur_pc = b->va;
                 e->cur_i = 0;
-                if (emit_inline_hle(e, hle_id, code, b->va)) {
+                if (hle_id == HV_HLE_OBJC_MSGSEND && smc_hi < 256) smc_hi = 256;
+                if (emit_inline_hle(e, hle_id, code, avail, b->va)) {
                     __atomic_add_fetch(&m->stats.hle_matched, 1, __ATOMIC_RELAXED);
                     __atomic_add_fetch(&m->stats.hle_installed, 1, __ATOMIC_RELAXED);
                     if (hle_id >= HV_HLE_OBJC_MSGSEND && hle_id <= HV_HLE_SWIFT_RELEASE)

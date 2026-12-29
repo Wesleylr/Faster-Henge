@@ -85,17 +85,21 @@ struct Trackpad: UIViewRepresentable {
                 mostFingers = 0
                 if tapsClick { buzz.prepare() }
             }
+            let ts = Self.ms(event?.timestamp ?? touches.map(\.timestamp).max() ?? 0)
+            var added = false
             for t in touches {
                 guard let id = freeIds.min() else { break }
                 freeIds.remove(id)
                 fingers.append(Finger(touch: t, id: id))
                 let (x, y) = sensor(t)
-                henge_vm_touch(id, 0, x, y, Self.ms(t.timestamp))
+                henge_vm_touch(id, 3, x, y, ts)
+                added = true
                 if touchesLogged < 12 {
                     touchesLogged += 1
                     HengeLog.log("input", "trackpad: finger \(id) down at \(x),\(y)")
                 }
             }
+            if added { henge_vm_touch_frame(ts) }
             mostFingers = max(mostFingers, fingers.count)
             guard tapsClick else { return }
             if fingers.count >= 2 {
@@ -127,20 +131,22 @@ struct Trackpad: UIViewRepresentable {
             if moved { henge_vm_touch_frame(ts) }
         }
 
-        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { lift(touches) }
-        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { lift(touches) }
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { lift(touches, event: event) }
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { lift(touches, event: event) }
 
-        private func lift(_ touches: Set<UITouch>) {
-            var lifted: [Int32] = []
+        private func lift(_ touches: Set<UITouch>, event: UIEvent?) {
+            var lifted: [(Int32, Int32, Int32)] = []
             fingers.removeAll { finger in
                 guard touches.contains(finger.touch), finger.touch.type != .indirectPointer else { return false }
                 freeIds.insert(finger.id)
-                lifted.append(finger.id)
+                let (x, y) = sensor(finger.touch)
+                lifted.append((finger.id, x, y))
                 return true
             }
             guard !lifted.isEmpty else { return }
-            let ts = Self.ms(touches.map(\.timestamp).max() ?? 0)
-            for id in lifted { henge_vm_touch(id, 2, 0, 0, ts) }
+            let ts = Self.ms(event?.timestamp ?? touches.map(\.timestamp).max() ?? 0)
+            for (id, x, y) in lifted { henge_vm_touch(id, 4, x, y, ts) }
+            henge_vm_touch_frame(ts)
             guard fingers.isEmpty else { return } /* fingers still down: the gesture goes on */
             /* The whole gesture is over. */
             if tapsClick {

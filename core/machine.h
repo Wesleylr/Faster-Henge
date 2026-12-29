@@ -89,6 +89,7 @@ typedef struct HvStats {
     uint64_t blocks, translations, block_flushes;
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
     uint64_t smc_fine_skips, smc_fine_hits, smc_xlate_races; /* HV_SMC_FINE: writes to a code page that missed the mask, hit it, translations discarded */
+    struct { uint64_t pa_chunk, pc, mask, hits; uint8_t el; } smc_skip_at[8]; /* sampled top skipped code-page writes per stats interval */
     uint64_t chained, ijc_fills, ijc_resets;
     uint64_t xchained;
     uint64_t kick_src[5];     /* exit_req set by: a request (TLBI), hv_cpu_wake, kick_all, hv_machine_wake, the CPU itself */        /* of them, exits to another page (TLB-checked) */
@@ -153,6 +154,7 @@ typedef struct HvStats {
     uint64_t hle_matched, hle_installed, hle_hits, hle_bails, hle_hits_id[48]; /* HV_HLE counters (>= HV_HLE_COUNT) */
     uint64_t hle_rt_installed[5]; /* translator-native ObjC/Swift fast paths installed */
     uint64_t hle_rt_mem_installed[5]; /* translator-native mem/string inline fast paths installed */
+    uint64_t rt_bail_why[5][8];   /* HV_HLE_RT_STATS: per-reason bail counts for msgSend/objc_rr/swift_rr */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
     uint64_t wfi, wfi_ticks;  /* WFI exits, host ticks spent asleep */
 } HvStats;

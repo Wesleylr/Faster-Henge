@@ -501,6 +501,7 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
     HvMachine *mm = target->m;
     uint64_t stall = mm->stall_ticks;
     uint64_t t0 = (mm->stats_interval || stall) ? mach_absolute_time() : 0;
+    uint64_t ic0 = stall ? __atomic_load_n(&target->icount, __ATOMIC_RELAXED) : 0;
     if (s) {
         __atomic_store_n(&s->tlb_live, 0, __ATOMIC_SEQ_CST); /* others need not wait for this one meanwhile */
         ack_wake(s);
@@ -563,10 +564,22 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
             thread_basic_info_data_t ti;
             mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
             int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
-            hv_stall_log("tlbi-ack %.1f ms cpu %d -> cpu %d (spins %u, target_live %d, target %s phase %u)",
+            uint64_t ic1 = __atomic_load_n(&target->icount, __ATOMIC_RELAXED);
+            hv_stall_log("tlbi-ack %.1f ms cpu %d -> cpu %d (spins %u, target_live %d, target %s phase %u, ic+%llu pc %llx el%u ex=%u req=%llu ack=%llu wait=%llu nreq=%u flags=%#x stw=%d fp=%d)",
                          hv_ticks_to_ms(dt), self ? (int)self->index : -1, (int)target->index,
                          spins, __atomic_load_n(&t->tlb_live, __ATOMIC_RELAXED),
-                         on ? "on" : "off", __atomic_load_n(&t->phase, __ATOMIC_RELAXED));
+                         on ? "on" : "off", __atomic_load_n(&t->phase, __ATOMIC_RELAXED),
+                         (unsigned long long)(ic1 - ic0),
+                         (unsigned long long)__atomic_load_n(&target->pc, __ATOMIC_RELAXED),
+                         __atomic_load_n(&target->el, __ATOMIC_RELAXED),
+                         __atomic_load_n(&target->exit_req, __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&t->req_seq, __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&t->ack_seq, __ATOMIC_RELAXED),
+                         (unsigned long long)seq,
+                         __atomic_load_n(&t->nreq, __ATOMIC_RELAXED),
+                         __atomic_load_n(&t->req_flags, __ATOMIC_RELAXED),
+                         __atomic_load_n(&mm->stw_active, __ATOMIC_RELAXED),
+                         __atomic_load_n(&mm->flush_pending, __ATOMIC_RELAXED));
         }
     }
 }
@@ -868,7 +881,30 @@ static void smc_invalidate_range(HvMachine *m, HvRam *r, uint64_t off, uint64_t 
         uint64_t lo = pg == first ? (off & ((1ull << HV_TLB_PAGE_BITS) - 1)) : 0;
         uint64_t hi = pg == last ? (((off + len - 1) & ((1ull << HV_TLB_PAGE_BITS) - 1)) + 1) : (1ull << HV_TLB_PAGE_BITS);
         if (!smc_page_dirty(r, pg, lo, hi, fine)) {
-            if (fine && __atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) m->stats.smc_fine_skips++;
+            if (fine && __atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) {
+                uint64_t sk = m->stats.smc_fine_skips++;
+                if (m->stats_interval && (sk & 255) == 0) {
+                    uint64_t chunk = r->pa + (pg << HV_TLB_PAGE_BITS) + (lo & ~0xffull);
+                    uint64_t mask = __atomic_load_n(&r->smc_mask[pg], __ATOMIC_RELAXED);
+                    uint64_t pc = hv_self ? hv_self->pc : 0;
+                    uint8_t el = hv_self ? (uint8_t)hv_self->el : 0xff;
+                    for (int i = 0; i < 8; i++) {
+                        if (m->stats.smc_skip_at[i].pa_chunk == chunk) {
+                            m->stats.smc_skip_at[i].hits++;
+                            m->stats.smc_skip_at[i].mask = mask;
+                            break;
+                        }
+                        if (!m->stats.smc_skip_at[i].pa_chunk) {
+                            m->stats.smc_skip_at[i].pa_chunk = chunk;
+                            m->stats.smc_skip_at[i].pc = pc;
+                            m->stats.smc_skip_at[i].mask = mask;
+                            m->stats.smc_skip_at[i].el = el;
+                            m->stats.smc_skip_at[i].hits = 1;
+                            break;
+                        }
+                    }
+                }
+            }
             continue;
         }
         if (fine) m->stats.smc_fine_hits++;

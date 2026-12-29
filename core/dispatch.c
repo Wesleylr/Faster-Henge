@@ -37,8 +37,7 @@ void hv_flush_blocks(HvMachine *m) {
     reset_retrans();
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i]) {
-            hv_ijc_reset(m->cpus[i], 0);
-            hv_ijc_reset(m->cpus[i], 1);
+            hv_tlb_flush(m->cpus[i]); /* drop write_tag=INVALID left over from cleared code_pages (also resets ijc) */
             hv_ret_clear(m->cpus[i]); /* they point at code that is going */
             memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
         }
@@ -49,6 +48,7 @@ void hv_flush_blocks(HvMachine *m) {
     for (int i = 0; i < m->nram; i++) {
         memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead); /* slots restart from 0 */
         if (m->ram[i].smc_mask) memset(m->ram[i].smc_mask, 0, m->ram[i].npages * sizeof *m->ram[i].smc_mask); /* no blocks left to depend on them */
+        if (m->ram[i].code_pages) memset(m->ram[i].code_pages, 0, m->ram[i].npages); /* no blocks left: stale pages must not trap stores forever */
     }
     hv_jit_reset(&m->jit);
     m->jit.limit = hv_knob[HV_K_JITCAP] > 0 ? ((size_t)hv_knob[HV_K_JITCAP] << 20) / sizeof(uint32_t) : 0; /* MB of it to use (testing) */
@@ -679,7 +679,7 @@ static void print_stats(HvCpu *cpu, int force) {
     uint64_t zero = 0;
     __asm__ volatile("msr fpcr, %0" ::"r"(zero));
     static HvStats last;
-    static uint64_t last_rt_hits[5], last_rt_bails[5];
+    static uint64_t last_rt_hits[5], last_rt_bails[5], last_rt_bail_why[5][8];
     HvMachine *m = cpu->m;
     uint64_t now = mach_absolute_time();
     if (!start_t || last_m != m || m->stats.blocks < last.blocks) {
@@ -687,6 +687,7 @@ static void print_stats(HvCpu *cpu, int force) {
         memset(&last, 0, sizeof last);
         memset(last_rt_hits, 0, sizeof last_rt_hits);
         memset(last_rt_bails, 0, sizeof last_rt_bails);
+        memset(last_rt_bail_why, 0, sizeof last_rt_bail_why);
         start_t = last_t = now;
     }
     if (!force && now - last_t < (uint64_t)m->stats_interval * 24000000ull) {
@@ -772,6 +773,20 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(tr_waits), RATE(tr_wait_ticks) / 240000.0);
         fprintf(stderr, "  smc fine/s: writes skipped %.0f, page invalidations %.0f, translations discarded (raced a write) %.0f\n",
                 RATE(smc_fine_skips), RATE(smc_fine_hits), RATE(smc_xlate_races));
+        if (s->smc_skip_at[0].pa_chunk) {
+            fprintf(stderr, "  smc skip sample (1/256):");
+            for (int i = 0; i < 8 && s->smc_skip_at[i].pa_chunk; i++) {
+                fprintf(stderr, " pa=0x%llx(+0x%llx) mask=0x%llx pc=0x%llx(EL%u) x%llu",
+                        (unsigned long long)(s->smc_skip_at[i].pa_chunk & ~0x3fffull),
+                        (unsigned long long)(s->smc_skip_at[i].pa_chunk & 0x3fffu),
+                        (unsigned long long)s->smc_skip_at[i].mask,
+                        (unsigned long long)s->smc_skip_at[i].pc,
+                        (unsigned)s->smc_skip_at[i].el,
+                        (unsigned long long)s->smc_skip_at[i].hits);
+            }
+            fprintf(stderr, "\n");
+            memset(s->smc_skip_at, 0, sizeof s->smc_skip_at);
+        }
         {
             double l = RATE(syncs) + 1e-9;
             fprintf(stderr, "  tlbi ack waits by length/s: <10us %.0f (%.1f%%), <100us %.0f (%.1f%%), <1ms %.0f (%.1f%%), longer %.0f (%.1f%%); "
@@ -864,6 +879,36 @@ static void print_stats(HvCpu *cpu, int force) {
                         (double)(rb[2] - last_rt_bails[2]) / dt, (double)(rb[3] - last_rt_bails[3]) / dt,
                         (double)(rb[4] - last_rt_bails[4]) / dt);
             for (int j = 0; j < 5; j++) last_rt_hits[j] = rh[j], last_rt_bails[j] = rb[j];
+            if (m->hle_rt_stats) {
+                static const char *const slot_name[5] = {"msgSend", "objc_retain", "objc_release", "swift_retain", "swift_release"};
+                static const char *const why_name[5][8] = {
+                    {"nil", "tagged", "tlb", "isa", "bad_bkt", "empty", "full", "bad_imp"},
+                    {"tlb_obj", "raw_isa", "side", "rc0", "rc_ovf", "tlb_cls", "no_drr", "cas"},
+                    {"tlb_obj", "raw_isa", "side", "rc<2", "r4", "tlb_cls", "no_drr", "cas"},
+                    {"swiz", "tlb_sw", "bad_ptr", "tlb_rc", "slow_rc", "rc_lim", "cas", "r7"},
+                    {"swiz", "tlb_sw", "bad_ptr", "tlb_rc", "slow_rc", "rc_lim", "cas", "r7"},
+                };
+                int any = 0;
+                for (int j = 0; j < 5; j++)
+                    for (int w = 0; w < 8; w++)
+                        if (s->rt_bail_why[j][w] != last_rt_bail_why[j][w]) any = 1;
+                if (any) {
+                    fprintf(stderr, "  runtime bail why/s:");
+                    for (int j = 0; j < 5; j++) {
+                        int first = 1;
+                        for (int w = 0; w < 8; w++) {
+                            uint64_t d = s->rt_bail_why[j][w] - last_rt_bail_why[j][w];
+                            if (!d) continue;
+                            if (first) fprintf(stderr, " %s[", slot_name[j]), first = 0;
+                            else fprintf(stderr, " ");
+                            fprintf(stderr, "%s=%.0f", why_name[j][w], (double)d / dt);
+                            last_rt_bail_why[j][w] = s->rt_bail_why[j][w];
+                        }
+                        if (!first) fprintf(stderr, "]");
+                    }
+                    fprintf(stderr, "\n");
+                }
+            }
         }
         fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kick all %.0f, own %.0f\n",
                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));

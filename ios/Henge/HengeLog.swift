@@ -25,6 +25,8 @@ enum HengeLog {
     /// Exposed because a C signal handler closure cannot capture context.
     fileprivate static var rawLogFD: Int32 { logFD }
     private static var logFD: Int32 = -1
+    private static var pvgLogFD: Int32 = -1
+    private static var trackpadLogFD: Int32 = -1
     fileprivate static var pipeReadFD: Int32 = -1
 
     /// Scratch space for the crash handler, taken before it is needed.
@@ -54,6 +56,21 @@ enum HengeLog {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("henge.log")
     }
+    static var pvgLogFileURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("henge-pvg.log")
+    }
+    static var trackpadLogFileURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("henge-trackpad.log")
+    }
+
+    private static func openRotatedLog(_ url: URL, prevName: String) -> Int32 {
+        let prev = url.deletingLastPathComponent().appendingPathComponent(prevName)
+        try? FileManager.default.removeItem(at: prev)
+        try? FileManager.default.moveItem(at: url, to: prev)
+        return open(url.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
+    }
 
     static func recentLines(_ n: Int = 400) -> [String] {
         ringLock.lock(); defer { ringLock.unlock() }
@@ -77,11 +94,9 @@ enum HengeLog {
         // run's noise would make the log harder to read, not easier.
         // ...but the previous run is kept as henge-prev.log, because when a game took Henge down with it, that run's log is
         // the crash report (CrashReport.swift).
-        let url = logFileURL
-        let prev = url.deletingLastPathComponent().appendingPathComponent("henge-prev.log")
-        try? FileManager.default.removeItem(at: prev)
-        try? FileManager.default.moveItem(at: url, to: prev)
-        logFD = open(url.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
+        logFD = openRotatedLog(logFileURL, prevName: "henge-prev.log")
+        pvgLogFD = openRotatedLog(pvgLogFileURL, prevName: "henge-pvg-prev.log")
+        trackpadLogFD = openRotatedLog(trackpadLogFileURL, prevName: "henge-trackpad-prev.log")
 
         redirectStdio()
         installCrashHandlers()
@@ -123,6 +138,8 @@ enum HengeLog {
     /// Force everything out to disk.
     static func flushNow() {
         if logFD >= 0 { fsync(logFD) }
+        if pvgLogFD >= 0 { fsync(pvgLogFD) }
+        if trackpadLogFD >= 0 { fsync(trackpadLogFD) }
     }
 
     /// Point stdout and stderr at a pipe we drain ourselves.
@@ -284,6 +301,37 @@ enum HengeLog {
 
     // MARK: - Emitting
 
+    private enum LogStream { case main, pvg, trackpad }
+
+    private static func classify(_ line: String) -> LogStream {
+        if line.contains("][prev] ") || line.contains("][crash] ") || line.contains("][boot] ") {
+            return .main
+        }
+        if line.contains("xhci: tp-") || line.contains("xhci: trackpad")
+            || line.contains("] trackpad:") || line.contains("[input] trackpad")
+            || line.contains("mouse:") {
+            return .trackpad
+        }
+        if line.contains("pvg-metal") || line.contains("pvg-lite")
+            || line.contains("devstate pvg") || line.contains("] pvg-")
+            || line.contains("pvg:") {
+            return .pvg
+        }
+        return .main
+    }
+
+    private static func writeAll(_ fd: Int32, _ text: String) {
+        guard fd >= 0, let data = (text + "\n").data(using: .utf8) else { return }
+        data.withUnsafeBytes { raw in
+            var off = 0
+            while off < raw.count {
+                let n = write(fd, raw.baseAddress!.advanced(by: off), raw.count - off)
+                if n <= 0 { break }
+                off += n
+            }
+        }
+    }
+
     /// - Parameter fromStream: true when the line came out of the captured pipe,
     ///   meaning the C side already sent it to os_log itself.
     private static func emit(_ line: String, fromStream: Bool) {
@@ -309,16 +357,22 @@ enum HengeLog {
         // can still be pending when the process dies, which loses exactly the
         // lines that explain why it died -- and those are the whole point of this
         // file. write(2) to a file lands in the page cache and is cheap.
-        guard logFD >= 0, let data = (line + "\n").data(using: .utf8) else { return }
-        writeLock.lock()
-        data.withUnsafeBytes { raw in
-            var off = 0
-            while off < raw.count {
-                let n = write(logFD, raw.baseAddress!.advanced(by: off), raw.count - off)
-                if n <= 0 { break }
-                off += n
-            }
+        let stream = classify(line)
+        let targetFD: Int32
+        let fileLine: String
+        switch stream {
+        case .main:
+            targetFD = logFD
+            fileLine = line
+        case .pvg:
+            targetFD = pvgLogFD
+            fileLine = fromStream ? String(format: "[%9.2fms] %@", Date().timeIntervalSince(startTime) * 1000, line) : line
+        case .trackpad:
+            targetFD = trackpadLogFD
+            fileLine = fromStream ? String(format: "[%9.2fms] %@", Date().timeIntervalSince(startTime) * 1000, line) : line
         }
+        writeLock.lock()
+        writeAll(targetFD, fileLine)
         writeLock.unlock()
     }
 
@@ -365,6 +419,8 @@ enum HengeLog {
         log("boot", "build       : \(version) (\(build)) \(commit) built \(built)")
         log("boot", "pid         : \(getpid())")
         log("boot", "log file    : \(logFileURL.path)")
+        log("boot", "pvg log     : \(pvgLogFileURL.path)")
+        log("boot", "trackpad log: \(trackpadLogFileURL.path)")
         // Every iOS 27 device except iPad8,11/8,12 enforces TXM, which is what makes
         // the debugger-assisted JIT path mandatory rather than optional.
         log("boot", "TXM expected: \(Self.expectsTXM(model: model) ? "YES" : "no")")

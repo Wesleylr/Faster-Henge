@@ -172,15 +172,19 @@ int henge_vm_pause(char *err, size_t errlen) {
         snprintf(err, errlen, "An install cannot be paused.");
         return -1;
     }
+    struct timespec pt0, pt1;
+    clock_gettime(CLOCK_MONOTONIC, &pt0);
     if (hv_vm_pause() != 0) {
         /* It stopped by itself at the same moment: on_exit takes it from here once the lock is free. */
         pthread_rwlock_unlock(&api_lock);
         snprintf(err, errlen, "The Mac stopped by itself.");
         return -1;
     }
+    clock_gettime(CLOCK_MONOTONIC, &pt1);
     state = 4;
     pthread_rwlock_unlock(&api_lock);
-    fprintf(stderr, "henge: the Mac is paused\n");
+    fprintf(stderr, "henge: the Mac is paused (%.2f s)\n",
+            (double)(pt1.tv_sec - pt0.tv_sec) + (double)(pt1.tv_nsec - pt0.tv_nsec) * 1e-9);
     return 0;
 }
 

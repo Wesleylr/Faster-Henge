@@ -1467,7 +1467,7 @@ static void test_jit_runtime_inline(void) {
     hv_machine_add_ram(&m, DATA_PA, DATA_SIZE, data_mem, 0);
 
     enum { MSG_OFF = 0x000, RETAIN_OFF = 0x100, RELEASE_OFF = 0x200, SRETAIN_OFF = 0x300, SRELEASE_OFF = 0x400, IMP_OFF = 0x500, MSG24_OFF = 0x600, OGET_OFF = 0x700 };
-    enum { CLASS_OFF = 0x1000, OBJ_OFF = 0x2000, SWOBJ_OFF = 0x3000, BUCKET_OFF = 0x5000, SEL_OFF = 0x6000, SWGLOBAL_OFF = 0x8000 };
+    enum { CLASS_OFF = 0x1000, OBJ_OFF = 0x2000, SWOBJ_OFF = 0x3000, BUCKET_OFF = 0x5000, SEL_OFF = 0x6000, TAGTAB_OFF = 0x7000, SWGLOBAL_OFF = 0x8000 };
     uint64_t class_va = DATA_VA + CLASS_OFF, obj_va = DATA_VA + OBJ_OFF, swobj_va = DATA_VA + SWOBJ_OFF;
     uint64_t sel_va = DATA_VA + SEL_OFF;
     /* The Swift prologue uses ADRP+LDRB, so its flag byte must be within +-4 GB of the
@@ -1493,6 +1493,34 @@ static void test_jit_runtime_inline(void) {
     msg_fn[8] = 0xf9400a0bu;  /* ldr x11, [x16, #0x10] */
     msg_fn[11] = 0xca411c2cu; /* eor x12, x1, x1, lsr #7 */
     msg_fn[12] = 0x0a0b018cu; /* and w12, w12, w11 */
+    /* Wire unified tagged-pointer lookup (Pattern 1, indirect pointer slot at
+       swglobal_va + 0x100) matching macOS 27.4 libobjc. */
+    uint64_t tagptr_va = swglobal_va + 0x100;
+    uint64_t tagtab_va = swglobal_va + 0x800; /* within +-4 GB of CODE_VA for adrp; room for negative ext indices */
+    {
+        uint64_t pc_adrp = (CODE_VA + MSG_OFF) + 4u * 37u;
+        int64_t dpage = (int64_t)((tagptr_va & ~0xfffull) - (pc_adrp & ~0xfffull)) >> 12;
+        uint32_t imm = (uint32_t)dpage & 0x1fffffu;
+        uint32_t adrp = 0x9000000au | ((imm & 3u) << 29) | (((imm >> 2) & 0x7ffffu) << 5);
+        uint32_t ldr_sym = 0xf940014au | (((uint32_t)((tagptr_va & 0xfffu) >> 3)) << 10);
+        msg_fn[0] = 0xf100001fu;  /* cmp x0, #0 */
+        msg_fn[1] = 0x540003edu;  /* b.le [32] */
+        msg_fn[2] = 0xd2800029u;  /* bail sentinel for x0 > 0: mov x9, #1 */
+        msg_fn[3] = 0xd65f03c0u;  /* ret */
+        msg_fn[32] = 0x540001a0u; /* b.eq [45] */
+        msg_fn[33] = 0x9240080au; /* and x10, x0, #7 */
+        msg_fn[34] = 0x9377fc0bu; /* asr x11, x0, #55 */
+        msg_fn[35] = 0xf1001d5fu; /* cmp x10, #7 */
+        msg_fn[36] = 0x9a8a016cu; /* csel x12, x11, x10, eq */
+        msg_fn[37] = adrp;
+        msg_fn[38] = ldr_sym;
+        msg_fn[39] = 0x8b0c0d4au; /* add x10, x10, x12, lsl #3 */
+        msg_fn[40] = 0xf940014eu; /* ldr x14, [x10] */
+    }
+    *(uint64_t *)(data_mem + SWGLOBAL_OFF + 0x100) = tagtab_va;
+    uint64_t *tagtab = (uint64_t *)(data_mem + SWGLOBAL_OFF + 0x800);
+    tagtab[1] = class_va & 0x00007ffffffffff8ull;   /* basic tagged slot 1 */
+    tagtab[-2] = class_va & 0x00007ffffffffff8ull;  /* extended tagged slot -2 (asr #55) */
     /* Same for the 24G90 layout: bucket index is (sel & mask). */
     make_inline_fn(msg24_fn, 0, CODE_VA + MSG24_OFF, swglobal_va, 0x356);
     msg24_fn[8] = 0xf9400a0au;  /* ldr x10, [x16, #0x10] */
@@ -1500,6 +1528,28 @@ static void test_jit_runtime_inline(void) {
     msg24_fn[10] = 0x9240bd4au; /* and x10, x10, #0xffffffffffff */
     msg24_fn[11] = 0x0a0b002cu; /* and w12, w1, w11 */
     msg24_fn[12] = 0x8b0c114du; /* add x13, x10, x12, lsl #4 */
+    /* Wire basic tagged-pointer lookup (Pattern 2, direct table via add) on msg24_fn. */
+    {
+        uint64_t pc_adrp = (CODE_VA + MSG24_OFF) + 4u * 23u;
+        int64_t dpage = (int64_t)((tagtab_va & ~0xfffull) - (pc_adrp & ~0xfffull)) >> 12;
+        uint32_t imm = (uint32_t)dpage & 0x1fffffu;
+        uint32_t adrp = 0x9000000au | ((imm & 3u) << 29) | (((imm >> 2) & 0x7ffffu) << 5);
+        uint32_t add_sym = 0x9100014au | (((uint32_t)(tagtab_va & 0xfffu)) << 10);
+        msg24_fn[0] = 0xf100001fu;  /* cmp x0, #0 */
+        msg24_fn[1] = 0x5400024du;  /* b.le [19] */
+        msg24_fn[2] = 0xd2800029u;  /* bail sentinel for x0 > 0: mov x9, #1 */
+        msg24_fn[3] = 0xd65f03c0u;  /* ret */
+        msg24_fn[19] = 0x54000140u; /* b.eq [29] */
+        msg24_fn[20] = 0x9240080au; /* and x10, x0, #7 */
+        msg24_fn[21] = 0xf1001d5fu; /* cmp x10, #7 */
+        msg24_fn[22] = 0x54000100u; /* b.eq [30] */
+        msg24_fn[23] = adrp;
+        msg24_fn[24] = add_sym;
+        msg24_fn[25] = 0x8b0a0d4au; /* add x10, x10, x10, lsl #3 */
+        msg24_fn[26] = 0xf940014eu; /* ldr x14, [x10] */
+        msg24_fn[30] = 0xd2800029u; /* bail sentinel for ext tagged: mov x9, #1 */
+        msg24_fn[31] = 0xd65f03c0u; /* ret */
+    }
     make_inline_fn(oget_fn, 0, CODE_VA + OGET_OFF, swglobal_va, 0x357);
     oget_fn[3] = 0xf27dcd10u; /* ands x16, x8, #0x7ffffffffffff8 */
     oget_fn[5] = 0xaa0003f1u; /* mov x17, x0 */
@@ -1564,8 +1614,53 @@ static void test_jit_runtime_inline(void) {
     bucket[1] = sel_va;
 
     seed_canary_regs(&cpu);
+    cpu.v[0] = ~(__uint128_t)0;
+    cpu.v[1] = ~(__uint128_t)0;
+    cpu.v[2] = ~(__uint128_t)0;
+    cpu.v[3] = ~(__uint128_t)0;
     run_call(&m, &cpu, CODE_VA + MSG_OFF, 0, sel_va, 0);
-    CHECK(cpu.x[9] == 1, "msgSend nil did not bail");
+    CHECK(cpu.x[9] == 0 && cpu.x[0] == 0 && cpu.x[1] == 0 &&
+              cpu.v[0] == 0 && cpu.v[1] == 0 && cpu.v[2] == 0 && cpu.v[3] == 0,
+          "msgSend nil did not return zero inline: x9=%llu x0=%llx x1=%llx",
+          (unsigned long long)cpu.x[9], (unsigned long long)cpu.x[0], (unsigned long long)cpu.x[1]);
+
+    /* Raw class-pointer isa (nonpointer bit 0 == 0, e.g. class objects / constant strings). */
+    *obj_isa = class_va & 0x00007ffffffffff8ull;
+    seed_canary_regs(&cpu);
+    cpu.x[8] = 0;
+    run_call(&m, &cpu, CODE_VA + MSG_OFF, obj_va, sel_va, 0);
+    CHECK(cpu.x[9] == 0 && cpu.x[8] == 0x42 && cpu.x[0] == obj_va && cpu.x[1] == sel_va,
+          "msgSend raw isa inline hit: x9=%llu x8=%llx", (unsigned long long)cpu.x[9],
+          (unsigned long long)cpu.x[8]);
+
+    /* Tagged pointers: Pattern 1 basic slot 1 and extended slot -2 (0x1fe << 55). */
+    uint64_t t_basic = 0x8000000000000011ull;
+    uint64_t t_ext = (0x1feull << 55) | 0x17ull;
+    seed_canary_regs(&cpu);
+    cpu.x[8] = 0;
+    run_call(&m, &cpu, CODE_VA + MSG_OFF, t_basic, sel_va, 0);
+    CHECK(cpu.x[9] == 0 && cpu.x[8] == 0x42 && cpu.x[0] == t_basic && cpu.x[1] == sel_va,
+          "msgSend tagged basic inline hit: x9=%llu x8=%llx", (unsigned long long)cpu.x[9],
+          (unsigned long long)cpu.x[8]);
+    seed_canary_regs(&cpu);
+    cpu.x[8] = 0;
+    run_call(&m, &cpu, CODE_VA + MSG_OFF, t_ext, sel_va, 0);
+    CHECK(cpu.x[9] == 0 && cpu.x[8] == 0x42 && cpu.x[0] == t_ext && cpu.x[1] == sel_va,
+          "msgSend tagged ext inline hit: x9=%llu x8=%llx", (unsigned long long)cpu.x[9],
+          (unsigned long long)cpu.x[8]);
+    /* Pattern 2 (direct add table): basic slot hits, extended slot 7 bails cleanly. */
+    seed_canary_regs(&cpu);
+    cpu.x[8] = 0;
+    run_call(&m, &cpu, CODE_VA + MSG24_OFF, t_basic, sel_va, 0);
+    CHECK(cpu.x[9] == 0 && cpu.x[8] == 0x42 && cpu.x[0] == t_basic && cpu.x[1] == sel_va,
+          "msgSend Pattern 2 tagged basic inline hit: x9=%llu x8=%llx", (unsigned long long)cpu.x[9],
+          (unsigned long long)cpu.x[8]);
+    seed_canary_regs(&cpu);
+    cpu.x[8] = 0;
+    run_call(&m, &cpu, CODE_VA + MSG24_OFF, t_ext, sel_va, 0);
+    CHECK(cpu.x[9] == 1 && cpu.x[8] != 0x42,
+          "msgSend Pattern 2 extended tagged should bail cleanly");
+    *obj_isa = (class_va & 0x00007ffffffffff8ull) | 1ull | (1ull << 56);
 
     class_data[2] = (DATA_VA + DATA_SIZE); /* bucket in guard page */
     seed_canary_regs(&cpu);
@@ -1716,6 +1811,31 @@ static void test_jit_runtime_inline(void) {
     run_call(&m, &cpu, CODE_VA + RELEASE_OFF, tagged, 0, 0);
     CHECK(cpu.x[9] == 0 && *obj_isa == before, "objc_release tagged did not return inline");
 
+    /* Read-only object page: objc_release/retain must classify raw_isa before
+       checking write permission, and must bail cleanly before CAS/CASAL when a
+       nonpointer object happens to live on a read-only page. */
+    uint64_t ro_obj_va = CODE_VA + 0x900;
+    uint64_t *ro_isa = (uint64_t *)(code_mem + 0x900);
+    *ro_isa = class_va & 0x00007ffffffffff8ull; /* raw isa on RO page */
+    uint64_t raw_bails_before = m.stats.rt_bail_why[2][1];
+    uint64_t tlb_bails_before = m.stats.rt_bail_why[2][0];
+    seed_canary_regs(&cpu);
+    run_call(&m, &cpu, CODE_VA + RELEASE_OFF, ro_obj_va, 0, 0);
+    CHECK(cpu.x[9] == 1 && m.stats.rt_bail_why[2][1] == raw_bails_before + 1 &&
+              m.stats.rt_bail_why[2][0] == tlb_bails_before,
+          "objc_release RO raw_isa should bail on raw_isa, not tlb_obj");
+    *ro_isa = (class_va & 0x00007ffffffffff8ull) | 1ull | (2ull << 56); /* nonpointer extra_rc=2 on RO page */
+    uint64_t r_tlb_before = m.stats.rt_bail_why[1][0];
+    tlb_bails_before = m.stats.rt_bail_why[2][0];
+    seed_canary_regs(&cpu);
+    run_call(&m, &cpu, CODE_VA + RELEASE_OFF, ro_obj_va, 0, 0);
+    CHECK(cpu.x[9] == 1 && m.stats.rt_bail_why[2][0] == tlb_bails_before + 1,
+          "objc_release RO nonpointer should bail cleanly on write TLB before CASAL");
+    seed_canary_regs(&cpu);
+    run_call(&m, &cpu, CODE_VA + RETAIN_OFF, ro_obj_va, 0, 0);
+    CHECK(cpu.x[9] == 1 && m.stats.rt_bail_why[1][0] == r_tlb_before + 1,
+          "objc_retain RO nonpointer should bail cleanly on write TLB before CAS");
+
     /* swift_retain / swift_release. */
     uint64_t swold = (1ull << 33) | 1; /* strongExtra=1, unowned=1 */
     *sw_ref = swold;
@@ -1770,16 +1890,22 @@ static void test_jit_runtime_inline(void) {
     run_call(&m, &cpu, CODE_VA + SRETAIN_OFF, swobj_va | 4, 0, 0);
     CHECK(cpu.x[9] == 1 && *sw_ref == swold, "swift_retain spare-bit pointer did not bail");
 
-    CHECK(cpu.rt_hits[0] == 4 && cpu.rt_bails[0] == 5, "msgSend counters hits=%llu bails=%llu",
+    CHECK(cpu.rt_hits[0] == 9 && cpu.rt_bails[0] == 5, "msgSend counters hits=%llu bails=%llu",
           (unsigned long long)cpu.rt_hits[0], (unsigned long long)cpu.rt_bails[0]);
-    CHECK(cpu.rt_hits[1] == 3 && cpu.rt_bails[1] == 2, "objc_retain counters hits=%llu bails=%llu",
+    CHECK(cpu.rt_hits[1] == 3 && cpu.rt_bails[1] == 3, "objc_retain counters hits=%llu bails=%llu",
           (unsigned long long)cpu.rt_hits[1], (unsigned long long)cpu.rt_bails[1]);
-    CHECK(cpu.rt_hits[2] == 3 && cpu.rt_bails[2] == 1, "objc_release counters hits=%llu bails=%llu",
+    CHECK(cpu.rt_hits[2] == 3 && cpu.rt_bails[2] == 3, "objc_release counters hits=%llu bails=%llu",
           (unsigned long long)cpu.rt_hits[2], (unsigned long long)cpu.rt_bails[2]);
     CHECK(cpu.rt_hits[3] == 3 && cpu.rt_bails[3] == 3, "swift_retain counters hits=%llu bails=%llu",
           (unsigned long long)cpu.rt_hits[3], (unsigned long long)cpu.rt_bails[3]);
     CHECK(cpu.rt_hits[4] == 3 && cpu.rt_bails[4] == 1, "swift_release counters hits=%llu bails=%llu",
           (unsigned long long)cpu.rt_hits[4], (unsigned long long)cpu.rt_bails[4]);
+    for (int s = 0; s < 5; s++) {
+        uint64_t sum = 0;
+        for (int w = 0; w < 8; w++) sum += m.stats.rt_bail_why[s][w];
+        CHECK(sum == cpu.rt_bails[s], "rt_bail_why[%d] sum=%llu != bails=%llu",
+              s, (unsigned long long)sum, (unsigned long long)cpu.rt_bails[s]);
+    }
     CHECK(m.stats.hle_rt_installed[0] >= 1 && m.stats.hle_rt_installed[1] >= 1 && m.stats.hle_rt_installed[2] >= 1 &&
           m.stats.hle_rt_installed[3] >= 1 && m.stats.hle_rt_installed[4] >= 1,
           "runtime inline install counters: %llu %llu %llu %llu %llu",

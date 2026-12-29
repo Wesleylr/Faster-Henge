@@ -37,7 +37,7 @@
 #define CHUNK_PAGES 256u
 #define CHUNK_BYTES ((uint64_t)CHUNK_PAGES * PAGE)
 #if TARGET_OS_IPHONE
-#define BATCH 2 /* iOS: keep compression working buffers to 32 MB instead of 128 MB to avoid Jetsam pressure */
+#define BATCH 4 /* iOS: keep compression working buffers to 64 MB (vs 128 MB) while improving M1 scan/decompress parallelism */
 #else
 #define BATCH 8 /* chunks compressed at once: 2 x 32 MB of buffers */
 #endif
@@ -113,6 +113,7 @@ static uint64_t fingerprint(void) {
     MIX(sizeof(HvVirtioBalloon)), MIX(sizeof(HvPciDev)), MIX(sizeof(HvPcie)), MIX(sizeof(HvAes)), MIX(sizeof(HvBdif));
     MIX(sizeof(HvPl011)), MIX(sizeof(HvPl031)), MIX(sizeof(HvPl061)), MIX(sizeof(HvVmapple));
     MIX(hv_pvg_lite_state(NULL, NULL, 0)), MIX(CHUNK_PAGES), MIX(PAGE);
+    MIX(TAG('V', 'T', 'D', 'C')), MIX(HV_VTDEC_MAX_SESSIONS), MIX(HV_VTDEC_OUTBOX);
 #undef MIX
     return f;
 }
@@ -276,6 +277,22 @@ static void slots_free(Slot *s, int n) {
     for (int i = 0; i < n; i++) free(s[i].stage), free(s[i].out), free(s[i].scratch);
 }
 
+static double pack_secs, write_secs, wait_secs; /* for the log: compressing, writing, and waiting for a batch to be compressed */
+static _Atomic uint64_t stat_mincore_ns, stat_scan_ns, stat_reclaim_ns, stat_lz4_ns;
+static _Atomic uint64_t stat_touched_pages, stat_untouched_pages, stat_zero_pages, stat_raw_chunks;
+
+static double mono(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+static uint64_t mono_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
 /* One chunk into a slot: which pages have something, and those pages compressed. */
 static void chunk_pack(Slot *s, const uint8_t *base, uint64_t size, uint32_t index, int use_mincore, int reclaim) {
     uint64_t from = (uint64_t)index * CHUNK_BYTES;
@@ -288,21 +305,31 @@ static void chunk_pack(Slot *s, const uint8_t *base, uint64_t size, uint32_t ind
     char vec[CHUNK_BYTES / 4096];
     /* Untouched anonymous pages are neither resident nor paged out. A file's page can be written back and dropped, and
        then looks the same while it holds data: file-backed RAM is read whole. */
+    uint64_t t0 = mono_ns();
     int have_vec = use_mincore && mincore((void *)(base + from), chunk_len, vec) == 0;
+    uint64_t t1 = mono_ns();
+    if (use_mincore) atomic_fetch_add_explicit(&stat_mincore_ns, t1 - t0, memory_order_relaxed);
+    uint64_t untouched = 0, touched = 0, zeroed = 0;
     for (uint32_t i = 0; i < pages; i++) {
         const uint8_t *pg = base + from + (uint64_t)i * PAGE;
         if (have_vec) {
-            int touched = 0;
+            int is_touched = 0;
             size_t first = (size_t)(i * PAGE) / host_page, last = (size_t)((i + 1) * PAGE - 1) / host_page;
             for (size_t k = first; k <= last && k < vec_n; k++)
-                if (vec[k] & (MINCORE_INCORE | MINCORE_PAGED_OUT)) touched = 1;
-            if (!touched) continue;
+                if (vec[k] & (MINCORE_INCORE | MINCORE_PAGED_OUT)) is_touched = 1;
+            if (!is_touched) { untouched++; continue; }
         }
-        if (page_zero(pg)) continue;
+        touched++;
+        if (page_zero(pg)) { zeroed++; continue; }
         memcpy(s->stage + (uint64_t)s->h.stored * PAGE, pg, PAGE);
         s->h.bitmap[i / 8] |= (uint8_t)(1u << (i % 8));
         s->h.stored++;
     }
+    uint64_t t2 = mono_ns();
+    atomic_fetch_add_explicit(&stat_scan_ns, t2 - t1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stat_touched_pages, touched, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stat_untouched_pages, untouched, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stat_zero_pages, zeroed, memory_order_relaxed);
     /* Release guest RAM pages right after reading them so scanning 4 GB never decompresses the whole guest into
        physical RAM at once (which triggers iOS Jetsam vm-compressor-space-shortage / vm-pageshortage). */
     if (reclaim) {
@@ -311,23 +338,22 @@ static void chunk_pack(Slot *s, const uint8_t *base, uint64_t size, uint32_t ind
     } else if (chunk_len) {
         madvise((void *)(base + from), chunk_len, use_mincore ? MADV_PAGEOUT : MADV_DONTNEED);
     }
+    uint64_t t3 = mono_ns();
+    atomic_fetch_add_explicit(&stat_reclaim_ns, t3 - t2, memory_order_relaxed);
     size_t raw = (size_t)s->h.stored * PAGE;
     if (!raw) return;
     size_t got = compression_encode_buffer(s->out, CHUNK_BYTES, s->stage, raw, s->scratch, COMPRESSION_LZ4);
+    uint64_t t4 = mono_ns();
+    atomic_fetch_add_explicit(&stat_lz4_ns, t4 - t3, memory_order_relaxed);
     if (got && got < raw) s->h.bytes = (uint32_t)got;
-    else s->h.raw = 1, s->h.bytes = (uint32_t)raw;
-}
-
-static double pack_secs, write_secs, wait_secs; /* for the log: compressing, writing, and waiting for a batch to be compressed */
-
-static double mono(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+    else {
+        s->h.raw = 1, s->h.bytes = (uint32_t)raw;
+        atomic_fetch_add_explicit(&stat_raw_chunks, 1, memory_order_relaxed);
+    }
 }
 
 /* Chunks are compressed a batch at a time on every core, the next batch while the last one is written. */
-static int save_ram(W *w, HvRam *ram, uint64_t *stored_pages, int file_backed, int reclaim) {
+static int save_ram(W *w, HvRam *ram, uint64_t *stored_pages, int file_backed, int reclaim, const char *label) {
     uint32_t nchunks = (uint32_t)((ram->size + CHUNK_BYTES - 1) / CHUNK_BYTES);
     RamHdr rh = {ram->pa, ram->size, CHUNK_PAGES, nchunks};
     w_raw(w, &(SecHdr){TAG('R', 'A', 'M', ' '), 0, sizeof rh}, sizeof(SecHdr));
@@ -338,16 +364,33 @@ static int save_ram(W *w, HvRam *ram, uint64_t *stored_pages, int file_backed, i
         slots_free(set[0], BATCH), slots_free(set[1], BATCH);
         return w->err = ENOMEM, -1;
     }
+    atomic_store(&stat_mincore_ns, 0);
+    atomic_store(&stat_scan_ns, 0);
+    atomic_store(&stat_reclaim_ns, 0);
+    atomic_store(&stat_lz4_ns, 0);
+    atomic_store(&stat_touched_pages, 0);
+    atomic_store(&stat_untouched_pages, 0);
+    atomic_store(&stat_zero_pages, 0);
+    atomic_store(&stat_raw_chunks, 0);
+    uint64_t reg_stored0 = *stored_pages, reg_pos0 = w->total;
+    double reg_t0 = mono(), reg_wait = 0, reg_flush = 0, reg_pwrite = 0, reg_lseek = 0;
+    double max_pack_ms = 0, max_write_ms = 0;
+    uint32_t max_pack_idx = 0, max_write_idx = 0, slow_batches = 0;
+    uint32_t next_mark = nchunks >= 8 ? nchunks / 4 : nchunks + 1;
+    double q_t0 = reg_t0, q_wait = 0, q_write = 0;
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     dispatch_group_t packing = dispatch_group_create();
     const uint8_t *base = ram->host;
     uint64_t size = ram->size;
     __block double packed = 0;
+    __block double last_batch_pack_ms = 0;
     void (^pack)(Slot *, uint32_t, uint32_t) = ^(Slot *sl, uint32_t first, uint32_t n) {
         dispatch_group_async(packing, q, ^{
             double t0 = mono();
             dispatch_apply(n, q, ^(size_t k) { chunk_pack(&sl[k], base, size, first + (uint32_t)k, !file_backed, reclaim); });
-            packed += mono() - t0;
+            double dt = mono() - t0;
+            packed += dt;
+            last_batch_pack_ms = dt * 1e3;
         });
     };
     uint32_t n0 = nchunks < BATCH ? nchunks : BATCH;
@@ -358,12 +401,16 @@ static int save_ram(W *w, HvRam *ram, uint64_t *stored_pages, int file_backed, i
         double t0 = mono();
         dispatch_group_wait(packing, DISPATCH_TIME_FOREVER);
         double t1 = mono();
+        double pack_ms = last_batch_pack_ms;
+        if (pack_ms > max_pack_ms) max_pack_ms = pack_ms, max_pack_idx = first;
         uint32_t next = first + BATCH;
         if (next < nchunks) pack(set[cur ^ 1], next, nchunks - next < BATCH ? nchunks - next : BATCH);
         Slot *sl = set[cur];
         /* The batch's chunks at once, each at its own place in the file: past the page cache a write waits for
            the flash, and one at a time leaves it mostly idle. */
+        double tf0 = mono();
         w_flush(w);
+        double tf1 = mono();
         uint64_t at[BATCH], pos = w->total;
         for (uint32_t k = 0; k < n; k++) {
             at[k] = pos;
@@ -390,15 +437,49 @@ static int save_ram(W *w, HvRam *ram, uint64_t *stored_pages, int file_backed, i
                 }
             }
         });
+        double tp1 = mono();
         if (failed) w->err = failed;
         w->total = pos;
         if (lseek(fd, (off_t)pos, SEEK_SET) != (off_t)pos && !w->err) w->err = errno;
-        write_secs += mono() - t1;
-        wait_secs += t1 - t0;
+        double t2 = mono();
+        double wt = t1 - t0, wr = t2 - t1;
+        double w_ms = wr * 1e3;
+        if (w_ms > max_write_ms) max_write_ms = w_ms, max_write_idx = first;
+        if ((pack_ms >= 500.0 || w_ms >= 500.0) && slow_batches < 10) {
+            slow_batches++;
+            fprintf(stderr, "hengevm: snapshot: slow %s batch %u/%u (pack %.0f ms, wait %.0f ms, write %.0f ms, out %llu KB)\n",
+                    label, first, nchunks, pack_ms, wt * 1e3, w_ms, (unsigned long long)((pos - at[0]) >> 10));
+        }
+        reg_wait += wt, reg_flush += tf1 - tf0, reg_pwrite += tp1 - tf1, reg_lseek += t2 - tp1;
+        q_wait += wt, q_write += wr;
+        write_secs += wr;
+        wait_secs += wt;
+        if (first + n >= next_mark && next_mark <= nchunks) {
+            double now = mono();
+            fprintf(stderr, "hengevm: snapshot: %s %u/%u chunks (%.0f%%), %.2f s elapsed (quarter %.2f s: wait %.2f s, write %.2f s, wrote %llu MB)\n",
+                    label, first + n, nchunks, 100.0 * (double)(first + n) / nchunks, now - reg_t0, now - q_t0, q_wait, q_write,
+                    (unsigned long long)((w->total - reg_pos0) >> 20));
+            q_t0 = now, q_wait = q_write = 0;
+            next_mark += nchunks / 4;
+            if (next_mark + nchunks / 8 >= nchunks && first + n < nchunks) next_mark = nchunks;
+        }
     }
     dispatch_group_wait(packing, DISPATCH_TIME_FOREVER);
     pack_secs += packed;
     slots_free(set[0], BATCH), slots_free(set[1], BATCH);
+    double reg_wall = mono() - reg_t0;
+    fprintf(stderr,
+            "hengevm: snapshot: ram %s %llu MB (%u chunks, %s%s): %.2f s wall (wait %.2f s, pack_wall %.2f s, flush %.2f s, pwritev %.2f s, lseek %.2f s; "
+            "max pack %.0f ms @%u, max write %.0f ms @%u); worker cpu-sum: mincore %.2f s, scan+copy %.2f s, reclaim %.2f s, lz4 %.2f s; "
+            "pages touched %llu, untouched %llu, zero %llu, stored %llu, raw_chunks %llu, out %llu MB\n",
+            label, (unsigned long long)(ram->size >> 20), nchunks, file_backed ? "file" : "anon", reclaim ? "+reclaim" : "",
+            reg_wall, reg_wait, packed, reg_flush, reg_pwrite, reg_lseek,
+            max_pack_ms, max_pack_idx, max_write_ms, max_write_idx,
+            (double)atomic_load(&stat_mincore_ns) * 1e-9, (double)atomic_load(&stat_scan_ns) * 1e-9,
+            (double)atomic_load(&stat_reclaim_ns) * 1e-9, (double)atomic_load(&stat_lz4_ns) * 1e-9,
+            (unsigned long long)atomic_load(&stat_touched_pages), (unsigned long long)atomic_load(&stat_untouched_pages),
+            (unsigned long long)atomic_load(&stat_zero_pages), (unsigned long long)(*stored_pages - reg_stored0),
+            (unsigned long long)atomic_load(&stat_raw_chunks), (unsigned long long)((w->total - reg_pos0) >> 20));
     return w->err ? -1 : 0;
 }
 
@@ -494,6 +575,217 @@ static int load_virtio(R *r, uint32_t tag, HvVirtio *v) {
 #define VBAL TAG('V', 'B', 'A', 'L')
 #define VINP TAG('V', 'I', 'N', 'P')
 #define XHCI TAG('X', 'H', 'C', 'I')
+#define VTDC TAG('V', 'T', 'D', 'C')
+
+#define VTDC_MAX_BLOB (16u << 20)
+
+typedef struct VtdecSessionSnap {
+    uint32_t idx;
+    uint8_t uuid[16];
+    int32_t codec, started;
+    uint32_t width, height;
+    int32_t pending;
+    uint32_t req_id;
+    uint8_t buf_uuid[16];
+    int32_t has_buf;
+    int64_t frame_id;
+    uint32_t info_flags;
+    uint8_t reply_buf[128];
+    uint32_t reply_len;
+    uint64_t lent;
+    int32_t dbuf_active, tiles;
+} VtdecSessionSnap;
+
+typedef struct VtdecMetaSnap {
+    uint64_t next_req_id;
+    uint8_t last_type[4];
+    uint64_t last_reply_id;
+    int32_t last_status, have_last;
+} VtdecMetaSnap;
+
+static void w_blob(W *w, uint32_t tag, const void *data, uint32_t len) {
+    w_section(w, tag, &len, sizeof len);
+    if (len) w_section(w, tag, data, len);
+}
+
+static int r_blob(R *r, uint32_t tag, uint8_t **out, uint32_t *out_len, uint32_t max_len) {
+    uint32_t len = 0;
+    if (r_section(r, tag, &len, sizeof len)) return -1;
+    if (len > max_len) return r->err = EINVAL, -1;
+    *out = NULL, *out_len = 0;
+    if (!len) return 0;
+    uint8_t *buf = malloc(len);
+    if (!buf) return r->err = ENOMEM, -1;
+    if (r_section(r, tag, buf, len)) {
+        free(buf);
+        return -1;
+    }
+    *out = buf, *out_len = len;
+    return 0;
+}
+
+static void save_vtdec(W *w, HvVtdec *d) {
+    uint32_t present = d != NULL;
+    w_section(w, VTDC, &present, sizeof present);
+    if (!d) return;
+    pthread_mutex_lock(&d->mu);
+    save_virtio(w, VTDC, &d->vio);
+    VtdecMetaSnap meta = {.next_req_id = d->next_req_id, .last_reply_id = d->last_reply_id,
+                          .last_status = d->last_status, .have_last = d->have_last};
+    memcpy(meta.last_type, d->last_type, sizeof meta.last_type);
+    w_section(w, VTDC, &meta, sizeof meta);
+    uint32_t out_n = d->out_n <= HV_VTDEC_OUTBOX ? d->out_n : 0;
+    w_section(w, VTDC, &out_n, sizeof out_n);
+    for (uint32_t i = 0; i < out_n; i++) {
+        uint32_t slot = (d->out_head + i) % HV_VTDEC_OUTBOX;
+        w_blob(w, VTDC, d->out[slot].b, d->out[slot].b ? d->out[slot].len : 0);
+    }
+    w_blob(w, VTDC, d->frag, d->frag ? d->frag_len : 0);
+    uint32_t nused = 0;
+    for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++)
+        if (d->sessions[i].used) nused++;
+    w_section(w, VTDC, &nused, sizeof nused);
+    for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++) {
+        HvVtdecSession *s = &d->sessions[i];
+        if (!s->used) continue;
+        VtdecSessionSnap ss = {
+            .idx = (uint32_t)i, .codec = s->codec, .started = s->started,
+            .width = s->width, .height = s->height, .pending = s->pending,
+            .req_id = s->req_id, .has_buf = s->has_buf, .frame_id = s->frame_id,
+            .info_flags = s->info_flags, .reply_len = s->reply_len, .lent = s->lent,
+            .dbuf_active = s->dbuf_at != 0, .tiles = s->tiles,
+        };
+        memcpy(ss.uuid, s->uuid, sizeof ss.uuid);
+        memcpy(ss.buf_uuid, s->buf_uuid, sizeof ss.buf_uuid);
+        memcpy(ss.reply_buf, s->reply_buf, sizeof ss.reply_buf);
+        w_section(w, VTDC, &ss, sizeof ss);
+        w_blob(w, VTDC, s->fd, s->fd ? s->fd_len : 0);
+        w_blob(w, VTDC, s->sbf, s->sbf ? s->sbf_len : 0);
+        w_blob(w, VTDC, s->tiles_fd, s->tiles_fd ? s->tiles_fd_len : 0);
+        uint32_t nlater = s->nlater > 0 ? (uint32_t)s->nlater : 0;
+        w_section(w, VTDC, &nlater, sizeof nlater);
+        for (uint32_t k = 0; k < nlater; k++) {
+            int64_t fid = s->later[k].frame_id;
+            uint32_t ifl = s->later[k].info_flags;
+            w_section(w, VTDC, &fid, sizeof fid);
+            w_section(w, VTDC, &ifl, sizeof ifl);
+            w_blob(w, VTDC, s->later[k].sbf, s->later[k].sbf ? s->later[k].sbf_len : 0);
+        }
+    }
+    pthread_mutex_unlock(&d->mu);
+}
+
+static void vtdec_clear_dynamic(HvVtdec *d) {
+    for (uint32_t i = 0; i < HV_VTDEC_OUTBOX; i++) {
+        free(d->out[i].b);
+        d->out[i].b = NULL, d->out[i].len = 0;
+    }
+    d->out_head = 0, d->out_n = 0;
+    free(d->frag);
+    d->frag = NULL, d->frag_len = 0, d->frag_cap = 0;
+    for (int i = 0; i < HV_VTDEC_MAX_SESSIONS; i++) {
+        free(d->sessions[i].fd);
+        free(d->sessions[i].sbf);
+        free(d->sessions[i].tiles_fd);
+        for (int k = 0; k < d->sessions[i].nlater; k++) free(d->sessions[i].later[k].sbf);
+        free(d->sessions[i].later);
+        memset(&d->sessions[i], 0, sizeof d->sessions[i]);
+    }
+}
+
+static int load_vtdec(R *r, HvVtdec *d) {
+    uint32_t present = 0;
+    if (r_section(r, VTDC, &present, sizeof present)) return -1;
+    if (present != (uint32_t)(d != NULL)) return r->err = EINVAL, -1;
+    if (!d) return 0;
+    pthread_mutex_lock(&d->mu);
+    vtdec_clear_dynamic(d);
+    VtdecMetaSnap meta;
+    uint32_t out_n = 0, nused = 0;
+    if (load_virtio(r, VTDC, &d->vio) || r_section(r, VTDC, &meta, sizeof meta) ||
+        r_section(r, VTDC, &out_n, sizeof out_n) || out_n > HV_VTDEC_OUTBOX) {
+        pthread_mutex_unlock(&d->mu);
+        return r->err = r->err ? r->err : EINVAL, -1;
+    }
+    d->next_req_id = meta.next_req_id;
+    memcpy(d->last_type, meta.last_type, sizeof d->last_type);
+    d->last_reply_id = meta.last_reply_id;
+    d->last_status = meta.last_status;
+    d->have_last = meta.have_last;
+    for (uint32_t i = 0; i < out_n; i++) {
+        if (r_blob(r, VTDC, &d->out[i].b, &d->out[i].len, VTDC_MAX_BLOB)) {
+            pthread_mutex_unlock(&d->mu);
+            return -1;
+        }
+    }
+    d->out_head = 0, d->out_n = out_n;
+    if (r_blob(r, VTDC, &d->frag, &d->frag_len, 8u << 20)) {
+        pthread_mutex_unlock(&d->mu);
+        return -1;
+    }
+    d->frag_cap = d->frag_len;
+    if (r_section(r, VTDC, &nused, sizeof nused) || nused > HV_VTDEC_MAX_SESSIONS) {
+        pthread_mutex_unlock(&d->mu);
+        return r->err = r->err ? r->err : EINVAL, -1;
+    }
+    uint64_t now_ms = hv_vtdec_now_ms();
+    for (uint32_t n = 0; n < nused; n++) {
+        VtdecSessionSnap ss;
+        if (r_section(r, VTDC, &ss, sizeof ss) || ss.idx >= HV_VTDEC_MAX_SESSIONS ||
+            ss.reply_len > sizeof d->sessions[0].reply_buf || d->sessions[ss.idx].used) {
+            pthread_mutex_unlock(&d->mu);
+            return r->err = r->err ? r->err : EINVAL, -1;
+        }
+        HvVtdecSession *s = &d->sessions[ss.idx];
+        s->used = 1;
+        memcpy(s->uuid, ss.uuid, sizeof s->uuid);
+        s->codec = ss.codec, s->started = ss.started;
+        s->width = ss.width, s->height = ss.height;
+        s->pending = ss.pending, s->req_id = ss.req_id;
+        memcpy(s->buf_uuid, ss.buf_uuid, sizeof s->buf_uuid);
+        s->has_buf = ss.has_buf, s->frame_id = ss.frame_id, s->info_flags = ss.info_flags;
+        memcpy(s->reply_buf, ss.reply_buf, sizeof s->reply_buf);
+        s->reply_len = ss.reply_len, s->lent = ss.lent, s->tiles = ss.tiles;
+        s->dbuf_at = (ss.pending && ss.dbuf_active) ? now_ms : 0;
+        uint32_t nlater = 0;
+        if (r_blob(r, VTDC, &s->fd, &s->fd_len, VTDC_MAX_BLOB) ||
+            r_blob(r, VTDC, &s->sbf, &s->sbf_len, VTDC_MAX_BLOB) ||
+            r_blob(r, VTDC, &s->tiles_fd, &s->tiles_fd_len, VTDC_MAX_BLOB) ||
+            r_section(r, VTDC, &nlater, sizeof nlater)) {
+            pthread_mutex_unlock(&d->mu);
+            return -1;
+        }
+        if (nlater > 4096) {
+            pthread_mutex_unlock(&d->mu);
+            return r->err = EINVAL, -1;
+        }
+        if (nlater) {
+            s->later = calloc(nlater, sizeof *s->later);
+            if (!s->later) {
+                pthread_mutex_unlock(&d->mu);
+                return r->err = ENOMEM, -1;
+            }
+            s->later_cap = (int)nlater;
+            for (uint32_t k = 0; k < nlater; k++) {
+                int64_t fid = 0;
+                uint32_t ifl = 0;
+                if (r_section(r, VTDC, &fid, sizeof fid) || r_section(r, VTDC, &ifl, sizeof ifl) ||
+                    r_blob(r, VTDC, &s->later[k].sbf, &s->later[k].sbf_len, VTDC_MAX_BLOB) ||
+                    s->later_bytes + s->later[k].sbf_len > HV_VTDEC_LATER_BYTES) {
+                    s->nlater = (int)k;
+                    pthread_mutex_unlock(&d->mu);
+                    return r->err = r->err ? r->err : EINVAL, -1;
+                }
+                s->later[k].frame_id = fid;
+                s->later[k].info_flags = ifl;
+                s->later_bytes += s->later[k].sbf_len;
+                s->nlater = (int)(k + 1);
+            }
+        }
+    }
+    pthread_mutex_unlock(&d->mu);
+    return 0;
+}
 
 static void save_devices(W *w, HvVmapple *b) {
     w_section(w, TAG('B', 'O', 'R', 'D'), b->avp_rtc, sizeof b->avp_rtc);
@@ -541,16 +833,26 @@ static void save_devices(W *w, HvVmapple *b) {
         w_section(w, XHCI, (const uint8_t *)x + offsetof(HvXhci, reports), sizeof(HvXhci) - offsetof(HvXhci, reports));
         pthread_mutex_unlock(&x->mu);
     }
+    double tv0 = mono();
+    uint64_t vpos0 = w->total;
+    save_vtdec(w, b->vtdec);
+    double tv1 = mono();
+    uint64_t vbytes = w->total - vpos0;
+    double tp0 = mono();
     size_t pn = hv_pvg_lite_state(b->pvg, NULL, 0);
     uint8_t *pb = malloc(pn);
     if (pb && b->pvg) hv_pvg_lite_state(b->pvg, pb, pn);
     w_section(w, TAG('P', 'V', 'G', 'L'), pb, pb && b->pvg ? pn : 0);
     free(pb);
+    double tp1 = mono();
     size_t dn = b->pvg ? hv_pvg_lite_display_state(b->pvg, NULL, 0) : 0;
     uint8_t *db = dn ? malloc(dn) : NULL;
     if (db) hv_pvg_lite_display_state(b->pvg, db, dn);
     w_section(w, TAG('P', 'V', 'G', 'D'), db, db ? dn : 0);
     free(db);
+    double tp2 = mono();
+    fprintf(stderr, "hengevm: snapshot: devices detail: vtdec %.1f ms (%llu B), pvg_state %.1f ms (%zu B), pvg_display %.1f ms (%zu B)\n",
+            (tv1 - tv0) * 1e3, (unsigned long long)vbytes, (tp1 - tp0) * 1e3, b->pvg ? pn : 0, (tp2 - tp1) * 1e3, dn);
 }
 
 static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_len) {
@@ -592,6 +894,7 @@ static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_le
             r_section(r, XHCI, (uint8_t *)x + offsetof(HvXhci, reports), sizeof(HvXhci) - offsetof(HvXhci, reports)))
             return -1;
     }
+    if (load_vtdec(r, b->vtdec)) return -1;
     void *blob;
     uint64_t len;
     if (r_section_any(r, TAG('P', 'V', 'G', 'L'), &blob, &len, 1u << 20)) return free(blob), -1;
@@ -645,8 +948,7 @@ static int snapshot_save_impl(const char *path, const char *ident, int reclaim, 
     if (!m || !b || !b->ram || ncpus < 1) return fail(err, errlen, "No machine to save.");
     if (!hv_vm_pause_clean()) return fail(err, errlen, "The machine is not paused, or has disk work in flight.");
     if (b->vusb) return fail(err, errlen, "An installer cannot be saved.");
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    double s_t0 = mono();
     char tmp[1100];
     snprintf(tmp, sizeof tmp, "%s.part", path);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -671,6 +973,7 @@ static int snapshot_save_impl(const char *path, const char *ident, int reclaim, 
         unlink(tmp);
         return fail(err, errlen, "Cannot read the disk's details.");
     }
+    double s_open = mono();
     w_raw(&w, &h, sizeof h);
     for (int i = 0; i < ncpus; i++) {
         CpuState s;
@@ -678,31 +981,42 @@ static int snapshot_save_impl(const char *path, const char *ident, int reclaim, 
         w_section(&w, TAG('C', 'P', 'U', ' '), &s, sizeof s);
         if (s.cntp_ctl & 1) fprintf(stderr, "hengevm: snapshot: cpu %d has its physical timer on (host counter based)\n", i);
     }
+    double s_cpus = mono();
     save_devices(&w, b);
+    double s_devs = mono();
     if (reclaim) release_jit_metadata(m);
+    double s_jit = mono();
     uint64_t stored = 0;
     pack_secs = write_secs = wait_secs = 0;
     for (int i = 0; i < m->nram && !w.err; i++) {
         int is_main = m->ram[i].host == b->ram;
-        save_ram(&w, &m->ram[i], &stored, is_main && b->ram_fd >= 0, reclaim && is_main);
+        save_ram(&w, &m->ram[i], &stored, is_main && b->ram_fd >= 0, reclaim && is_main, is_main ? "main" : "aux");
     }
+    double s_ram = mono();
     Trailer t = {TAG('E', 'N', 'D', ' '), 0, w.total + sizeof(Trailer)};
     w_raw(&w, &t, sizeof t);
     w_flush(&w);
+    double s_flush = mono();
     free(w.buf);
     int bad = w.err;
     if (!bad && fsync(fd) != 0) bad = errno;
+    double s_fsync = mono();
     close(fd);
+    double s_close = mono();
     if (!bad && rename(tmp, path) != 0) bad = errno;
+    double s_done = mono();
     if (bad) {
         unlink(tmp);
+        fprintf(stderr, "hengevm: snapshot: save failed after %.2f s: %s\n", s_done - s_t0, strerror(bad));
         return fail(err, errlen, "Cannot write the saved Mac: %s", strerror(bad));
     }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
-    fprintf(stderr, "hengevm: snapshot: saved %d CPUs and %llu MB of RAM (%llu pages with data) in %llu MB, %.2f s "
-                    "(compressing %.2f s alongside writing %.2f s; %.2f s waiting for compression%s)\n", ncpus, (unsigned long long)(b->ram_size >> 20),
-            (unsigned long long)stored, (unsigned long long)(t.total >> 20), secs, pack_secs, write_secs, wait_secs,
+    fprintf(stderr,
+            "hengevm: snapshot: saved %d CPUs and %llu MB of RAM (%llu pages with data) in %llu MB, %.2f s "
+            "(open %.2f s, cpus %.2f s, devs %.2f s, release_jit %.2f s, ram %.2f s [pack_wall %.2f s, write %.2f s, wait %.2f s], "
+            "flush %.2f s, fsync %.2f s, close %.2f s, rename %.2f s%s)\n",
+            ncpus, (unsigned long long)(b->ram_size >> 20), (unsigned long long)stored, (unsigned long long)(t.total >> 20),
+            s_done - s_t0, s_open - s_t0, s_cpus - s_open, s_devs - s_cpus, s_jit - s_devs, s_ram - s_jit,
+            pack_secs, write_secs, wait_secs, s_flush - s_ram, s_fsync - s_flush, s_close - s_fsync, s_done - s_close,
             reclaim ? ", reclaimed" : "");
     return 0;
 }

@@ -151,6 +151,8 @@ struct SettingsView: View {
                 .listRowBackground(Desk.card)
                 Section("Log") {
                     ShareLink(item: HengeLog.logFileURL) { Label("Share henge.log", systemImage: "square.and.arrow.up") }
+                    ShareLink(item: HengeLog.pvgLogFileURL) { Label("Share henge-pvg.log", systemImage: "square.and.arrow.up") }
+                    ShareLink(item: HengeLog.trackpadLogFileURL) { Label("Share henge-trackpad.log", systemImage: "square.and.arrow.up") }
                 }
                 .listRowBackground(Desk.card)
             }

@@ -101,6 +101,18 @@ int main(void) {
     check("coarse fallback: both stores invalidate", m.stats.flush_smc - flush0, 2);
     hv_knob[HV_K_SMCFINE] = 1;
 
+    /* 6. A full block flush zeroes smc_mask and must also clear code_pages so freed code pages
+       do not keep trapping every subsequent store as a skipped slow-mem write. */
+    hv_flush_blocks(&m);
+    run_fine();
+    check("before full flush: page protected", ram->code_pages[pg], 1);
+    hv_flush_blocks(&m);
+    check("after full flush: mask cleared", ram->smc_mask[pg], 0);
+    check("after full flush: page unprotected", ram->code_pages[pg], 0);
+    skips0 = m.stats.smc_fine_skips;
+    hv_phys_write(&m, pa + 0x3000, &word, 4);
+    check("after full flush: data write not counted as skip", m.stats.smc_fine_skips, skips0);
+
     printf("test_smc: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
