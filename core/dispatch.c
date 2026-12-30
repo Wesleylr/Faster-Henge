@@ -1810,6 +1810,12 @@ static void stop_the_world(HvCpu *cpu) {
     HvMachine *m = cpu->m;
     pthread_mutex_lock(&m->stw_mu);
     if (__atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST) && !m->stw_active) {
+        if (!__atomic_load_n(&m->nblocks, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&m->jit.used, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&m->flush_pending, 0, __ATOMIC_SEQ_CST);
+            pthread_mutex_unlock(&m->stw_mu);
+            return;
+        }
         __atomic_store_n(&m->stw_active, 1, __ATOMIC_SEQ_CST);
         __atomic_store_n(&m->flush_pending, 0, __ATOMIC_SEQ_CST);
         pthread_mutex_unlock(&m->stw_mu);

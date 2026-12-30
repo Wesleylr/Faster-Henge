@@ -108,14 +108,14 @@ static uint64_t hv_tex_pool_skips;
 static _Atomic uint64_t hv_tex_fps_big_ev, hv_tex_fps_big_ev_bytes;
 static HvTexEvictSlot hv_tex_ev_hist[16];
 static os_unfair_lock hv_tex_pool_lock = OS_UNFAIR_LOCK_INIT;
-#define HV_TEX_POOL_MAX_BYTES (320ull << 20)
+#define HV_TEX_POOL_MAX_BYTES (384ull << 20)
 #define HV_TEX_POOL_BIG_THRESH (16ull << 20)
 #define HV_TEX_POOL_BIG_BYTES (256ull << 20)
-#define HV_TEX_POOL_SMALL_BYTES (64ull << 20)
+#define HV_TEX_POOL_SMALL_BYTES (128ull << 20)
 #define HV_TEX_POOL_MAX_SINGLE (48ull << 20)
-#define HV_TEX_POOL_MAX_ENTRIES 136
+#define HV_TEX_POOL_MAX_ENTRIES 280
 #define HV_TEX_POOL_BIG_ENTRIES 24
-#define HV_TEX_POOL_SMALL_ENTRIES 112
+#define HV_TEX_POOL_SMALL_ENTRIES 256
 /* Dedicated GPU-idle cache for jumbo transient textures (> 48 MiB, e.g. 2680x8192 f115/f55):
    independent of HV_TEX_POOL so < 48 MiB pool=0 stays off on iPadOS 27.3, only reuses once
    put_seq <= done_seq (zero hazard stall), and auto-evicts entries idle for > 4 s. */
@@ -164,7 +164,7 @@ static int hv_tex_pool_wait_done_val(void) {
     }
     return v;
 }
-static void hv_tex_pool_clear(void);
+static uint64_t hv_tex_pool_clear(void);
 static int hv_tex_pool_split_on(void) {
     static int on = -1;
     if (on < 0) {
@@ -636,6 +636,7 @@ typedef struct {
     id<MTLBuffer> keep_buf;
     dispatch_queue_t keep_timer_q;
     dispatch_source_t keep_timer;
+    dispatch_source_t mem_pressure_src;
     _Atomic int keep_inflight;
     _Atomic uint64_t keep_fired;
     /* screen_lock: the newest swap seq applied, and the guest submit seq the presenter must
@@ -849,14 +850,17 @@ static void hv_tex_jumbo_put(NSData *key, id<MTLTexture> texture, uint64_t bytes
     (void)dropped;
 }
 
-static void hv_tex_pool_clear(void) {
+static uint64_t hv_tex_pool_clear(void) {
     NSMutableArray<HvTexturePoolEntry *> *b = nil, *s = nil, *j = nil;
+    uint64_t freed = 0;
     os_unfair_lock_lock(&hv_tex_pool_lock);
     b = hv_tex_pool_big; s = hv_tex_pool_small; j = hv_tex_jumbo_pool;
+    freed = hv_tex_pool_big_bytes + hv_tex_pool_small_bytes + hv_tex_jumbo_bytes;
     hv_tex_pool_big = nil; hv_tex_pool_small = nil; hv_tex_jumbo_pool = nil;
     hv_tex_pool_big_bytes = hv_tex_pool_small_bytes = hv_tex_jumbo_bytes = 0;
     os_unfair_lock_unlock(&hv_tex_pool_lock);
     (void)b; (void)s; (void)j;
+    return freed;
 }
 
 static id<MTLTexture> hv_tex_pool_take_info(NSData *key, uint64_t bytes, uint64_t *age_us_out, BOOL *infl_out) {
@@ -6548,6 +6552,31 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
             r->shot_timer = timer;
         }
 #endif
+        dispatch_source_t mps = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+                                                       DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                                                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        if (mps) {
+            __weak dispatch_source_t wmps = mps;
+            dispatch_source_set_event_handler(mps, ^{
+                dispatch_source_t src = wmps;
+                if (!src) return;
+                unsigned long flags = dispatch_source_get_data(src);
+                BOOL critical = (flags & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0;
+                static _Atomic uint64_t last_warn_ns;
+                uint64_t now = now_ns();
+                if (!critical) {
+                    uint64_t prev = atomic_load_explicit(&last_warn_ns, memory_order_relaxed);
+                    if (prev && now - prev < 5000000000ull) return;
+                    atomic_store_explicit(&last_warn_ns, now, memory_order_relaxed);
+                }
+                uint64_t freed = hv_tex_pool_clear();
+                if (freed)
+                    fprintf(stderr, "hengevm: pvg-metal: memory pressure %s; cleared tex pool (%.1f MB)\n",
+                            critical ? "critical" : "warn", (double)freed / (1024.0 * 1024.0));
+            });
+            dispatch_resume(mps);
+            r->mem_pressure_src = mps;
+        }
         fprintf(stderr, "hengevm: pvg-metal: drawing on %s\n", dev.name.UTF8String);
         if (r->inflight_limit)
             fprintf(stderr, "hengevm: pvg-metal: at most %d guest command buffers in flight (HV_PVG_MAX_INFLIGHT)\n", r->inflight_limit);
@@ -6564,6 +6593,7 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
         HvReplay *r = CFBridgingRelease(m);
         atomic_store(&r->stopping, 1);
         if (r->watchdog_timer) { dispatch_source_cancel(r->watchdog_timer); r->watchdog_timer = nil; }
+        if (r->mem_pressure_src) { dispatch_source_cancel(r->mem_pressure_src); r->mem_pressure_src = nil; }
         if (r->shot_timer) { dispatch_source_cancel(r->shot_timer); r->shot_timer = nil; }
         if (cp.timer) { dispatch_source_cancel(cp.timer); cp.timer = nil; }
         if (r->keep_timer) { dispatch_source_cancel(r->keep_timer); r->keep_timer = nil; }
