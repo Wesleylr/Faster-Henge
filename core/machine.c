@@ -318,12 +318,10 @@ static int init_rest(HvMachine *m) {
     m->slot_site.entries = calloc(m->max_slots, metadata_entry);
     m->slot_stub.entries = calloc(m->max_slots, metadata_entry);
     m->slot_cond.entries = calloc(m->max_slots, metadata_entry);
-    m->slot_xa = calloc(m->max_slots, sizeof *m->slot_xa);
-    m->slot_xpa = calloc(m->max_slots, sizeof *m->slot_xpa);
-    m->slot_xnext = calloc(m->max_slots, sizeof *m->slot_xnext);
+    m->slot_xbit = calloc(((size_t)m->max_slots + 63u) / 64u, sizeof *m->slot_xbit);
     m->cold_va_nchunks = (uint32_t)((m->jit.capacity + HV_JIT_CHUNK_WORDS - 1) / HV_JIT_CHUNK_WORDS);
     m->cold_va = calloc(m->cold_va_nchunks ? m->cold_va_nchunks : 1, sizeof *m->cold_va);
-    if (!m->slots || !m->slot_info || !m->slot_site.entries || !m->slot_stub.entries || !m->slot_cond.entries || !m->slot_xa || !m->slot_xpa || !m->slot_xnext || !m->cold_va) return -1;
+    if (!m->slots || !m->slot_info || !m->slot_site.entries || !m->slot_stub.entries || !m->slot_cond.entries || !m->slot_xbit || !m->cold_va) return -1;
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
         HvPerCpu *p = &m->percpu[i];
         p->ijc = calloc(HV_IJC_TABLES * HV_IJC_TABLE_BYTES / 8, 8);
@@ -708,9 +706,9 @@ void hv_machine_free(HvMachine *m) {
     free(m->slot_site.entries);
     free(m->slot_stub.entries);
     free(m->slot_cond.entries);
-    free(m->slot_xa);
-    free(m->slot_xpa);
-    free(m->slot_xnext);
+    free(m->slot_xbit);
+    free(m->xslot_hash);
+    for (uint32_t c = 0; c < HV_XSLOT_MAX_CHUNKS; c++) free(m->xslot_chunks[c]);
     if (m->cold_va) {
         for (uint32_t i = 0; i < m->cold_va_nchunks; i++)
             for (uint32_t s = 0; s < HV_COLD_VA_SLABS; s++) free(m->cold_va[i].slabs[s]);
@@ -772,6 +770,71 @@ uint32_t *hv_smc_counts;
 uint64_t *hv_smc_last;
 uint64_t hv_smc_pages, hv_smc_cpu, hv_smc_dma;
 
+static int xslot_hash_grow_locked(HvMachine *m, uint32_t new_cap) {
+    uint32_t *nh = calloc(new_cap, sizeof *nh);
+    if (!nh) return -1;
+    uint32_t mask = new_cap - 1u;
+    for (uint32_t xid = 0; xid < m->nxslots; xid++) {
+        HvXSlot *xs = hv_xslot_at(m, xid);
+        uint32_t h = (xs->slot * 2654435761u) & mask;
+        xs->hnext = nh[h];
+        nh[h] = xid + 1u;
+    }
+    free(m->xslot_hash);
+    m->xslot_hash = nh;
+    m->xslot_hash_cap = new_cap;
+    return 0;
+}
+
+int hv_xslot_set_xa(HvMachine *m, uint32_t slot, uint64_t xa) {
+    if (!xa) return 0;
+    if (slot >= m->max_slots) return -1;
+    pthread_mutex_lock(&m->tr_mu);
+    HvXSlot *xs = hv_xslot_find_locked(m, slot, NULL);
+    if (xs) {
+        xs->xa = xa;
+        xs->xpa = 0;
+        pthread_mutex_unlock(&m->tr_mu);
+        return 0;
+    }
+    if (!m->xslot_hash) {
+        if (xslot_hash_grow_locked(m, 1u << 18) != 0) {
+            pthread_mutex_unlock(&m->tr_mu);
+            return -1;
+        }
+    } else if (m->nxslots >= m->xslot_hash_cap && m->xslot_hash_cap < (1u << 22)) {
+        if (xslot_hash_grow_locked(m, m->xslot_hash_cap * 2u) != 0) {
+            pthread_mutex_unlock(&m->tr_mu);
+            return -1;
+        }
+    }
+    uint32_t xid = m->nxslots;
+    uint32_t ci = xid >> HV_XSLOT_CHUNK_SHIFT;
+    if (ci >= HV_XSLOT_MAX_CHUNKS) {
+        pthread_mutex_unlock(&m->tr_mu);
+        return -1;
+    }
+    if (!m->xslot_chunks[ci]) {
+        m->xslot_chunks[ci] = calloc(HV_XSLOT_CHUNK, sizeof(HvXSlot));
+        if (!m->xslot_chunks[ci]) {
+            pthread_mutex_unlock(&m->tr_mu);
+            return -1;
+        }
+    }
+    xs = hv_xslot_at(m, xid);
+    uint32_t h = (slot * 2654435761u) & (m->xslot_hash_cap - 1u);
+    xs->xa = xa;
+    xs->xpa = 0;
+    xs->slot = slot;
+    xs->xnext = 0;
+    xs->hnext = m->xslot_hash[h];
+    m->xslot_hash[h] = xid + 1u;
+    m->nxslots = xid + 1u;
+    __atomic_fetch_or(&m->slot_xbit[slot >> 6], 1ull << (slot & 63u), __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&m->tr_mu);
+    return 0;
+}
+
 void hv_invalidate_code(HvMachine *m, uint64_t pa) {
     HvRam *r = hv_ram_lookup(m, pa);
     if (!r) return;
@@ -800,10 +863,11 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
     uint32_t *flush_sites[64];
     size_t nflush = 0;
     for (uint32_t k = r->xhead[pg]; k;) {
-        uint32_t idx = k - 1;
-        k = m->slot_xnext[idx];
-        m->slot_xnext[idx] = 0;
-        m->slot_xpa[idx] = 0;
+        HvXSlot *xs = hv_xslot_at(m, k - 1u);
+        uint32_t idx = xs->slot;
+        k = xs->xnext;
+        xs->xnext = 0;
+        xs->xpa = 0;
         __atomic_store_n(&m->slots[idx], 0, __ATOMIC_RELEASE);
         uint32_t *site = hv_jit_metadata_get(m, &m->slot_site, idx);
         if (site) {

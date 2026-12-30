@@ -39,7 +39,7 @@ typedef struct HvRam {
        just those cached targets (hv_invalidate_code) without nuking both halves on JSC dual-mapped/recycled pages. */
     uint64_t *ijc_va;
     uint64_t *ijc_va2;
-    /* Per page: the exits from other pages chained into it (a slot + 1, 0 none), listed through HvMachine.slot_xnext,
+    /* Per page: the exits from other pages chained into it (an xslot id + 1, 0 none), listed through HvXSlot.xnext,
        so its code changing unchains just those (it scanned every such exit, under the translation lock: 2.3% of the
        phone's busy time at a login, and the other CPUs waited for the lock). */
     uint32_t *xhead;
@@ -58,16 +58,16 @@ typedef struct HvMmio {
 
 typedef struct HvBlock {
     uint64_t va, pa;
-    uint16_t flags;      /* HV_BLOCK_* state the translation depends on */
-    uint16_t maker;      /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
+    struct HvBlock *next;
     uint32_t gen;        /* page_gen of its page when translated */
     uint32_t ninsns;
     uint32_t jit_gen;    /* full flushes when it was made */
-    struct HvRam *ram;   /* where its page lives, for a quick staleness check */
-    uint64_t pg;
-    uint32_t *code;
-    struct HvBlock *next;
+    uint32_t pg;         /* page index within HvRam (up to 64 TB at 16 KB pages) */
+    uint32_t code_off;   /* word offset from m->jit.base (up to 16 GB JIT) */
+    uint16_t flags;      /* HV_BLOCK_* state the translation depends on */
+    uint16_t maker;      /* low 8 bits: CPU index + 1 (0: tests); high 8 bits: HvRam index */
 } HvBlock;
+_Static_assert(sizeof(HvBlock) == 48, "HvBlock size");
 
 #define HV_BLOCK_EL1   1u        /* translated for EL1 (selects tlb[1]) */
 #define HV_BLOCK_FPOFF 2u        /* CPACR_EL1.FPEN traps FP/SIMD at this EL */
@@ -78,8 +78,9 @@ typedef struct HvBlock {
 _Static_assert((HV_BLOCK_EL1 | HV_BLOCK_FPOFF | HV_BLOCK_SPX | HV_BLOCK_PAN | HV_BLOCK_NOGROUP) <= UINT16_MAX, "HvBlock.flags width");
 
 #define HV_MAX_RAM 8
+_Static_assert(HV_MAX_RAM <= 255, "HvBlock ram index width");
 #define HV_MAX_MMIO 48
-#define HV_BLOCK_HASH (1 << 23) /* 8M buckets (64 MB): keeps load factor < 0.7 at 5M+ blocks */
+#define HV_BLOCK_HASH (1 << 22) /* 4M buckets (32 MB): keeps load factor ~0.6 at 2.5M blocks (512 MB JIT) */
 #define HV_JC_BITS 16
 #define HV_MAX_BLOCKS (3 << 20) /* a macOS boot runs well over a million distinct blocks; a full flush retranslates them all */
 #define HV_PROF_RING (1 << 16)
@@ -168,14 +169,15 @@ typedef struct HvStats {
     uint64_t hle_rt_installed[5]; /* translator-native ObjC/Swift fast paths installed */
     uint64_t hle_rt_mem_installed[5]; /* translator-native mem/string inline fast paths installed */
     uint64_t rt_bail_why[5][8];   /* HV_HLE_RT_STATS: per-reason bail counts for msgSend/objc_rr/swift_rr */
-    struct { uint64_t isa, aux, obj, lr; } rt_bail_samp[4][16]; /* HV_HLE_RT_STATS: sampled retain/release raw_isa & no_drr */
+    struct { uint64_t isa, aux, obj, lr; } rt_bail_samp[4][16]; /* sampled retain/release raw_isa (and no_drr with HV_HLE_RT_STATS) */
     uint64_t rt_noop_cls[2][8]; /* learned dyld shared-cache raw_isa classes whose retain(0)/release(1) IMP is bare RET */
+    uint64_t rt_noop_last_t, rt_noop_verify_t; /* mach_absolute_time throttles for stats-independent learning/re-verification */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
     uint64_t wfi, wfi_ticks;  /* WFI exits, host ticks spent asleep */
 } HvStats;
 
 #define HV_MAX_CPUS 8
-_Static_assert(HV_MAX_CPUS <= UINT16_MAX, "HvBlock.maker width");
+_Static_assert(HV_MAX_CPUS <= 255, "HvBlock.maker width");
 #define HV_WHINT_MANY (1ull << 63) /* whint: more than three; else up to three TLB codes + 1, 16 bits each */
 
 /* What each CPU has to itself and keeps across hv_cpu_reset (tests copy HvCpu
@@ -356,6 +358,20 @@ static inline HvExitInfo hv_exit_pack(uint32_t flags, uint64_t target) {
     return (HvExitInfo){((uint64_t)(flags & 0xffu) << 56) | (target & ((1ull << 56) - 1))};
 }
 
+#define HV_XSLOT_CHUNK_SHIFT 14u
+#define HV_XSLOT_CHUNK       (1u << HV_XSLOT_CHUNK_SHIFT) /* 16384 entries (512 KB) */
+#define HV_XSLOT_MAX_CHUNKS  512u                          /* up to 8M cross-page exits */
+
+typedef struct HvXSlot {
+    uint64_t xa;     /* host addend check the target page's TLB entry must hold */
+    uint64_t xpa;    /* target page_pa | 1 while chained, else 0 */
+    uint32_t slot;   /* slot index in m->slots */
+    uint32_t xnext;  /* next xslot id + 1 on target page's HvRam.xhead[pg] list */
+    uint32_t hnext;  /* next xslot id + 1 in m->xslot_hash bucket */
+    uint32_t _pad;
+} HvXSlot;
+_Static_assert(sizeof(HvXSlot) == 32, "HvXSlot size");
+
 typedef struct HvMachine {
     int locks_initialized;
     HvRam ram[HV_MAX_RAM];
@@ -420,13 +436,14 @@ typedef struct HvMachine {
     HvJitMetadata slot_stub; /* what that B goes to while it isn't chained */
     HvJitMetadata slot_cond; /* a conditional branch in a block's hot part that chaining may send straight to the target too */
     int compact_jit_metadata; /* fixed for this machine; entries hold word offset + 1 instead of pointers */
-    /* Exits to another page (see put_branch_exit): the host addend the target
-       page's TLB entry must hold for the exit to go straight to the chained
-       block (0: a same-page exit), and once chained, the target's physical page
-       (| 1) so that invalidating its code can unchain it. Each such page's chained exits are a list from its
-       HvRam.xhead through slot_xnext (slot + 1, 0 at the end); a slot is on one at a time, until the page's code changes. */
-    uint64_t *slot_xa, *slot_xpa;
-    uint32_t *slot_xnext, nxchained;
+    /* Exits to another page (see put_branch_exit): sparse side table allocated
+       only when xa != 0, indexed via slot_xbit (1 bit/slot, lock-free fast check)
+       and xslot_hash/xslot_chunks (under tr_mu). Each target page's chained
+       cross-page exits form a list from HvRam.xhead through HvXSlot.xnext (xid + 1). */
+    uint64_t *slot_xbit;
+    HvXSlot *xslot_chunks[HV_XSLOT_MAX_CHUNKS];
+    uint32_t *xslot_hash;
+    uint32_t xslot_hash_cap, nxslots, nxchained;
     uint32_t nslots;
     HvColdVaChunk *cold_va;   /* per-chunk block VA side table for 4-word compact OOL_SLOW fallback */
     uint32_t cold_va_nchunks;
@@ -531,9 +548,56 @@ static inline int hv_jit_metadata_set(const HvMachine *m, HvJitMetadata *table, 
     return 0;
 }
 
+static inline uint16_t hv_block_maker_pack(uint32_t maker, const HvMachine *m, const HvRam *r) {
+    uint32_t idx = r ? (uint32_t)(r - m->ram) : 0;
+    return (uint16_t)((maker & 0xffu) | (idx << 8));
+}
+
+static inline uint32_t hv_block_maker(const HvBlock *b) {
+    return b->maker & 0xffu;
+}
+
+static inline HvRam *hv_block_ram(HvMachine *m, const HvBlock *b) {
+    return &m->ram[b->maker >> 8];
+}
+
+static inline uint32_t *hv_block_code(const HvMachine *m, const HvBlock *b) {
+    return m->jit.base + b->code_off;
+}
+
+static inline void hv_block_set_code(HvBlock *b, const HvMachine *m, const uint32_t *code) {
+    b->code_off = (uint32_t)(code - m->jit.base);
+}
+
+static inline int hv_slot_is_xpage(const HvMachine *m, uint32_t slot) {
+    if (!m->slot_xbit) return 0;
+    return (int)((__atomic_load_n(&m->slot_xbit[slot >> 6], __ATOMIC_ACQUIRE) >> (slot & 63u)) & 1u);
+}
+
+static inline HvXSlot *hv_xslot_at(HvMachine *m, uint32_t xid) {
+    return &m->xslot_chunks[xid >> HV_XSLOT_CHUNK_SHIFT][xid & (HV_XSLOT_CHUNK - 1u)];
+}
+
+static inline HvXSlot *hv_xslot_find_locked(HvMachine *m, uint32_t slot, uint32_t *xid_out) {
+    if (!m->xslot_hash || !m->xslot_hash_cap) return NULL;
+    uint32_t h = (slot * 2654435761u) & (m->xslot_hash_cap - 1u);
+    for (uint32_t k = m->xslot_hash[h]; k;) {
+        uint32_t xid = k - 1u;
+        HvXSlot *xs = hv_xslot_at(m, xid);
+        if (xs->slot == slot) {
+            if (xid_out) *xid_out = xid;
+            return xs;
+        }
+        k = xs->hnext;
+    }
+    return NULL;
+}
+
+int hv_xslot_set_xa(HvMachine *m, uint32_t slot, uint64_t xa);
+
 static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
     uint64_t h = (va >> 2) * 0xbf58476d1ce4e5b9ull ^ (pa >> 2) * 0x9e3779b97f4a7c15ull ^ (uint64_t)flags * 0x94d049bb133111ebull;
-    return (uint32_t)((h ^ (h >> 30)) >> (64 - 23)) & (HV_BLOCK_HASH - 1);
+    return (uint32_t)((h ^ (h >> 30)) >> (64 - 22)) & (HV_BLOCK_HASH - 1);
 }
 
 /* Lock-free: blocks are only added (release store) until a flush, which stops every CPU. */

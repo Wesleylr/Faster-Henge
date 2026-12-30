@@ -57,7 +57,7 @@ static void test_storage(int compact) {
     m.max_slots = 8;
     m.compact_jit_metadata = compact;
     HvJitMetadata *tables[] = {&m.slot_site, &m.slot_stub, &m.slot_cond};
-    CHECK(sizeof(HvBlock) >= 64);
+    CHECK(sizeof(HvBlock) == 48);
     CHECK(sizeof *m.slots == 8);
     CHECK(hv_jit_metadata_entry_bytes(&m) == (compact ? 4 : 8));
     for (size_t t = 0; t < 3; t++) {
@@ -152,8 +152,10 @@ static void test_integration(int compact) {
         }
     }
     uint32_t chained = UINT32_MAX;
-    for (uint32_t i = 0; i < m.nslots; i++)
-        if (m.slot_xpa[i] == ((f.base + PAGE_BYTES) | 1)) { chained = i; break; }
+    for (uint32_t i = 0; i < m.nxslots; i++) {
+        HvXSlot *xs = hv_xslot_at(&m, i);
+        if (xs->xpa == ((f.base + PAGE_BYTES) | 1)) { chained = xs->slot; break; }
+    }
     CHECK(chained != UINT32_MAX);
     mode(!compact);
     CHECK(m.compact_jit_metadata == compact);
@@ -166,7 +168,8 @@ static void test_integration(int compact) {
     if (chained != UINT32_MAX) {
         uint32_t *site = hv_jit_metadata_get(&m, &m.slot_site, chained);
         uint32_t *stub = hv_jit_metadata_get(&m, &m.slot_stub, chained);
-        CHECK(m.slots[chained] == 0 && m.slot_xpa[chained] == 0);
+        HvXSlot *xs = hv_xslot_find_locked(&m, chained, NULL);
+        CHECK(m.slots[chained] == 0 && xs && xs->xpa == 0);
         CHECK(site && stub && *site == branch((uint64_t)(uintptr_t)site, (uint64_t)(uintptr_t)stub));
     }
     CHECK(fixture_run(&f, 2) == 0);
@@ -244,7 +247,7 @@ static void test_reinitialize(int compact) {
                 CHECK((on_worker ? restart_worker_run(&worker) : fixture_run(&f, 1)) == 0);
                 CHECK(m.jit.used > 0 && m.nblocks > 0);
                 for (int i = 0; i < m.nblocks; i++) {
-                    uintptr_t code = (uintptr_t)m.blocks[i].code, base = (uintptr_t)m.jit.base;
+                    uintptr_t code = (uintptr_t)hv_block_code(&m, &m.blocks[i]), base = (uintptr_t)m.jit.base;
                     CHECK(code >= base && code - base < m.jit.used * sizeof(uint32_t));
                 }
                 fixture_destroy(&f);

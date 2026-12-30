@@ -520,8 +520,10 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
         e->overflow = 1;
         return;
     }
-    e->m->slot_xa[slot_index] = xa;
-    e->m->slot_xpa[slot_index] = 0;
+    if (xa && hv_xslot_set_xa(e->m, slot_index, xa) != 0) {
+        e->overflow = 1;
+        return;
+    }
     e->m->slot_info[slot_index] = hv_exit_pack(e->flags & ~(HV_BLOCK_NOGROUP | 0x80000000u), target);
     uint32_t to_exit = ~0u;
     if (check) {
@@ -2145,6 +2147,38 @@ static int emit_inline_hle(Emit *e, uint8_t id, const uint32_t *code, uint32_t a
             uint8_t w = b.why[i];
             uint32_t target = w < 8 && has_why[w] ? stub_at[w] : fail_at;
             patch_branch(&e->w[b.at[i]], (int64_t)target - b.at[i]);
+        }
+    } else if (e->m->hle_rt && (e->inline_slot == 1 || e->inline_slot == 2)) {
+        /* Keep raw_isa no-op class learning active even when HV_HLE_RT_STATS/HV_STATS are off. */
+        int found_raw = 0;
+        for (int i = 0; i < b.n; i++)
+            if (b.why[i] == 1) { found_raw = 1; break; }
+        if (found_raw) {
+            _Static_assert(offsetof(HvStats, rt_bail_why) + sizeof(((HvStats *)0)->rt_bail_why) <= 32760u, "rt_bail_why offset");
+            _Static_assert(offsetof(HvStats, rt_bail_samp) + sizeof(((HvStats *)0)->rt_bail_samp) <= 32760u, "rt_bail_samp offset");
+            uint32_t stub_at = e->n;
+            uint32_t off = (uint32_t)offsetof(HvStats, rt_bail_why) + ((uint32_t)e->inline_slot * 8u + 1u) * 8u;
+            uint32_t samp_idx = (uint32_t)(e->inline_slot - 1) * 2u;
+            uint32_t samp_base = (uint32_t)offsetof(HvStats, rt_bail_samp) + samp_idx * 16u * 32u;
+            put(e, LDR_X(6, 28, HV_CPU_STATS_PTR));
+            put(e, LDR_X(7, 6, off));
+            inl_add_imm(e, 7, 7, 1);
+            put(e, STR_X(7, 6, off));
+            put(e, 0xf2401cffu); /* tst x7, #0xff (sample 1/256) */
+            uint32_t skip_samp = e->n;
+            put(e, 0x54000001u); /* b.ne fail_at */
+            put(e, UBFM_X(7, 7, 8, 11)); /* pos = (cnt >> 8) & 15 */
+            put_add_imm(e, 6, 6, (int64_t)samp_base);
+            put(e, ADD_LSL(6, 6, 7, 5)); /* &rt_bail_samp[samp_idx][pos] (32B stride) */
+            put(e, LDR_X(15, 28, HV_CPU_SPILL(1))); /* raw isa */
+            put(e, STR_X(15, 6, 0));
+            uint32_t fail_at = e->n;
+            patch_branch(&e->w[skip_samp], (int64_t)fail_at - skip_samp);
+            for (int i = 0; i < b.n; i++)
+                patch_branch(&e->w[b.at[i]], (int64_t)(b.why[i] == 1 ? stub_at : fail_at) - b.at[i]);
+        } else {
+            uint32_t fail_at = e->n;
+            inl_patch_bails(e, &b, fail_at);
         }
     } else {
         uint32_t fail_at = e->n;
@@ -4061,7 +4095,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     for (uint32_t k = 0; k < e->nsite && !m->trace; k++) { /* tracing logs every block entry */
         uint32_t slot = e->site[k].slot;
         uint64_t t = e->site[k].target;
-        if (m->slot_xa[slot] || e->site[k].flags != b->flags || t == m->stop_pc || t == m->stop_pc2) continue; /* the dispatcher stops there */
+        if (hv_slot_is_xpage(m, slot) || e->site[k].flags != b->flags || t == m->stop_pc || t == m->stop_pc2) continue; /* the dispatcher stops there */
         const uint32_t *code = NULL;
         if (t == b->va) code = dst;
         else {
@@ -4069,7 +4103,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
             HvBlock *tb = hv_block_find(m, hv_block_hash(t, pa, b->flags), t, pa, b->flags, b->gen);
             /* Safe across CPUs: tb was published with release after its ic ivau + dsb ish, and our
                block will execute hv_jit_finish2 (dsb ish + isb) before running or being published. */
-            if (tb) code = tb->code;
+            if (tb) code = hv_block_code(m, tb);
         }
         if (!code) continue;
         m->slots[slot] = (uint64_t)(uintptr_t)code;
@@ -4088,7 +4122,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         hv_jit_write(&m->jit, cold + e->pool_at, e->pool, e->npool * 8);
     }
     hv_jit_finish2(&m->jit, dst, e->nhot, e->flat ? NULL : cold, e->flat ? 0 : e->ncold); /* one wait for both parts */
-    b->code = dst;
+    hv_block_set_code(b, m, dst);
     for (uint32_t k = 0; k < e->nsite; k++) {
         uint32_t slot = e->site[k].slot;
         if (hv_jit_metadata_set(m, &m->slot_site, slot, (e->site[k].cold ? cold : dst) + e->site[k].at) != 0 ||

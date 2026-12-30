@@ -101,10 +101,10 @@ static uint64_t guest_va_for_pc(HvMachine *m, uintptr_t pc) {
     int lo = 0;
     while (lo < hi) {
         int mid = (lo + hi + 1) / 2;
-        if ((uintptr_t)m->blocks[mid].code <= pc) lo = mid;
+        if ((uintptr_t)hv_block_code(m, &m->blocks[mid]) <= pc) lo = mid;
         else hi = mid - 1;
     }
-    if ((uintptr_t)m->blocks[lo].code > pc) return 0;
+    if ((uintptr_t)hv_block_code(m, &m->blocks[lo]) > pc) return 0;
     return m->blocks[lo].va;
 }
 

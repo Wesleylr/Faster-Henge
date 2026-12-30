@@ -1947,7 +1947,7 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
         }
     }
     ent[0] = tag;
-    ent[1] = (uint64_t)(uintptr_t)b->code;
+    ent[1] = (uint64_t)(uintptr_t)hv_block_code(m, b);
     pcs->ijc_tables_used |= 1u << (b->flags & (HV_IJC_TABLES - 1));
     {   /* the page's hint: which piece has a target now */
         uint64_t key = ((b->va & ~(uint64_t)PAGE_MASK) ^ salt) | 1, bit = 1ull << ((b->va >> 8) & 63);
@@ -1993,8 +1993,9 @@ static int tlb_maps_block(HvCpu *cpu, const HvBlock *b) {
     int table = !(b->flags & HV_BLOCK_EL1) ? 0 : (b->flags & HV_BLOCK_PAN) ? 2 : 1;
     const HvTlbEntry *e = hv_tlb_ent(cpu, (b->va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     uint64_t page_va = b->va & ~(uint64_t)PAGE_MASK, page_pa = b->pa & ~(uint64_t)PAGE_MASK;
+    HvRam *bram = hv_block_ram(cpu->m, b);
     return __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED) == hv_exec_key(page_va, e->addend) &&
-           (uint64_t)e->addend == (uint64_t)(uintptr_t)(b->ram->host + (page_pa - b->ram->pa)) - page_va;
+           (uint64_t)e->addend == (uint64_t)(uintptr_t)(bram->host + (page_pa - bram->pa)) - page_va;
 }
 
 /* The dispatcher caching a block it found for va: only while the TLB still
@@ -2004,8 +2005,8 @@ static int tlb_maps_block(HvCpu *cpu, const HvBlock *b) {
    hv_invalidate_code), then check b is still current. Both read-modify-writes and the load are sequentially
    consistent, against the generation bump and the note's exchange there: either the change sees this note, or this
    sees the new generation and caches nothing. */
-static int ijc_note_page(const HvBlock *b) {
-    HvRam *r = b->ram;
+static int ijc_note_page(HvMachine *m, const HvBlock *b) {
+    HvRam *r = hv_block_ram(m, b);
     if (!r || !r->ijc_va) return 1;
     uint64_t pg = (b->pa - r->pa) >> HV_TLB_PAGE_BITS, v = (b->va & ~(uint64_t)PAGE_MASK) | 2;
     int is_kern = (int)((v >> 55) & 1);
@@ -2075,7 +2076,7 @@ int hv_ijc_fill_checked(HvCpu *cpu, HvBlock *b) {
         hv_ijc_fill(cpu, b);
         return 1;
     }
-    if (!ijc_note_page(b)) return 0;
+    if (!ijc_note_page(cpu->m, b)) return 0;
     uint32_t ik = __atomic_load_n(&p->ijc_seq, __ATOMIC_RELAXED) >> 1;
     __atomic_store_n(&p->ijc_va[ik & (IJC_LOG - 1)], b->va & ~(uint64_t)PAGE_MASK, __ATOMIC_RELEASE);
     __atomic_add_fetch(&p->ijc_seq, 1, __ATOMIC_SEQ_CST);
@@ -2147,7 +2148,7 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
     }
     /* Cached only while the TLB still maps it, inside ijc_seq (see hv_ijc_fill_checked). */
     if (!hv_ijc_fill_checked(cpu, b)) return 0;
-    return b->code;
+    return hv_block_code(m, b);
 }
 
 /* Lock-free, SIMD-free same-page chain resolver called directly from hv_chain_thunk.
@@ -2157,7 +2158,7 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
 void *hv_chain_resolve(HvCpu *cpu, uint32_t idx, uint64_t target) {
     HvMachine *m = cpu->m;
     HvPerCpu *pcs = cpu->pc_state;
-    if (!m || !pcs || !m->chain || m->trace || m->gen_checks || idx >= m->max_slots || m->slot_xa[idx] != 0 ||
+    if (!m || !pcs || !m->chain || m->trace || m->gen_checks || idx >= m->max_slots || hv_slot_is_xpage(m, idx) ||
         target == m->stop_pc || target == m->stop_pc2 || (target & 3) ||
         __atomic_load_n(&m->flush_pending, __ATOMIC_RELAXED) ||
         __atomic_load_n(&m->stw_active, __ATOMIC_RELAXED) ||
@@ -2186,10 +2187,11 @@ void *hv_chain_resolve(HvCpu *cpu, uint32_t idx, uint64_t target) {
         if (!b) return NULL;
         pcs->jc[j].va = target, pcs->jc[j].b = b;
     }
-    __atomic_store_n(&m->slots[idx], (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
+    uint32_t *bcode = hv_block_code(m, b);
+    __atomic_store_n(&m->slots[idx], (uint64_t)(uintptr_t)bcode, __ATOMIC_RELEASE);
     uint32_t *site = hv_jit_metadata_peek(m, &m->slot_site, idx);
     if (site) {
-        int64_t off = b->code - site;
+        int64_t off = bcode - site;
         if (off >= -(1 << 25) && off < (1 << 25)) {
             uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
             if (m->jit.rw_diff) {
@@ -2204,7 +2206,7 @@ void *hv_chain_resolve(HvCpu *cpu, uint32_t idx, uint64_t target) {
     uint32_t *cond = hv_jit_metadata_peek(m, &m->slot_cond, idx);
     if (cond) {
         uint32_t op = *cond;
-        int64_t off = b->code - cond;
+        int64_t off = bcode - cond;
         int ok = 0;
         if ((op & 0x7c000000u) == 0x14000000u) {
             if (off >= -(1 << 25) && off < (1 << 25)) op = (op & 0xfc000000u) | (uint32_t)(off & 0x3ffffff), ok = 1;
@@ -2222,7 +2224,7 @@ void *hv_chain_resolve(HvCpu *cpu, uint32_t idx, uint64_t target) {
         }
     }
     m->stats.chained++;
-    return b->code;
+    return bcode;
 }
 
 /* No-SIMD fast path for EL1 MSR CNTV_TVAL_EL0 (3K-11K/s): handles the common case

@@ -942,9 +942,10 @@ static void release_jit_metadata(HvMachine *m) {
     free(m->slot_site.entries); m->slot_site.entries = NULL;
     free(m->slot_stub.entries); m->slot_stub.entries = NULL;
     free(m->slot_cond.entries); m->slot_cond.entries = NULL;
-    free(m->slot_xa); m->slot_xa = NULL;
-    free(m->slot_xpa); m->slot_xpa = NULL;
-    free(m->slot_xnext); m->slot_xnext = NULL;
+    free(m->slot_xbit); m->slot_xbit = NULL;
+    free(m->xslot_hash); m->xslot_hash = NULL;
+    for (uint32_t c = 0; c < HV_XSLOT_MAX_CHUNKS; c++) { free(m->xslot_chunks[c]); m->xslot_chunks[c] = NULL; }
+    m->nxslots = 0; m->xslot_hash_cap = 0; m->nxchained = 0;
     if (m->cold_va) {
         for (uint32_t i = 0; i < m->cold_va_nchunks; i++)
             for (uint32_t s = 0; s < HV_COLD_VA_SLABS; s++) free(m->cold_va[i].slabs[s]);

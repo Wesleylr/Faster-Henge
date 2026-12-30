@@ -254,7 +254,7 @@ int main(void) {
         uint64_t *ents[3];
         static HvBlock fake[3];
         for (int i = 0; i < 3; i++) {
-            fake[i] = (HvBlock){.va = vas[i], .flags = 0, .code = (uint32_t *)(uintptr_t)0x1234};
+            fake[i] = (HvBlock){.va = vas[i], .flags = 0, .code_off = 0x1234};
             hv_ijc_fill(&cpu, &fake[i]);
             ents[i] = m.percpu[0].ijc + (size_t)hv_ijc_index(vas[i] ^ salt) * 2;
         }
@@ -296,7 +296,7 @@ int main(void) {
         uint64_t *ents[2];
         static HvBlock fake[2];
         for (int i = 0; i < 2; i++) {
-            fake[i] = (HvBlock){.va = vas[i], .flags = 0, .code = (uint32_t *)(uintptr_t)0x1234};
+            fake[i] = (HvBlock){.va = vas[i], .flags = 0, .code_off = 0x1234};
             hv_ijc_fill(&cpu, &fake[i]);
             ents[i] = m.percpu[0].ijc + (size_t)hv_ijc_index(vas[i] ^ salt) * 2;
         }
@@ -327,7 +327,7 @@ int main(void) {
             uint64_t salt = cpu.ijc_salt[0];
             uint64_t *ents[2];
             for (int i = 0; i < 2; i++) {
-                fb[i] = (HvBlock){.va = (i ? Q + 0x20 : P + 0x10), .flags = 0, .code = (uint32_t *)(uintptr_t)0x1234};
+                fb[i] = (HvBlock){.va = (i ? Q + 0x20 : P + 0x10), .flags = 0, .code_off = 0x1234};
                 hv_ijc_fill(&cpu, &fb[i]);
                 ents[i] = m.percpu[0].ijc + (size_t)hv_ijc_index(fb[i].va ^ salt) * 2;
             }
@@ -362,21 +362,35 @@ int main(void) {
                 printf("  FAIL cannot clear the chain site\n");
                 failures++;
             }
-            m.slot_xpa[idx] = (r->pa + ((uint64_t)pg << 14)) | 1;
-            m.slot_xnext[idx] = r->xhead[pg];
-            r->xhead[pg] = idx + 1;
+            if (hv_xslot_set_xa(&m, idx, 1) != 0) {
+                printf("  FAIL cannot allocate xslot\n");
+                failures++;
+            }
+            uint32_t xid = 0;
+            HvXSlot *xs = hv_xslot_find_locked(&m, idx, &xid);
+            if (!xs) {
+                printf("  FAIL missing xslot\n");
+                failures++;
+                continue;
+            }
+            xs->xpa = (r->pa + ((uint64_t)pg << 14)) | 1;
+            xs->xnext = r->xhead[pg];
+            r->xhead[pg] = xid + 1;
             m.nxchained++;
         }
         r->code_pages[10] = 1;
         hv_invalidate_code(&m, r->pa + (10ull << 14) + 0x40);
         for (uint32_t i = 0; i < 4; i++) {
-            int gone = m.slots[base + i] == 0 && m.slot_xpa[base + i] == 0;
+            HvXSlot *xs = hv_xslot_find_locked(&m, base + i, NULL);
+            int gone = m.slots[base + i] == 0 && xs && xs->xpa == 0;
             checks++;
             if (gone != (pages[i] == 10)) printf("  FAIL code change %s an exit chained into page %u\n", gone ? "unchained" : "kept", pages[i]), failures++;
         }
         checks += 3;
         if (r->xhead[10]) printf("  FAIL the changed page's list is not empty\n"), failures++;
-        if (r->xhead[11] != base + 2) printf("  FAIL the other page's list changed\n"), failures++;
+        uint32_t want_xid = 0;
+        if (!hv_xslot_find_locked(&m, base + 1, &want_xid) || r->xhead[11] != want_xid + 1)
+            printf("  FAIL the other page's list changed\n"), failures++;
         if (m.nxchained != n0 + 1) printf("  FAIL chained count %u, want %u\n", m.nxchained, n0 + 1), failures++;
         r->code_pages[11] = 1;
         hv_invalidate_code(&m, r->pa + (11ull << 14));
@@ -663,7 +677,7 @@ int main(void) {
         blk.va = shared;
         blk.pa = leaf;
         blk.flags = 0;
-        blk.code = (void *)(uintptr_t)0xdeadbeef0000ull;
+        blk.code_off = 0x12345u;
         hv_ijc_fill(&c5, &blk);
 
         c5.ttbr0_el1 = B;
@@ -678,7 +692,7 @@ int main(void) {
         uint64_t tag = shared ^ c5.ijc_shared_salt;
         uint64_t *ent = tab0 + (size_t)hv_ijc_index(tag) * 2;
         checks++;
-        if (ent[0] != tag || ent[1] != (uint64_t)(uintptr_t)blk.code)
+        if (ent[0] != tag || ent[1] != (uint64_t)(uintptr_t)hv_block_code(&m, &blk))
             printf("  FAIL shared ijc survived ASID drop\n"), failures++;
 
         /* C has a different L2 table in shared region: must not share A/B's salt (gets its own group or private salt). */
@@ -743,7 +757,7 @@ int main(void) {
         uint64_t tag_up = upper ^ c5.ijc_shared_salt;
         uint64_t *ent_up = tab0 + (size_t)hv_ijc_index(tag_up) * 2;
         checks++;
-        if (ent_up[0] != tag_up || ent_up[1] != (uint64_t)(uintptr_t)blk.code)
+        if (ent_up[0] != tag_up || ent_up[1] != (uint64_t)(uintptr_t)hv_block_code(&m, &blk))
             printf("  FAIL shared ijc upper 2 GB fill\n"), failures++;
         hv_ijc_drop_va(&c5, upper, -1);
         checks++;
@@ -823,11 +837,11 @@ int main(void) {
         /* Cache 2 user VAs on the same physical page + 1 unrelated user VA + 1 kernel VA. */
         ram->code_pages[code_pg] = 1;
         uint32_t gen = ram->page_gen[code_pg];
-        HvBlock bu1 = {.va = u1, .pa = code_pa, .flags = 0, .gen = gen, .ram = ram, .pg = code_pg, .code = (void *)(uintptr_t)0x11110000ull};
-        HvBlock bu2 = {.va = u2, .pa = code_pa, .flags = 0, .gen = gen, .ram = ram, .pg = code_pg, .code = (void *)(uintptr_t)0x22220000ull};
-        HvBlock bu3 = {.va = u3, .pa = code_pa, .flags = 0, .gen = gen, .ram = ram, .pg = code_pg, .code = (void *)(uintptr_t)0x33330000ull};
-        HvBlock buo = {.va = uother, .pa = code_pa - 0x4000, .flags = 0, .gen = ram->page_gen[code_pg - 1], .ram = ram, .pg = code_pg - 1, .code = (void *)(uintptr_t)0x44440000ull};
-        HvBlock bk1 = {.va = k1, .pa = code_pa - 0x4000, .flags = HV_BLOCK_EL1, .gen = ram->page_gen[code_pg - 1], .ram = ram, .pg = code_pg - 1, .code = (void *)(uintptr_t)0x55550000ull};
+        HvBlock bu1 = {.va = u1, .pa = code_pa, .flags = 0, .gen = gen, .pg = (uint32_t)code_pg, .maker = hv_block_maker_pack(0, &m, ram), .code_off = 0x1111u};
+        HvBlock bu2 = {.va = u2, .pa = code_pa, .flags = 0, .gen = gen, .pg = (uint32_t)code_pg, .maker = hv_block_maker_pack(0, &m, ram), .code_off = 0x2222u};
+        HvBlock bu3 = {.va = u3, .pa = code_pa, .flags = 0, .gen = gen, .pg = (uint32_t)code_pg, .maker = hv_block_maker_pack(0, &m, ram), .code_off = 0x3333u};
+        HvBlock buo = {.va = uother, .pa = code_pa - 0x4000, .flags = 0, .gen = ram->page_gen[code_pg - 1], .pg = (uint32_t)(code_pg - 1), .maker = hv_block_maker_pack(0, &m, ram), .code_off = 0x4444u};
+        HvBlock bk1 = {.va = k1, .pa = code_pa - 0x4000, .flags = HV_BLOCK_EL1, .gen = ram->page_gen[code_pg - 1], .pg = (uint32_t)(code_pg - 1), .maker = hv_block_maker_pack(0, &m, ram), .code_off = 0x5555u};
 
         uint64_t usalt0 = c6.ijc_salt[0], ksalt0 = c6.ijc_salt[1];
         checks++;

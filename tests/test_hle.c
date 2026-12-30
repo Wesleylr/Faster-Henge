@@ -1920,6 +1920,165 @@ static void test_jit_runtime_inline(void) {
     hv_machine_free(&m);
 }
 
+static void test_rt_noop_learn_without_stats(void) {
+    printf("rt_noop_cls learning without HV_STATS/HV_HLE_RT_STATS...\n");
+    static HvMachine m;
+    static HvCpu cpu;
+    hv_hle_init();
+    hv_knob[HV_K_HLE] = 1;
+
+    hv_machine_init(&m, 4 << 20);
+    m.chain = 1;
+    m.stats_interval = 0;
+    m.hle_rt = 1;
+    m.hle_rt_stats = 0;
+    m.stop_pc = STOP_VA;
+
+    const uint64_t sh_pa = 0x83000000ull;
+    const uint64_t sh_va = 0x180000000ull; /* in dyld shared cache range [0x180000000, 0x300000000) */
+    pt_mem = aligned_alloc(PAGE_SIZE, PT_SIZE);
+    code_mem = aligned_alloc(PAGE_SIZE, PAGE_SIZE);
+    data_mem = aligned_alloc(PAGE_SIZE, DATA_SIZE);
+    uint8_t *sh_mem = aligned_alloc(PAGE_SIZE, PAGE_SIZE);
+    memset(pt_mem, 0, PT_SIZE);
+    memset(code_mem, 0, PAGE_SIZE);
+    memset(data_mem, 0, DATA_SIZE);
+    memset(sh_mem, 0, PAGE_SIZE);
+    pt_next = 0;
+    hv_machine_add_ram(&m, PT_PA, PT_SIZE, pt_mem, 0);
+    hv_machine_add_ram(&m, CODE_PA, PAGE_SIZE, code_mem, 1);
+    hv_machine_add_ram(&m, DATA_PA, DATA_SIZE, data_mem, 0);
+    hv_machine_add_ram(&m, sh_pa, PAGE_SIZE, sh_mem, 0);
+
+    enum { RETAIN_OFF = 0x100, RELEASE_OFF = 0x200 };
+    uint32_t *retain_fn = (uint32_t *)(code_mem + RETAIN_OFF);
+    uint32_t *release_fn = (uint32_t *)(code_mem + RELEASE_OFF);
+    make_inline_fn(retain_fn, 0, CODE_VA + RETAIN_OFF, CODE_VA + 0x4000, 0x401);
+    make_inline_fn(release_fn, 0, CODE_VA + RELEASE_OFF, CODE_VA + 0x4000, 0x402);
+
+    HvHleSig sigs[2];
+    CHECK(hv_hle_compute_sig_ex(HV_HLE_OBJC_RETAIN, 0, HV_HLE_SIG_PREFIX, retain_fn, 16, 0, 0, 0, &sigs[0]) == HV_HLE_OK, "noop retain sig");
+    CHECK(hv_hle_compute_sig_ex(HV_HLE_OBJC_RELEASE, 0, HV_HLE_SIG_PREFIX, release_fn, 16, 0, 0, 0, &sigs[1]) == HV_HLE_OK, "noop release sig");
+    hv_hle_set_table(sigs, 2);
+
+    uint64_t r0 = alloc_table();
+    map_16k(r0, CODE_VA, CODE_PA, (3ull << 6));
+    for (uint32_t i = 0; i < DATA_PAGES; i++)
+        map_16k(r0, DATA_VA + i * PAGE_SIZE, DATA_PA + i * PAGE_SIZE, (1ull << 6) | (1ull << 54));
+    map_16k(r0, sh_va, sh_pa, (3ull << 6)); /* RO user page */
+
+    hv_cpu_reset(&cpu, &m);
+    cpu.ttbr0_el1 = r0;
+    cpu.mair_el1 = 0x00ff;
+    cpu.tcr_el1 = (16ull << 0) | (2ull << 14) | (16ull << 16) | (1ull << 30);
+    cpu.sctlr_el1 |= 1u;
+    cpu.cpacr_el1 = 3u << 20;
+    cpu.el = 0;
+    cpu.spsel = 0;
+    cpu.sp = DATA_VA + 0x3800;
+    prewarm_tlb(&cpu, DATA_VA, DATA_SIZE, 1);
+    prewarm_tlb(&cpu, DATA_VA, DATA_SIZE, 0);
+    prewarm_tlb(&cpu, sh_va, PAGE_SIZE, 0);
+
+    uint64_t noop_cls_va = sh_va + 0x000, non_noop_cls_va = sh_va + 0x100;
+    uint64_t noop_bkt_va = sh_va + 0x400, non_noop_bkt_va = sh_va + 0x500;
+    uint64_t sel_ret_va = sh_va + 0x600, sel_rel_va = sh_va + 0x610;
+    uint64_t ret_imp_va = sh_va + 0x800, mov_imp_va = sh_va + 0x804;
+    memcpy(sh_mem + 0x600, "retain", 7);
+    memcpy(sh_mem + 0x610, "release", 8);
+    *(uint32_t *)(sh_mem + 0x800) = 0xd65f03c0u; /* ret */
+    *(uint32_t *)(sh_mem + 0x804) = 0xaa0003e0u; /* mov x0, x0 */
+    uint64_t *nc = (uint64_t *)(sh_mem + 0x000);
+    uint64_t *bc = (uint64_t *)(sh_mem + 0x100);
+    nc[2] = noop_bkt_va | (1ull << 48);
+    bc[2] = non_noop_bkt_va | (1ull << 48);
+    uint64_t *nb = (uint64_t *)(sh_mem + 0x400);
+    uint64_t *bb = (uint64_t *)(sh_mem + 0x500);
+    nb[0] = ret_imp_va; nb[1] = sel_ret_va;
+    nb[2] = ret_imp_va; nb[3] = sel_rel_va;
+    bb[0] = mov_imp_va; bb[1] = sel_ret_va;
+    bb[2] = mov_imp_va; bb[3] = sel_rel_va;
+
+    uint64_t obj_va = DATA_VA + 0x2000;
+    uint64_t *obj_isa = (uint64_t *)(data_mem + 0x2000);
+    *obj_isa = noop_cls_va;
+
+    /* Before learning: 256 raw_isa bails populate rt_bail_samp even with stats off. */
+    for (int i = 0; i < 256; i++) {
+        seed_canary_regs(&cpu);
+        run_call(&m, &cpu, CODE_VA + RETAIN_OFF, obj_va, 0, 0);
+        CHECK(cpu.x[9] == 1, "noop retain before learn iter %d did not bail", i);
+        seed_canary_regs(&cpu);
+        run_call(&m, &cpu, CODE_VA + RELEASE_OFF, obj_va, 0, 0);
+        CHECK(cpu.x[9] == 1, "noop release before learn iter %d did not bail", i);
+    }
+    *obj_isa = non_noop_cls_va;
+    for (int i = 0; i < 256; i++) {
+        seed_canary_regs(&cpu);
+        run_call(&m, &cpu, CODE_VA + RETAIN_OFF, obj_va, 0, 0);
+        seed_canary_regs(&cpu);
+        run_call(&m, &cpu, CODE_VA + RELEASE_OFF, obj_va, 0, 0);
+    }
+    CHECK(m.stats.rt_bail_samp[0][1].isa == noop_cls_va && m.stats.rt_bail_samp[2][1].isa == noop_cls_va,
+          "raw_isa sample not recorded with stats off: ret=%#llx rel=%#llx",
+          (unsigned long long)m.stats.rt_bail_samp[0][1].isa,
+          (unsigned long long)m.stats.rt_bail_samp[2][1].isa);
+    CHECK(cpu.rt_hits[1] == 0 && cpu.rt_bails[1] == 0 && m.stats.rt_bail_why[1][0] == 0,
+          "stats counters should stay off when HV_HLE_RT_STATS=0");
+
+    /* Trigger periodic rt_noop_maintain on cpu 0 by rolling m.stats.blocks to 0x10000. */
+    *obj_isa = noop_cls_va;
+    m.stats.blocks = 0xffff;
+    seed_canary_regs(&cpu);
+    run_call(&m, &cpu, CODE_VA + RETAIN_OFF, obj_va, 0, 0);
+    CHECK(m.stats.rt_noop_cls[0][0] == noop_cls_va && m.stats.rt_noop_cls[0][1] == 0,
+          "retain noop class not learned: %#llx %#llx",
+          (unsigned long long)m.stats.rt_noop_cls[0][0], (unsigned long long)m.stats.rt_noop_cls[0][1]);
+    CHECK(m.stats.rt_noop_cls[1][0] == noop_cls_va && m.stats.rt_noop_cls[1][1] == 0,
+          "release noop class not learned: %#llx %#llx",
+          (unsigned long long)m.stats.rt_noop_cls[1][0], (unsigned long long)m.stats.rt_noop_cls[1][1]);
+
+    /* Subsequent calls hit inline fast path for noop class, bail for non-noop class. */
+    seed_canary_regs(&cpu);
+    run_call(&m, &cpu, CODE_VA + RETAIN_OFF, obj_va, 0, 0);
+    CHECK(cpu.x[9] == 0 && cpu.x[0] == obj_va, "learned retain noop did not hit inline");
+    seed_canary_regs(&cpu);
+    run_call(&m, &cpu, CODE_VA + RELEASE_OFF, obj_va, 0, 0);
+    CHECK(cpu.x[9] == 0, "learned release noop did not hit inline");
+    *obj_isa = non_noop_cls_va;
+    seed_canary_regs(&cpu);
+    run_call(&m, &cpu, CODE_VA + RETAIN_OFF, obj_va, 0, 0);
+    CHECK(cpu.x[9] == 1, "non-noop retain should still bail");
+    seed_canary_regs(&cpu);
+    run_call(&m, &cpu, CODE_VA + RELEASE_OFF, obj_va, 0, 0);
+    CHECK(cpu.x[9] == 1, "non-noop release should still bail");
+
+    /* Re-verification drops a class whose cached IMP stops being bare RET. */
+    *(uint32_t *)(sh_mem + 0x800) = 0xaa0003e0u;
+    m.stats.rt_noop_last_t = 0;
+    m.stats.rt_noop_verify_t = 0;
+    m.stats.blocks = 0xffff;
+    *obj_isa = noop_cls_va;
+    seed_canary_regs(&cpu);
+    run_call(&m, &cpu, CODE_VA + RETAIN_OFF, obj_va, 0, 0);
+    CHECK(m.stats.rt_noop_cls[0][0] == 0 && m.stats.rt_noop_cls[1][0] == 0,
+          "re-verify failed to drop changed noop class: ret=%#llx rel=%#llx",
+          (unsigned long long)m.stats.rt_noop_cls[0][0], (unsigned long long)m.stats.rt_noop_cls[1][0]);
+    seed_canary_regs(&cpu);
+    run_call(&m, &cpu, CODE_VA + RETAIN_OFF, obj_va, 0, 0);
+    CHECK(cpu.x[9] == 1, "dropped retain class should bail again");
+    seed_canary_regs(&cpu);
+    run_call(&m, &cpu, CODE_VA + RELEASE_OFF, obj_va, 0, 0);
+    CHECK(cpu.x[9] == 1, "dropped release class should bail again");
+
+    hv_hle_init();
+    free(sh_mem);
+    free(pt_mem);
+    free(code_mem);
+    free(data_mem);
+    hv_machine_free(&m);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     hv_hle_init();
@@ -1927,6 +2086,7 @@ int main(void) {
     test_jit_hle_routines();
     test_jit_mem_inline();
     test_jit_runtime_inline();
+    test_rt_noop_learn_without_stats();
     printf("test_hle: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
