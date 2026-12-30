@@ -41,7 +41,13 @@ static uint64_t thread_samples[MAX_THREADS], thread_idle[MAX_THREADS], thread_r4
 
 /* Track TH_STATE_UNINTERRUPTIBLE (r4) PC + caller LR so we can see where vCPUs stall. */
 #define R4_SLOTS 256
-static struct { uintptr_t pc, lr; uint8_t pc_kind, lr_kind; const char *pc_name, *lr_name; uint32_t n; } r4_slots[R4_SLOTS];
+static struct {
+    uintptr_t pc, lr;
+    uint8_t pc_kind, lr_kind;
+    const char *pc_name, *lr_name;
+    uint32_t n, word;
+    uint64_t gva;
+} r4_slots[R4_SLOTS];
 
 static uintptr_t classify_addr(uintptr_t a, uintptr_t lo, uintptr_t hi, uint8_t *kind, const char **name) {
     *name = NULL;
@@ -57,7 +63,9 @@ static uintptr_t classify_addr(uintptr_t a, uintptr_t lo, uintptr_t hi, uint8_t 
     return a;
 }
 
-static void count_r4(uintptr_t pc, uintptr_t lr, uintptr_t lo, uintptr_t hi) {
+static uint64_t guest_va_for_pc(HvMachine *m, uintptr_t pc);
+
+static void count_r4(HvMachine *m, uintptr_t pc, uintptr_t lr, uintptr_t lo, uintptr_t hi) {
     uint8_t pk = 0, lk = 0;
     const char *pn = NULL, *ln = NULL;
     uintptr_t pv = classify_addr(pc, lo, hi, &pk, &pn);
@@ -73,6 +81,8 @@ static void count_r4(uintptr_t pc, uintptr_t lr, uintptr_t lo, uintptr_t hi) {
             r4_slots[h].pc = pv; r4_slots[h].lr = lv;
             r4_slots[h].pc_kind = pk; r4_slots[h].lr_kind = lk;
             r4_slots[h].pc_name = pn; r4_slots[h].lr_name = ln;
+            r4_slots[h].word = (pk == 2 && m) ? *(const volatile uint32_t *)(pc + (uintptr_t)m->jit.rw_diff) : 0;
+            r4_slots[h].gva = (pk == 2 && m) ? guest_va_for_pc(m, pc) : 0;
             r4_slots[h].n = 1;
             return;
         }
@@ -208,8 +218,13 @@ static void dump(void) {
             else if (rsorted[i].lr_kind == 2) snprintf(lbuf, sizeof lbuf, "jit+%#lx", (unsigned long)rsorted[i].lr);
             else if (rsorted[i].lr_kind == 3) snprintf(lbuf, sizeof lbuf, "%s", rsorted[i].lr_name ? rsorted[i].lr_name : "other");
             else snprintf(lbuf, sizeof lbuf, "%#lx", (unsigned long)rsorted[i].lr);
-            fprintf(stderr, "hvprof-r4: %5.2f%% (%u) pc=%s lr=%s\n",
-                    100.0 * rsorted[i].n / (double)r4_total, rsorted[i].n, pbuf, lbuf);
+            if (rsorted[i].pc_kind == 2)
+                fprintf(stderr, "hvprof-r4: %5.2f%% (%u) pc=%s lr=%s w=%08x gva=%#llx\n",
+                        100.0 * rsorted[i].n / (double)r4_total, rsorted[i].n, pbuf, lbuf,
+                        rsorted[i].word, (unsigned long long)rsorted[i].gva);
+            else
+                fprintf(stderr, "hvprof-r4: %5.2f%% (%u) pc=%s lr=%s\n",
+                        100.0 * rsorted[i].n / (double)r4_total, rsorted[i].n, pbuf, lbuf);
         }
     }
     if (guest_on) {
@@ -264,7 +279,7 @@ static void *sampler(void *unused) {
                 arm_thread_state64_t st;
                 mach_msg_type_number_t sn = ARM_THREAD_STATE64_COUNT;
                 if (thread_get_state(threads[i], ARM_THREAD_STATE64, (thread_state_t)&st, &sn) == KERN_SUCCESS)
-                    count_r4((uintptr_t)arm_thread_state64_get_pc(st), (uintptr_t)arm_thread_state64_get_lr(st), lo, hi);
+                    count_r4(m, (uintptr_t)arm_thread_state64_get_pc(st), (uintptr_t)arm_thread_state64_get_lr(st), lo, hi);
                 else
                     r4_fail++;
                 continue;

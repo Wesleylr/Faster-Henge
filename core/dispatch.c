@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <dlfcn.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include "exception.h"
@@ -22,6 +23,72 @@ static uint64_t seen_va[1 << 18], seen_vapa[1 << 18];
 static void reset_retrans(void) { memset(seen_va, 0, sizeof seen_va); memset(seen_vapa, 0, sizeof seen_vapa); }
 
 _Static_assert(HV_EXIT_GROUP_SLOW == 10, "enter.S HV_EXIT_GROUP_SLOW");
+
+static size_t meta_advise_range(void *base, size_t alloc_bytes, size_t lo_bytes, size_t hi_bytes, int advice) {
+    if (!base || !alloc_bytes || lo_bytes >= hi_bytes) return 0;
+    static uintptr_t pg = 0;
+    if (!pg) pg = (uintptr_t)getpagesize();
+    if (hi_bytes > alloc_bytes) hi_bytes = alloc_bytes;
+    uintptr_t addr = (uintptr_t)base;
+    uintptr_t alloc_end = (addr + alloc_bytes) & ~(pg - 1);
+    uintptr_t start, end;
+    if (advice == MADV_FREE_REUSABLE) {
+        start = (addr + lo_bytes + pg - 1) & ~(pg - 1);
+        end = (addr + hi_bytes + pg - 1) & ~(pg - 1);
+    } else {
+        start = (addr + lo_bytes) & ~(pg - 1);
+        uintptr_t alloc_start = (addr + pg - 1) & ~(pg - 1);
+        if (start < alloc_start) start = alloc_start;
+        end = (addr + hi_bytes + pg - 1) & ~(pg - 1);
+    }
+    if (end > alloc_end) end = alloc_end;
+    if (end <= start) return 0;
+    madvise((void *)start, end - start, advice);
+    return end - start;
+}
+
+static size_t meta_advise_slots(HvMachine *m, uint32_t lo_slots, uint32_t hi_slots, int advice) {
+    if (lo_slots >= hi_slots) return 0;
+    size_t max_s = m->max_slots;
+    size_t me = hv_jit_metadata_entry_bytes(m);
+    size_t tot = 0;
+    tot += meta_advise_range(m->slots, max_s * sizeof *m->slots, (size_t)lo_slots * sizeof *m->slots, (size_t)hi_slots * sizeof *m->slots, advice);
+    tot += meta_advise_range(m->slot_info, max_s * sizeof *m->slot_info, (size_t)lo_slots * sizeof *m->slot_info, (size_t)hi_slots * sizeof *m->slot_info, advice);
+    tot += meta_advise_range(m->slot_site.entries, max_s * me, (size_t)lo_slots * me, (size_t)hi_slots * me, advice);
+    tot += meta_advise_range(m->slot_stub.entries, max_s * me, (size_t)lo_slots * me, (size_t)hi_slots * me, advice);
+    tot += meta_advise_range(m->slot_cond.entries, max_s * me, (size_t)lo_slots * me, (size_t)hi_slots * me, advice);
+    tot += meta_advise_range(m->slot_xa, max_s * sizeof *m->slot_xa, (size_t)lo_slots * sizeof *m->slot_xa, (size_t)hi_slots * sizeof *m->slot_xa, advice);
+    tot += meta_advise_range(m->slot_xpa, max_s * sizeof *m->slot_xpa, (size_t)lo_slots * sizeof *m->slot_xpa, (size_t)hi_slots * sizeof *m->slot_xpa, advice);
+    tot += meta_advise_range(m->slot_xnext, max_s * sizeof *m->slot_xnext, (size_t)lo_slots * sizeof *m->slot_xnext, (size_t)hi_slots * sizeof *m->slot_xnext, advice);
+    return tot;
+}
+
+void hv_jit_meta_reuse_blocks(HvMachine *m, uint32_t need) {
+    if (need <= m->blocks_reuse_hi) return;
+    uint32_t hi = (need + 65535u) & ~65535u;
+    if (hi > m->max_blocks) hi = m->max_blocks;
+    meta_advise_range(m->blocks, (size_t)m->max_blocks * sizeof(HvBlock),
+                      (size_t)m->blocks_reuse_hi * sizeof(HvBlock),
+                      (size_t)hi * sizeof(HvBlock), MADV_FREE_REUSE);
+    m->blocks_reuse_hi = hi;
+}
+
+void hv_jit_meta_reuse_slots(HvMachine *m, uint32_t need) {
+    if (__atomic_load_n(&m->slots_reuse_hi, __ATOMIC_ACQUIRE) >= need) return;
+    uint32_t expected = 0;
+    while (!__atomic_compare_exchange_n(&m->slots_reuse_lock, &expected, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        expected = 0;
+        sched_yield();
+    }
+    uint32_t cur = __atomic_load_n(&m->slots_reuse_hi, __ATOMIC_RELAXED);
+    if (need > cur) {
+        uint32_t hi = (need + 65535u) & ~65535u;
+        if (hi > m->max_slots) hi = m->max_slots;
+        meta_advise_slots(m, cur, hi, MADV_FREE_REUSE);
+        __atomic_store_n(&m->slots_reuse_hi, hi, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&m->slots_reuse_lock, 0u, __ATOMIC_RELEASE);
+}
 
 void hv_flush_blocks(HvMachine *m) {
     /* Every other CPU is parked (stop_the_world): the one moment the TLB layout can change. */
@@ -48,9 +115,24 @@ void hv_flush_blocks(HvMachine *m) {
     memset(m->nogroup_va, 0, sizeof m->nogroup_va);
     memset(m->demote_relay_base, 0, sizeof m->demote_relay_base);
     memset(m->demote_relay_used, 0, sizeof m->demote_relay_used);
+    uint32_t prev_blocks = m->nblocks > 0 ? (uint32_t)m->nblocks : 0;
+    uint32_t prev_slots = m->nslots;
     m->nblocks = 0;
     m->nslots = 0;
     m->nxchained = 0;
+    if (prev_blocks || prev_slots) {
+        size_t rec = 0;
+        if (prev_blocks) {
+            rec += meta_advise_range(m->blocks, (size_t)m->max_blocks * sizeof(HvBlock), 0,
+                                     (size_t)prev_blocks * sizeof(HvBlock), MADV_FREE_REUSABLE);
+            m->blocks_reuse_hi = 0;
+        }
+        if (prev_slots) {
+            rec += meta_advise_slots(m, 0, prev_slots, MADV_FREE_REUSABLE);
+            __atomic_store_n(&m->slots_reuse_hi, 0u, __ATOMIC_RELEASE);
+        }
+        m->meta_reclaimed_bytes = rec;
+    }
     if (m->cold_va)
         for (uint32_t i = 0; i < m->cold_va_nchunks; i++) {
             m->cold_va[i].count = 0;
@@ -305,6 +387,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
             m->stats.flush_cause[(uint32_t)m->nblocks >= m->max_blocks ? 1 : 4]++;
             goto flush;
         }
+        hv_jit_meta_reuse_blocks(m, (uint32_t)m->nblocks + 1);
         b = &m->blocks[m->nblocks];
         *b = nb;
         m->stats.translations++;
@@ -854,6 +937,25 @@ static void print_stats(HvCpu *cpu, int force) {
             RATE(flush_ic), RATE(flush_full), m->nblocks, (double)m->jit.used * 4 / (1 << 20), (unsigned long long)s->flush_full, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
             (unsigned long long)cpu->pc);
     {
+        uint32_t nslots_now = __atomic_load_n(&m->nslots, __ATOMIC_RELAXED);
+        size_t slot_eb = sizeof(*m->slots) + sizeof(*m->slot_info) + 3 * hv_jit_metadata_entry_bytes(m) +
+                         sizeof(*m->slot_xa) + sizeof(*m->slot_xpa) + sizeof(*m->slot_xnext);
+        double cold_mb = 0;
+        if (m->cold_va) {
+            size_t slabs = 0;
+            for (uint32_t i = 0; i < m->cold_va_nchunks; i++)
+                for (uint32_t sl = 0; sl < HV_COLD_VA_SLABS; sl++)
+                    if (m->cold_va[i].slabs[sl]) slabs++;
+            cold_mb = (double)slabs * HV_COLD_VA_SLAB * sizeof(uint64_t) / (1 << 20);
+        }
+        fprintf(stderr, "  meta: blocks %d/%u (%.1f MB), slots %u/%u (%.1f MB), cold_va %.1f MB, last_reclaim %.1f MB, jit %.1f/%.1f MB, ijc_tabs c0=%d\n",
+                m->nblocks, m->max_blocks, (double)m->nblocks * sizeof(HvBlock) / (1 << 20),
+                nslots_now, m->max_slots, (double)nslots_now * slot_eb / (1 << 20),
+                cold_mb, (double)m->meta_reclaimed_bytes / (1 << 20),
+                (double)m->jit.used * 4 / (1 << 20), (double)m->jit.capacity * 4 / (1 << 20),
+                __builtin_popcount(m->percpu[0].ijc_tables_used));
+    }
+    {
         double tot = 0;
         for (int k = 0; k < 6; k++) tot += RATE(why[k]);
         /* How much of the interval the CPU thread actually ran: below 100% means the host took it away. */
@@ -1400,6 +1502,7 @@ static void demote_group_block(HvCpu *cpu, uint64_t va, uint32_t flags) {
         pthread_mutex_unlock(&m->tr_mu);
         goto out_unlock_fine;
     }
+    hv_jit_meta_reuse_blocks(m, (uint32_t)m->nblocks + 1);
     HvBlock *new_b = &m->blocks[m->nblocks++];
     *new_b = nb;
     new_b->next = m->hash[h];
@@ -1515,9 +1618,9 @@ static void stop_the_world(HvCpu *cpu) {
         pthread_cond_broadcast(&m->stw_cv);
         pthread_mutex_unlock(&m->stw_mu);
         if (t_stw)
-            hv_stall_log("jit-full-flush %.1f ms (cpu %d, blocks %d, %.0f MB, count %llu, cap=%llu blk=%llu emit=%llu place=%llu ext=%llu emit1=%llu)",
+            hv_stall_log("jit-full-flush %.1f ms (cpu %d, blocks %d, %.0f MB, reclaimed %.1f MB, count %llu, cap=%llu blk=%llu emit=%llu place=%llu ext=%llu emit1=%llu)",
                          hv_ticks_to_ms(mach_absolute_time() - t_stw), (int)cpu->index,
-                         blocks_before, mb_before, (unsigned long long)m->stats.block_flushes,
+                         blocks_before, mb_before, (double)m->meta_reclaimed_bytes / (1 << 20), (unsigned long long)m->stats.block_flushes,
                          (unsigned long long)m->stats.flush_cause[0], (unsigned long long)m->stats.flush_cause[1],
                          (unsigned long long)m->stats.flush_cause[2], (unsigned long long)m->stats.flush_cause[3],
                          (unsigned long long)m->stats.flush_cause[4], (unsigned long long)m->stats.flush_cause[5]);

@@ -353,6 +353,9 @@ typedef struct HvMachine {
     HvBlock *blocks;
     int nblocks;
     uint32_t max_blocks, max_slots; /* sized from the JIT region (machine.c) */
+    uint32_t blocks_reuse_hi, slots_reuse_hi; /* high-water mark returned to MADV_FREE_REUSE after a flush */
+    uint32_t slots_reuse_lock;      /* guards slots_reuse_hi growth without nesting under tr_mu */
+    uint64_t meta_reclaimed_bytes;  /* bytes passed to MADV_FREE_REUSABLE in the last hv_flush_blocks */
     int flush_pending;   /* set by helpers; the dispatcher flushes once the block has left */
 
     void *gic;

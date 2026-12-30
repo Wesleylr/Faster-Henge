@@ -215,11 +215,21 @@ void henge_ios_jit_log_footprint(const char *tag)
     size_t avail = os_proc_available_memory();
 
     HENGE_LOG("footprint[%s]: phys=%.1f MiB  resident=%.1f MiB  "
-             "available-before-jetsam=%.1f MiB",
+             "available-before-jetsam=%.1f MiB  "
+             "(comp=%.1f int=%.1f ext=%.1f reus=%.1f gfx=%.1f/c=%.1f/nf=%.1f decomp=%d swapin=%lld)",
              tag ? tag : "",
              info.phys_footprint / (1024.0 * 1024.0),
              info.resident_size  / (1024.0 * 1024.0),
-             avail / (1024.0 * 1024.0));
+             avail / (1024.0 * 1024.0),
+             info.compressed / (1024.0 * 1024.0),
+             info.internal / (1024.0 * 1024.0),
+             info.external / (1024.0 * 1024.0),
+             info.reusable / (1024.0 * 1024.0),
+             info.ledger_tag_graphics_footprint / (1024.0 * 1024.0),
+             info.ledger_tag_graphics_footprint_compressed / (1024.0 * 1024.0),
+             info.ledger_tag_graphics_nofootprint / (1024.0 * 1024.0),
+             (int)info.decompressions,
+             (long long)info.ledger_swapins);
 }
 
 size_t henge_ios_available_memory(void)

@@ -36,6 +36,9 @@ static uint8_t g_entry8_ext[HV_HLE_MAX_TABLE];
 static uint32_t g_entry8_ext_count, g_entry8_min_after_w;
 static uint8_t g_other[HV_HLE_MAX_TABLE];
 static uint32_t g_other_count;
+static uint8_t g_other_has_w0[HV_HLE_MAX_TABLE];
+static uint32_t g_other_w0[HV_HLE_MAX_TABLE];
+static uint32_t g_other_mask0[HV_HLE_MAX_TABLE];
 
 static const char *const id_names[HV_HLE_COUNT] = {
     [HV_HLE_MEMMOVE] = "memmove",
@@ -121,6 +124,7 @@ static void refresh_bounds(void) {
     g_entry8_ext_count = 0;
     g_entry8_min_after_w = ~0u;
     g_other_count = 0;
+    memset(g_other_has_w0, 0, sizeof g_other_has_w0);
     for (uint32_t i = 0; i < g_table_count; i++) {
         const HvHleSig *s = &g_table[i];
         if (s->id < HV_HLE_COUNT) mask |= 1ull << s->id;
@@ -736,11 +740,24 @@ int hv_hle_match_ex(const uint32_t *code, uint32_t before_words, uint32_t avail_
                 pref = prefix_hash_raw(base, span);
             }
         } else {
+            uint32_t total_len = (uint32_t)s->back + (uint32_t)s->length;
+            if (back_w > 0 && __atomic_load_n(&g_other_has_w0[idx], __ATOMIC_ACQUIRE)) {
+                if ((code[0] & ~g_other_mask0[idx]) != g_other_w0[idx]) continue;
+            }
             const uint32_t *base = code - back_w;
-            pref = masked_prefix_hash(base, (uint32_t)s->back + (uint32_t)s->length);
+            pref = masked_prefix_hash(base, total_len);
         }
-        if (pref == s->prefix && verify_and_fill(s, code, out_id, out_after, out_exit, out_back))
+        if (pref == s->prefix && verify_and_fill(s, code, out_id, out_after, out_exit, out_back)) {
+            if (!is_exact_full(s) && back_w > 0 && !__atomic_load_n(&g_other_has_w0[idx], __ATOMIC_RELAXED)) {
+                uint32_t total_len = (uint32_t)s->back + (uint32_t)s->length;
+                uint32_t cw0 = code[0];
+                uint32_t m0 = is_pcrel_word(cw0) ? pc_relative_mask_ex(cw0, (uint32_t)s->back, total_len, 0, 0, 0) : 0u;
+                g_other_mask0[idx] = m0;
+                g_other_w0[idx] = cw0 & ~m0;
+                __atomic_store_n(&g_other_has_w0[idx], 1u, __ATOMIC_RELEASE);
+            }
             return 1;
+        }
     }
     return 0;
 }

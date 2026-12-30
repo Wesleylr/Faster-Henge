@@ -5,6 +5,7 @@
 #include <stdlib.h>
 
 #include "classify.h"
+#include "dispatch.h"
 #include "hle.h"
 #include "memop.h"
 #include "mmu.h"
@@ -475,6 +476,7 @@ static uint32_t slot_take(HvMachine *m) {
             uint32_t take = m->max_slots - start;
             if (take > SLOT_BATCH) take = SLOT_BATCH;
             if (__atomic_compare_exchange_n(&m->nslots, &start, start + take, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                hv_jit_meta_reuse_slots(m, start + take);
                 tl_slot.m = m;
                 tl_slot.instance_id = m->instance_id;
                 tl_slot.gen = gen;

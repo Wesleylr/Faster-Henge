@@ -12,6 +12,9 @@ int hv_run_one(HvCpu *cpu);
 
 /* Drops every translated block (the JIT region is reused from the start). */
 void hv_flush_blocks(HvMachine *m);
+/* Re-mark metadata slabs as in-use (MADV_FREE_REUSE) before writing past the flush mark. */
+void hv_jit_meta_reuse_blocks(HvMachine *m, uint32_t need);
+void hv_jit_meta_reuse_slots(HvMachine *m, uint32_t need);
 
 void hv_enter(HvCpu *cpu, void *block);
 /* While hv_run runs, the host FPCR/FPSR hold the guest's; these move them in and out. */
