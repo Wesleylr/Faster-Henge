@@ -407,7 +407,9 @@ int main(void) {
             /* a stashed (switched-out) address space of ASID 5: one page inside the range, one past it */
             HvTlbStash *st = &p2->stash[0];
             st->ttbr0 = 5ull << 48 | 0x4000;
+            st->saved_gen = st->gen;
             st->n = 2;
+            p2->stash_active |= 1ull;
             st->ent[0] = (HvTlbEntry){.read_tag = base + (40ull << 14) - HV_TLB_ADJ, .write_tag = HV_TLB_INVALID, .exec_tag = HV_TLB_INVALID};
             st->ent[1] = (HvTlbEntry){.read_tag = base + (200ull << 14) - HV_TLB_ADJ, .write_tag = HV_TLB_INVALID, .exec_tag = HV_TLB_INVALID};
             p2->nreq = 0, p2->req_flags = 0;
@@ -436,6 +438,7 @@ int main(void) {
                 if (st->ent[1].read_tag == HV_TLB_INVALID) printf("  FAIL remote range dropped a stashed page past the range\n"), failures++;
             }
             st->ttbr0 = 0, st->n = 0;
+            p2->stash_active &= ~1ull;
         }
         hv_knob[HV_K_RANGEDROP] = 0;
         /* A target in the middle of a page walk (of a page in the range): raced, so it is queued instead. */
@@ -624,6 +627,7 @@ int main(void) {
             checks++;
             if (hv_tlb_ent(&c4, (shared >> 14) & (HV_TLB_SIZE - 1), 0)->read_tag != HV_TLB_INVALID) printf("  FAIL shared keep %d: a flush left the kept entry\n", knob), failures++;
             for (int i = 0; i < HV_STASHES; i++) c4.pc_state->stash[i].ttbr0 = 0;
+            c4.pc_state->stash_active = 0;
         }
         hv_knob[HV_K_SHAREDKEEP] = 0;
     }

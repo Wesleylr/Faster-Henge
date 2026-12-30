@@ -29,6 +29,8 @@
 #include <sys/time.h>
 #include <mach/task.h>
 #include <mach/task_info.h>
+#include <mach/vm_statistics.h>
+#include <malloc/malloc.h>
 #include <libkern/OSCacheControl.h>
 #include <sys/ucontext.h>   /* not <ucontext.h>: that one #errors without _XOPEN_SOURCE */
 #include <unistd.h>
@@ -230,6 +232,132 @@ void henge_ios_jit_log_footprint(const char *tag)
              info.ledger_tag_graphics_nofootprint / (1024.0 * 1024.0),
              (int)info.decompressions,
              (long long)info.ledger_swapins);
+
+    if (tag && strcmp(tag, "session") == 0) {
+        const double mb = 1.0 / (1024.0 * 1024.0);
+        HENGE_LOG("ledger[session]: dev=%.1f pnv=%.1f/c%.1f pv=%.1f/c%.1f pvol_res=%.1f "
+                  "net=%.1f/c%.1f med=%.1f/c%.1f/nf%.1f neu=%.1f/c%.1f/nf%.1f peak=%.1f MiB",
+                  info.device * mb,
+                  info.ledger_purgeable_nonvolatile * mb,
+                  info.ledger_purgeable_novolatile_compressed * mb,
+                  info.ledger_purgeable_volatile * mb,
+                  info.ledger_purgeable_volatile_compressed * mb,
+                  info.purgeable_volatile_resident * mb,
+                  info.ledger_tag_network_nonvolatile * mb,
+                  info.ledger_tag_network_nonvolatile_compressed * mb,
+                  info.ledger_tag_media_footprint * mb,
+                  info.ledger_tag_media_footprint_compressed * mb,
+                  info.ledger_tag_media_nofootprint * mb,
+                  info.ledger_tag_neural_footprint * mb,
+                  info.ledger_tag_neural_footprint_compressed * mb,
+                  info.ledger_tag_neural_nofootprint * mb,
+                  info.ledger_phys_footprint_peak * mb);
+    }
+
+    static int mem_diag = -1;
+    if (mem_diag < 0) {
+        const char *e = getenv("HV_MEM_DIAG");
+        mem_diag = (e && atoi(e) != 0) ? 1 : 0;
+    }
+    if (mem_diag && tag && strcmp(tag, "session") == 0) {
+        double pg_mb = (double)vm_page_size / (1024.0 * 1024.0);
+        uint64_t tag_ds[256] = {0}, tag_res[256] = {0}, tag_reus[256] = {0};
+        uint32_t tag_cnt[256] = {0};
+        struct Reg { vm_address_t start, end; uint64_t ds, res, reus; unsigned tag, sm; int prot; uint32_t frags; };
+        struct Reg top[20], cur;
+        memset(top, 0, sizeof top);
+        memset(&cur, 0, sizeof cur);
+        vm_address_t addr = 0;
+        natural_t depth = 0, max_depth = 0;
+        kern_return_t last_kr = KERN_SUCCESS;
+        int iter = 0;
+        uint64_t tot_ds = 0, tot_res = 0, tot_reus = 0;
+        for (iter = 0; iter < 250000; iter++) {
+            vm_size_t size = 0;
+            vm_region_submap_info_data_64_t si;
+            mach_msg_type_number_t sc = VM_REGION_SUBMAP_INFO_COUNT_64;
+            last_kr = vm_region_recurse_64(mach_task_self(), &addr, &size, &depth,
+                                           (vm_region_recurse_info_t)&si, &sc);
+            if (last_kr != KERN_SUCCESS) break;
+            if (si.is_submap) { depth++; if (depth > max_depth) max_depth = depth; continue; }
+            if (size) {
+                uint64_t ds = (uint64_t)si.pages_dirtied + (uint64_t)si.pages_swapped_out;
+                uint64_t rs = (uint64_t)si.pages_resident;
+                uint64_t ru = (uint64_t)si.pages_reusable;
+                unsigned tg = si.user_tag & 255u;
+                tag_ds[tg] += ds;
+                tag_res[tg] += rs;
+                tag_reus[tg] += ru;
+                tag_cnt[tg]++;
+                tot_ds += ds; tot_res += rs; tot_reus += ru;
+                if (cur.end && cur.end == addr && cur.tag == si.user_tag &&
+                    cur.sm == si.share_mode && cur.prot == si.protection) {
+                    cur.end = addr + size;
+                    cur.ds += ds; cur.res += rs; cur.reus += ru; cur.frags++;
+                } else {
+                    if (cur.end && cur.ds * pg_mb >= 4.0) {
+                        int min_i = 0;
+                        for (int k = 1; k < 20; k++)
+                            if (top[k].ds < top[min_i].ds) min_i = k;
+                        if (cur.ds > top[min_i].ds) top[min_i] = cur;
+                    }
+                    cur.start = addr; cur.end = addr + size;
+                    cur.ds = ds; cur.res = rs; cur.reus = ru;
+                    cur.tag = si.user_tag; cur.sm = si.share_mode; cur.prot = si.protection; cur.frags = 1;
+                }
+            }
+            if (addr + size <= addr) break;
+            addr += size;
+        }
+        if (cur.end && cur.ds * pg_mb >= 4.0) {
+            int min_i = 0;
+            for (int k = 1; k < 20; k++)
+                if (top[k].ds < top[min_i].ds) min_i = k;
+            if (cur.ds > top[min_i].ds) top[min_i] = cur;
+        }
+        HENGE_LOG("vm-scan: iters=%d kr=%d last=0x%llx max_depth=%u tot_ds=%.1f tot_res=%.1f tot_reus=%.1f MiB",
+                  iter, (int)last_kr, (unsigned long long)addr, (unsigned)max_depth,
+                  tot_ds * pg_mb, tot_res * pg_mb, tot_reus * pg_mb);
+        char tbuf[512]; int off = 0;
+        for (int t = 0; t < 256 && off < (int)sizeof(tbuf) - 48; t++) {
+            double mb = (double)tag_ds[t] * pg_mb;
+            if (mb >= 8.0)
+                off += snprintf(tbuf + off, sizeof(tbuf) - (size_t)off, "t%d=%.0f(r%.0f/ru%.0f/n%u) ",
+                                t, mb, (double)tag_res[t] * pg_mb, (double)tag_reus[t] * pg_mb, tag_cnt[t]);
+        }
+        HENGE_LOG("vm-tags: %s", off ? tbuf : "(none>=8MiB)");
+        for (int i = 0; i < 20; i++) {
+            for (int j = i + 1; j < 20; j++) {
+                if (top[j].ds > top[i].ds) { struct Reg tmp = top[i]; top[i] = top[j]; top[j] = tmp; }
+            }
+            if (!top[i].ds) break;
+            HENGE_LOG("vm-top[%2d]: 0x%llx-0x%llx vsize=%.0f MiB d+s=%.1f res=%.1f reus=%.1f tag=%u sm=%u prot=%d frags=%u",
+                      i, (unsigned long long)top[i].start, (unsigned long long)top[i].end,
+                      (top[i].end - top[i].start) / (1024.0 * 1024.0),
+                      top[i].ds * pg_mb, top[i].res * pg_mb, top[i].reus * pg_mb,
+                      top[i].tag, top[i].sm, top[i].prot, top[i].frags);
+        }
+        vm_address_t *zones = NULL; unsigned zcount = 0;
+        if (malloc_get_all_zones(mach_task_self(), NULL, &zones, &zcount) == KERN_SUCCESS && zones) {
+            size_t tot_in_use = 0, tot_alloc = 0, tot_max = 0;
+            char zbuf[512]; int zoff = 0;
+            for (unsigned z = 0; z < zcount; z++) {
+                malloc_zone_t *mz = (malloc_zone_t *)zones[z];
+                malloc_statistics_t st = {0};
+                malloc_zone_statistics(mz, &st);
+                tot_in_use += st.size_in_use;
+                tot_alloc += st.size_allocated;
+                tot_max += st.max_size_in_use;
+                if (st.size_allocated >= (1u << 20) && zoff < (int)sizeof(zbuf) - 64) {
+                    const char *zn = malloc_get_zone_name(mz);
+                    zoff += snprintf(zbuf + zoff, sizeof(zbuf) - (size_t)zoff, "%s=%.1f/%.1f ",
+                                     zn ? zn : "?", st.size_in_use / 1048576.0, st.size_allocated / 1048576.0);
+                }
+            }
+            HENGE_LOG("malloc-zones(%u): in_use=%.1f MiB  alloc=%.1f MiB  max=%.1f MiB  [%s]",
+                      zcount, tot_in_use / 1048576.0, tot_alloc / 1048576.0, tot_max / 1048576.0, zbuf);
+        }
+    }
 }
 
 size_t henge_ios_available_memory(void)

@@ -629,12 +629,49 @@ Lfast_ret_target:
     b _hv_helper_entry
 
 // hv_chain_thunk: a chainable exit's slow side. The site did `movz w7, #slot; b tramp_chain`;
-// w7 is the slot index, and HvMachine.slot_info[slot] holds its flags and target. Guest x30 is untouched.
-// Follows the slot when chained beyond the stub's B (out of range); when unchained,
-// tries lock-free same-page chaining in hv_chain_resolve (no SIMD save/restore) before
-// falling back to the dispatcher.
+// w7 is the slot index (bit 31 = xjump via IJC, ~95%+ of calls), and HvMachine.slot_info[slot]
+// holds its flags and target. Guest x30 is untouched.
+// xjump path sits first so it falls straight through without a taken branch or icache line jump.
 _hv_chain_thunk:
-    tbnz w7, #31, Lchain_xjump
+    tbz w7, #31, Lchain_direct
+    // w7 = slot_index | (1 << 31): look up slot_info[slot].target via IJC (replaces 5-word put_xjump stub).
+    bic w7, w7, #0x80000000
+    ldr x15, [x28, #CPU_SLOT_INFO]
+    add x15, x15, x7, lsl #4
+    ldp x6, x7, [x15]                // x6 = flags (low 32), x7 = target
+    tbnz w6, #0, 10f
+    lsr x15, x7, #31
+    sub x15, x15, #3
+    lsr x15, x15, #1
+    cbnz x15, 10f
+    orr w6, w6, #0x8000
+    ldr x15, [x28, #CPU_IJC_SHARED_SALT]
+    b 11f
+10: and w15, w6, #1
+    add x15, x28, x15, lsl #3
+    ldr x15, [x15, #CPU_IJC_SALT]
+11: str w6, [x28, #CPU_SPILL2]       // single store, no reload on hit
+    eor x7, x7, x15                  // tag = target ^ salt
+    and w15, w6, #15
+    add x15, x28, x15, lsl #3
+    ldr x15, [x15, #CPU_IJC_TAB]     // issue independent table load before hash ALU chain
+    str x7, [x28, #CPU_SPILL3]
+    eor x6, x7, x7, lsr #16
+    eor x6, x6, x7, lsr #46
+    ubfx x6, x6, #2, #(IJC_BITS - 1)
+    add x6, x15, x6, lsl #5
+    ldr x15, [x6]
+    eor x15, x15, x7
+    cbnz x15, 12f
+    ldr x6, [x6, #8]
+    br x6
+12: ldr x15, [x6, #16]
+    eor x15, x15, x7
+    cbnz x15, Lijc_resolve
+    ldr x6, [x6, #24]
+    br x6
+
+Lchain_direct:
     ldr w15, [x28, #CPU_EXIT_REQ]
     cbnz w15, 1f
     ldr x6, [x28, #CPU_SLOTS]
@@ -696,47 +733,6 @@ _hv_chain_thunk:
 // hv_ijc_thunk: shared way-1 check + miss resolution + exit tail for put_ijc_jump.
 // Entry: x6 = IJC set pointer, w7 = flags | (shared_ijc << 15), [x28, #CPU_SPILL3] = tag.
 // Guest x30 is untouched on a way-1 hit.
-Lchain_xjump:
-    // w7 = slot_index | (1 << 31): look up slot_info[slot].target via IJC (replaces 5-word put_xjump stub).
-    bic w7, w7, #0x80000000
-    ldr x15, [x28, #CPU_SLOT_INFO]
-    add x15, x15, x7, lsl #4
-    ldr w6, [x15, #0]
-    ldr x7, [x15, #8]
-    str w6, [x28, #CPU_SPILL2]
-    and w15, w6, #1
-    add x15, x28, x15, lsl #3
-    ldr x15, [x15, #CPU_IJC_SALT]
-    tbnz w6, #0, 10f
-    lsr x6, x7, #31
-    sub x6, x6, #3
-    lsr x6, x6, #1
-    cbnz x6, 10f
-    ldr x15, [x28, #CPU_IJC_SHARED_SALT]
-    ldr w6, [x28, #CPU_SPILL2]
-    orr w6, w6, #0x8000
-    str w6, [x28, #CPU_SPILL2]
-10: eor x7, x7, x15                  // tag = target ^ salt
-    str x7, [x28, #CPU_SPILL3]
-    eor x6, x7, x7, lsr #16
-    eor x6, x6, x7, lsr #46
-    ubfx x6, x6, #2, #(IJC_BITS - 1)
-    ldr w15, [x28, #CPU_SPILL2]
-    and w15, w15, #15
-    add x15, x28, x15, lsl #3
-    ldr x15, [x15, #CPU_IJC_TAB]
-    add x6, x15, x6, lsl #5
-    ldr x15, [x6]
-    eor x15, x15, x7
-    cbnz x15, 11f
-    ldr x6, [x6, #8]
-    br x6
-11: ldr x15, [x6, #16]
-    eor x15, x15, x7
-    cbnz x15, Lijc_resolve
-    ldr x6, [x6, #24]
-    br x6
-
 _hv_ijc_thunk:
     str x7, [x28, #CPU_SPILL2]
     ldr x7, [x28, #CPU_SPILL3]

@@ -948,12 +948,100 @@ static void print_stats(HvCpu *cpu, int force) {
                     if (m->cold_va[i].slabs[sl]) slabs++;
             cold_mb = (double)slabs * HV_COLD_VA_SLAB * sizeof(uint64_t) / (1 << 20);
         }
-        fprintf(stderr, "  meta: blocks %d/%u (%.1f MB), slots %u/%u (%.1f MB), cold_va %.1f MB, last_reclaim %.1f MB, jit %.1f/%.1f MB, ijc_tabs c0=%d\n",
+        fprintf(stderr, "  meta: blocks %d/%u (%.1f MB), slots %u/%u (%.1f MB), cold_va %.1f MB, last_reclaim %.1f MB, jit %.1f/%.1f MB, ijc_tabs=%d/%d/%d/%d\n",
                 m->nblocks, m->max_blocks, (double)m->nblocks * sizeof(HvBlock) / (1 << 20),
                 nslots_now, m->max_slots, (double)nslots_now * slot_eb / (1 << 20),
                 cold_mb, (double)m->meta_reclaimed_bytes / (1 << 20),
                 (double)m->jit.used * 4 / (1 << 20), (double)m->jit.capacity * 4 / (1 << 20),
-                __builtin_popcount(m->percpu[0].ijc_tables_used));
+                __builtin_popcount(m->percpu[0].ijc_tables_used),
+                __builtin_popcount(m->percpu[1].ijc_tables_used),
+                __builtin_popcount(m->percpu[2].ijc_tables_used),
+                __builtin_popcount(m->percpu[3].ijc_tables_used));
+        static int mem_diag = -1;
+        if (mem_diag < 0) {
+            const char *e = getenv("HV_MEM_DIAG");
+            mem_diag = (e && atoi(e) != 0) ? 1 : 0;
+        }
+        static int vm_probe_tick;
+        if (mem_diag && (++vm_probe_tick == 6 || vm_probe_tick == 12 || vm_probe_tick == 18)) {
+            double pg_mb = (double)vm_page_size / 1048576.0;
+            double sum_ds = 0, sum_res = 0, sum_ru = 0;
+            char vbuf[1536];
+            int voff = 0;
+            const size_t me = hv_jit_metadata_entry_bytes(m);
+            const size_t ms = m->max_slots;
+            struct { const char *n; const void *p; size_t sz; int excl; } items[] = {
+                {"jit_rx", m->jit.base, (size_t)m->jit.capacity * 4, 0},
+                {"jit_rw", (const uint8_t *)m->jit.base + m->jit.rw_diff, (size_t)m->jit.capacity * 4, 1},
+                {"blocks", m->blocks, (size_t)m->max_blocks * sizeof(HvBlock), 0},
+                {"slots", m->slots, ms * sizeof *m->slots, 0},
+                {"info", m->slot_info, ms * sizeof *m->slot_info, 0},
+                {"site", m->slot_site.entries, ms * me, 0},
+                {"stub", m->slot_stub.entries, ms * me, 0},
+                {"cond", m->slot_cond.entries, ms * me, 0},
+                {"xa", m->slot_xa, ms * sizeof *m->slot_xa, 0},
+                {"xpa", m->slot_xpa, ms * sizeof *m->slot_xpa, 0},
+                {"xnext", m->slot_xnext, ms * sizeof *m->slot_xnext, 0},
+                {"hash", m->hash, sizeof m->hash, 0},
+                {"whint", m->nram ? m->ram[0].whint : NULL, m->nram ? m->ram[0].npages * HV_MAX_CPUS * sizeof *m->ram[0].whint : 0, 0},
+                {"ijc0", m->percpu[0].ijc, (size_t)HV_IJC_TABLES * HV_IJC_TABLE_BYTES, 0},
+                {"ijc1", m->percpu[1].ijc, (size_t)HV_IJC_TABLES * HV_IJC_TABLE_BYTES, 0},
+                {"ijc2", m->percpu[2].ijc, (size_t)HV_IJC_TABLES * HV_IJC_TABLE_BYTES, 0},
+                {"ijc3", m->percpu[3].ijc, (size_t)HV_IJC_TABLES * HV_IJC_TABLE_BYTES, 0},
+                {"ijc4", m->percpu[4].ijc, (size_t)HV_IJC_TABLES * HV_IJC_TABLE_BYTES, 0},
+                {"ram0", m->nram ? m->ram[0].host : NULL, m->nram ? m->ram[0].size : 0, 1},
+            };
+            for (size_t k = 0; k < sizeof(items) / sizeof(items[0]); k++) {
+                if (!items[k].p || !items[k].sz) continue;
+                vm_address_t a = (vm_address_t)items[k].p;
+                vm_address_t end = a + items[k].sz;
+                uint64_t ds = 0, rs = 0, ru = 0;
+                uint64_t span = 0;
+                uint32_t frags = 0, iters = 0;
+                unsigned tg = 0;
+                natural_t depth = 0;
+                vm_address_t qa = a;
+                while (qa < end && iters++ < 65536) {
+                    vm_address_t qstart = qa;
+                    vm_size_t qsz = 0;
+                    vm_region_submap_info_data_64_t si;
+                    mach_msg_type_number_t sc = VM_REGION_SUBMAP_INFO_COUNT_64;
+                    if (vm_region_recurse_64(mach_task_self(), &qa, &qsz, &depth,
+                                             (vm_region_recurse_info_t)&si, &sc) != KERN_SUCCESS || !qsz) break;
+                    if (si.is_submap) { if (++depth > 8) break; continue; }
+                    if (qa >= end) break;
+                    if (!frags) tg = si.user_tag;
+                    ds += (uint64_t)si.pages_dirtied + (uint64_t)si.pages_swapped_out;
+                    rs += (uint64_t)si.pages_resident;
+                    ru += (uint64_t)si.pages_reusable;
+                    span += qsz;
+                    frags++;
+                    if (qa + qsz <= qstart) break;
+                    qa += qsz;
+                }
+                double dmb = ds * pg_mb, rmb = rs * pg_mb, rumb = ru * pg_mb;
+                if (!items[k].excl) { sum_ds += dmb; sum_res += rmb; sum_ru += rumb; }
+                if (voff < (int)sizeof(vbuf) - 96)
+                    voff += snprintf(vbuf + voff, sizeof(vbuf) - (size_t)voff,
+                                     "%s=%.1f(r%.0f/ru%.0f/s%.0f/t%u/f%u) ",
+                                     items[k].n, dmb, rmb, rumb, span / 1048576.0, tg, frags);
+            }
+            fprintf(stderr, "  meta-vm[%d]: %sSUM=%.1f(r%.0f/ru%.0f)\n", vm_probe_tick, vbuf, sum_ds, sum_res, sum_ru);
+        }
+        static int ptrs_logged;
+        if (mem_diag && !ptrs_logged) {
+            ptrs_logged = 1;
+            fprintf(stderr, "  meta-ptrs: jit_rx=%p jit_rw=%p blocks=%p slots=%p info=%p site=%p stub=%p cond=%p xa=%p xpa=%p xnext=%p hash=%p ram0=%p whint=%p ijc0=%p ijc1=%p ijc2=%p ijc3=%p\n",
+                    (void *)m->jit.base, (void *)((uint8_t *)m->jit.base + m->jit.rw_diff),
+                    (void *)m->blocks, (void *)m->slots, (void *)m->slot_info,
+                    (void *)m->slot_site.entries, (void *)m->slot_stub.entries, (void *)m->slot_cond.entries,
+                    (void *)m->slot_xa, (void *)m->slot_xpa, (void *)m->slot_xnext,
+                    (void *)m->hash,
+                    m->nram ? (void *)m->ram[0].host : NULL,
+                    m->nram ? (void *)m->ram[0].whint : NULL,
+                    (void *)m->percpu[0].ijc, (void *)m->percpu[1].ijc,
+                    (void *)m->percpu[2].ijc, (void *)m->percpu[3].ijc);
+        }
     }
     {
         double tot = 0;

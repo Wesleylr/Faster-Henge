@@ -1064,20 +1064,29 @@ static void stash_drop(HvPerCpu *p, int asid);
    that must follow, after a full fence, is write_guard's last two lines. */
 static void write_hint(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code) {
     uint64_t *hint = &ram->whint[(size_t)cpu->index * ram->npages + pg];
-    uint64_t mine = code + 1, old = __atomic_load_n(hint, __ATOMIC_RELAXED), now = old;
-    const uint8_t *host_page = ram->host + (pg << HV_TLB_PAGE_BITS);
-    if (!(old & HV_WHINT_MANY)) {
-        /* Up to three entries: this one, in a free place or one whose entry maps
-           something else by now; beyond that the protector scans. */
-        int have = 0, place = -1;
-        for (int k = 0; k < 3; k++) {
-            uint64_t c = old >> (16 * k) & 0xffff;
-            if (c == mine) have = 1;
-            else if (place < 0 && (!c || !maps_writable(&cpu->tlb[0] + (c - 1), host_page))) place = k;
-        }
-        if (!have) now = place >= 0 ? (old & ~(0xffffull << (16 * place))) | mine << (16 * place) : HV_WHINT_MANY;
-        if (now != old) __atomic_store_n(hint, now, __ATOMIC_RELAXED);
+    uint64_t old = __atomic_load_n(hint, __ATOMIC_RELAXED);
+    if (old & HV_WHINT_MANY) return;
+    uint64_t mine = (uint64_t)code + 1;
+    uint64_t c0 = old & 0xffffu;
+    uint64_t c1 = (old >> 16) & 0xffffu;
+    uint64_t c2 = (old >> 32) & 0xffffu;
+    if (c0 == mine || c1 == mine || c2 == mine) return;
+    uint64_t now;
+    if (!c0) now = old | mine;
+    else if (!c1) now = old | (mine << 16);
+    else if (!c2) now = old | (mine << 32);
+    else {
+        const uint8_t *host_page = ram->host + (pg << HV_TLB_PAGE_BITS);
+        if (!maps_writable(&cpu->tlb[0] + (c0 - 1), host_page))
+            now = (old & ~0xffffull) | mine;
+        else if (!maps_writable(&cpu->tlb[0] + (c1 - 1), host_page))
+            now = (old & ~0xffff0000ull) | (mine << 16);
+        else if (!maps_writable(&cpu->tlb[0] + (c2 - 1), host_page))
+            now = (old & ~0xffff00000000ull) | (mine << 32);
+        else
+            now = HV_WHINT_MANY;
     }
+    __atomic_store_n(hint, now, __ATOMIC_RELAXED);
 }
 
 static void write_guard(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code, HvTlbEntry *e) {
@@ -2358,16 +2367,47 @@ static void stash_drop(HvPerCpu *p, int asid) {
 /* Forget the stashed entries for va's page in address space asid (-1: all). Other CPUs do this to
    the target's stashes too, under the same walk_seq check as stash_drop; they only ever write tags
    (never an addend), so a restore racing it reads each entry whole or with a tag gone. */
+static inline uint32_t stash_bloom_h1(uint64_t pg) {
+    return (uint32_t)(((pg >> HV_TLB_PAGE_BITS) * 0x9e3779b97f4a7c15ull) >> 52);
+}
+
+static inline uint32_t stash_bloom_h2(uint64_t pg) {
+    return (uint32_t)(((pg >> HV_TLB_PAGE_BITS) * 0xbf58476d1ce4e5b9ull) >> 52);
+}
+
+static inline void stash_bloom_add(uint64_t bloom[HV_STASH_BLOOM_WORDS], const HvTlbEntry *e) {
+    uint64_t rt = e->read_tag, wt = e->write_tag, xt = e->exec_tag;
+    if (rt == HV_TLB_INVALID && wt == HV_TLB_INVALID && xt == HV_TLB_INVALID) return;
+    uint64_t tag = rt != HV_TLB_INVALID ? rt + HV_TLB_ADJ : xt != HV_TLB_INVALID ? hv_exec_key(xt, e->addend) : wt + HV_TLB_ADJ;
+    uint64_t pg = tag & 0x00ffffffffffffffull & ~(uint64_t)PAGE_MASK;
+    uint32_t h1 = stash_bloom_h1(pg), h2 = stash_bloom_h2(pg);
+    bloom[h1 >> 6] |= 1ull << (h1 & 63);
+    bloom[h2 >> 6] |= 1ull << (h2 & 63);
+}
+
+static inline int stash_bloom_has(const uint64_t bloom[HV_STASH_BLOOM_WORDS], uint64_t pg) {
+    uint32_t h1 = stash_bloom_h1(pg);
+    if (!(__atomic_load_n(&bloom[h1 >> 6], __ATOMIC_RELAXED) >> (h1 & 63) & 1)) return 0;
+    uint32_t h2 = stash_bloom_h2(pg);
+    return (int)(__atomic_load_n(&bloom[h2 >> 6], __ATOMIC_RELAXED) >> (h2 & 63) & 1);
+}
+
 static void stash_drop_va(HvPerCpu *p, uint64_t va, int asid) {
     uint64_t pg = va & 0x00ffffffffffffffull & ~(uint64_t)PAGE_MASK; /* tagged addresses: by the low 56 bits */
-    for (int i = 0; i < HV_STASHES; i++) {
+    uint64_t mask = __atomic_load_n(&p->stash_active, __ATOMIC_ACQUIRE);
+    while (mask) {
+        int i = __builtin_ctzll(mask);
+        mask &= mask - 1;
         HvTlbStash *s = &p->stash[i];
-        uint64_t t = __atomic_load_n(&s->ttbr0, __ATOMIC_SEQ_CST);
+        uint64_t t = __atomic_load_n(&s->ttbr0, __ATOMIC_ACQUIRE);
         if (!t || (asid >= 0 && (int)(t >> 48) != asid)) continue;
+        if (__atomic_load_n(&s->gen, __ATOMIC_RELAXED) != __atomic_load_n(&s->saved_gen, __ATOMIC_RELAXED)) continue;
+        if (!stash_bloom_has(s->pg_bloom, pg)) continue;
         uint32_t n = __atomic_load_n(&s->n, __ATOMIC_RELAXED);
         if (n > HV_STASH_CAP) n = HV_STASH_CAP;
+        HvTlbEntry *ents = s->ent;
         for (uint32_t k = 0; k < n; k++) {
-            HvTlbEntry *e = &s->ent[k];
+            HvTlbEntry *e = &ents[k];
             uint64_t rt = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED), wt = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED),
                      xt = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
             if (rt == HV_TLB_INVALID && wt == HV_TLB_INVALID && xt == HV_TLB_INVALID) continue;
@@ -2380,11 +2420,14 @@ static void stash_drop_va(HvPerCpu *p, uint64_t va, int asid) {
     }
     if (pg - 0x180000000ull < (256ull << 25)) {
         for (int g = 0; g < HV_SHARED_TLB_SLOTS; g++) {
-            if (!__atomic_load_n(&p->shared_tlb[g].valid, __ATOMIC_SEQ_CST)) continue;
+            if (!__atomic_load_n(&p->shared_tlb[g].valid, __ATOMIC_ACQUIRE)) continue;
+            if (__atomic_load_n(&p->shared_tlb[g].gen, __ATOMIC_RELAXED) != __atomic_load_n(&p->shared_tlb[g].saved_gen, __ATOMIC_RELAXED)) continue;
+            if (!stash_bloom_has(p->shared_tlb[g].pg_bloom, pg)) continue;
             uint32_t n = __atomic_load_n(&p->shared_tlb[g].n, __ATOMIC_RELAXED);
             if (n > HV_SHARED_TLB_CAP) n = HV_SHARED_TLB_CAP;
+            HvTlbEntry *ents = p->shared_tlb[g].ent;
             for (uint32_t k = 0; k < n; k++) {
-                HvTlbEntry *e = &p->shared_tlb[g].ent[k];
+                HvTlbEntry *e = &ents[k];
                 uint64_t rt = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED), wt = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED),
                          xt = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
                 if (rt == HV_TLB_INVALID && wt == HV_TLB_INVALID && xt == HV_TLB_INVALID) continue;
@@ -2401,14 +2444,19 @@ static void stash_drop_va(HvPerCpu *p, uint64_t va, int asid) {
 /* stash_drop_va for npages pages from va, in one pass. */
 static void stash_drop_range(HvPerCpu *p, uint64_t va, uint64_t npages, int asid) {
     uint64_t lo = va & 0x00ffffffffffffffull & ~(uint64_t)PAGE_MASK, span = npages << HV_TLB_PAGE_BITS;
-    for (int i = 0; i < HV_STASHES; i++) {
+    uint64_t mask = __atomic_load_n(&p->stash_active, __ATOMIC_ACQUIRE);
+    while (mask) {
+        int i = __builtin_ctzll(mask);
+        mask &= mask - 1;
         HvTlbStash *s = &p->stash[i];
-        uint64_t t = __atomic_load_n(&s->ttbr0, __ATOMIC_SEQ_CST);
+        uint64_t t = __atomic_load_n(&s->ttbr0, __ATOMIC_ACQUIRE);
         if (!t || (asid >= 0 && (int)(t >> 48) != asid)) continue;
+        if (__atomic_load_n(&s->gen, __ATOMIC_RELAXED) != __atomic_load_n(&s->saved_gen, __ATOMIC_RELAXED)) continue;
         uint32_t n = __atomic_load_n(&s->n, __ATOMIC_RELAXED);
         if (n > HV_STASH_CAP) n = HV_STASH_CAP;
+        HvTlbEntry *ents = s->ent;
         for (uint32_t k = 0; k < n; k++) {
-            HvTlbEntry *e = &s->ent[k];
+            HvTlbEntry *e = &ents[k];
             uint64_t rt = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED), wt = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED),
                      xt = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
             if (rt == HV_TLB_INVALID && wt == HV_TLB_INVALID && xt == HV_TLB_INVALID) continue;
@@ -2421,11 +2469,13 @@ static void stash_drop_range(HvPerCpu *p, uint64_t va, uint64_t npages, int asid
     }
     if (lo < 0x180000000ull + (256ull << 25) && lo + span > 0x180000000ull) {
         for (int g = 0; g < HV_SHARED_TLB_SLOTS; g++) {
-            if (!__atomic_load_n(&p->shared_tlb[g].valid, __ATOMIC_SEQ_CST)) continue;
+            if (!__atomic_load_n(&p->shared_tlb[g].valid, __ATOMIC_ACQUIRE)) continue;
+            if (__atomic_load_n(&p->shared_tlb[g].gen, __ATOMIC_RELAXED) != __atomic_load_n(&p->shared_tlb[g].saved_gen, __ATOMIC_RELAXED)) continue;
             uint32_t n = __atomic_load_n(&p->shared_tlb[g].n, __ATOMIC_RELAXED);
             if (n > HV_SHARED_TLB_CAP) n = HV_SHARED_TLB_CAP;
+            HvTlbEntry *ents = p->shared_tlb[g].ent;
             for (uint32_t k = 0; k < n; k++) {
-                HvTlbEntry *e = &p->shared_tlb[g].ent[k];
+                HvTlbEntry *e = &ents[k];
                 uint64_t rt = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED), wt = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED),
                          xt = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
                 if (rt == HV_TLB_INVALID && wt == HV_TLB_INVALID && xt == HV_TLB_INVALID) continue;
@@ -2661,8 +2711,10 @@ static void tlb_switch_user_fast_body(HvCpu *cpu, uint64_t old, uint64_t now) {
                 if (p->stash[i].used < s->used) s = &p->stash[i];
         }
         __atomic_store_n(&s->ttbr0, old, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&p->stash_active, p->stash_active | (1ull << (s - p->stash)), __ATOMIC_RELEASE);
         s->saved_gen = __atomic_load_n(&s->gen, __ATOMIC_SEQ_CST);
         s->used = ++p->stash_clock;
+        memset(s->pg_bloom, 0, sizeof s->pg_bloom);
         if (m->stats_interval) m->stats.stash_saves++;
     }
     /* When !keeping (e.g. App -> kernel_task/idle), split old's confirmed read-only dyld
@@ -2698,7 +2750,10 @@ static void tlb_switch_user_fast_body(HvCpu *cpu, uint64_t old, uint64_t now) {
                 if (user_entry(e) && entry_in_shared_mask(e, conf_mask)) { has_shared_entries = 1; break; }
             }
             if (!has_shared_entries) save_shared_slot = -1;
-            else __atomic_store_n(&p->shared_tlb[save_shared_slot].valid, 0, __ATOMIC_SEQ_CST);
+            else {
+                __atomic_store_n(&p->shared_tlb[save_shared_slot].valid, 0, __ATOMIC_SEQ_CST);
+                memset(p->shared_tlb[save_shared_slot].pg_bloom, 0, sizeof p->shared_tlb[save_shared_slot].pg_bloom);
+            }
         }
         for (uint32_t i = 0; i < n; i++) {
             uint16_t code = cpu->user_fills[i];
@@ -2716,20 +2771,25 @@ static void tlb_switch_user_fast_body(HvCpu *cpu, uint64_t old, uint64_t now) {
                 uint32_t at = cpu->stash_ix[code];
                 if (at & 0x8000u) {
                     p->shared_tlb[save_shared_slot].ent[(at & 0x7fffu) - 1] = *e;
+                    stash_bloom_add(p->shared_tlb[save_shared_slot].pg_bloom, e);
                     saved_shared = 1;
                 } else if (!at && sk < HV_SHARED_TLB_CAP) {
                     p->shared_tlb[save_shared_slot].slot[sk] = code;
                     p->shared_tlb[save_shared_slot].ent[sk] = *e;
+                    stash_bloom_add(p->shared_tlb[save_shared_slot].pg_bloom, e);
                     cpu->stash_ix[code] = (uint16_t)(0x8000u | ++sk);
                     saved_shared = 1;
                 }
             }
             if (!saved_shared && s) {
                 uint32_t at = cpu->stash_ix[code];
-                if (at && !(at & 0x8000u)) s->ent[at - 1] = *e;
-                else if (!at && k < HV_STASH_CAP) {
+                if (at && !(at & 0x8000u)) {
+                    s->ent[at - 1] = *e;
+                    stash_bloom_add(s->pg_bloom, e);
+                } else if (!at && k < HV_STASH_CAP) {
                     s->slot[k] = code;
                     s->ent[k] = *e;
+                    stash_bloom_add(s->pg_bloom, e);
                     cpu->stash_ix[code] = (uint16_t)++k;
                 }
             }
@@ -2757,6 +2817,7 @@ static void tlb_switch_user_fast_body(HvCpu *cpu, uint64_t old, uint64_t now) {
                 if (s && k < HV_STASH_CAP) {
                     s->slot[k] = code;
                     s->ent[k++] = *e;
+                    stash_bloom_add(s->pg_bloom, e);
                 }
                 tlb_ent_clear(e);
                 cpu->l1_tlb[t * 2][i].tag = HV_TLB_INVALID;
@@ -2773,6 +2834,7 @@ static void tlb_switch_user_fast_body(HvCpu *cpu, uint64_t old, uint64_t now) {
         if (r->ttbr0 != now) continue;
         int fresh = __atomic_load_n(&r->gen, __ATOMIC_SEQ_CST) == r->saved_gen;
         __atomic_store_n(&r->ttbr0, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&p->stash_active, p->stash_active & ~(1ull << i), __ATOMIC_RELEASE);
         if (!fresh) {
             if (m->stats_interval) m->stats.stash_stale++;
             break;

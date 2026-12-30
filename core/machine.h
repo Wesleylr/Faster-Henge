@@ -185,6 +185,7 @@ _Static_assert(HV_MAX_CPUS <= UINT16_MAX, "HvBlock.maker width");
    (here or from another CPU) bumps gen; a stash whose gen moved is dropped. */
 #define HV_STASHES 64
 #define HV_STASH_CAP 1024
+#define HV_STASH_BLOOM_WORDS 64 /* 4096-bit page filter (~12% false pos at 894 entries, k=2) */
 typedef struct HvTlbStash {
     uint64_t ttbr0;      /* the address space (0: empty); read by other CPUs */
     uint32_t gen;        /* bumped by TLBIs (atomic) */
@@ -193,6 +194,7 @@ typedef struct HvTlbStash {
     uint64_t used;       /* for replacing the least recently saved */
     uint16_t *slot;      /* slot << 2 | table, as user_fills */
     HvTlbEntry *ent;
+    uint64_t pg_bloom[HV_STASH_BLOOM_WORDS];
 } HvTlbStash;
 
 typedef struct HvPerCpu {
@@ -254,6 +256,7 @@ typedef struct HvPerCpu {
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
     int qos_have;                /* HV_QOS_FAST or HV_QOS_SLOW: class this CPU thread last asked for */
     HvTlbStash stash[HV_STASHES];
+    uint64_t stash_active; /* bit i set iff stash[i].ttbr0 != 0 */
     uint64_t stash_clock;
 #define HV_SHARED_TLB_SLOTS 2
 #define HV_SHARED_TLB_CAP 1024
@@ -267,6 +270,7 @@ typedef struct HvPerCpu {
         uint64_t l2[256];      /* snapshot of 256 x 32 MB L2 descriptors for [0x180000000, 0x380000000) */
         uint16_t *slot;        /* HV_SHARED_TLB_CAP entries */
         HvTlbEntry *ent;       /* HV_SHARED_TLB_CAP entries */
+        uint64_t pg_bloom[HV_STASH_BLOOM_WORDS];
     } shared_tlb[HV_SHARED_TLB_SLOTS];
     uint64_t shared_tlb_clock;
 #define HV_PWC_SIZE 16
