@@ -1112,8 +1112,9 @@ static void print_stats(HvCpu *cpu, int force) {
         if (s->flush_checked)
             fprintf(stderr, "  switch-flush checks/s: %.0f, entries walked %.0f, found out of date %.0f (flushed), access flag only %.0f\n",
                     RATE(flush_checked), RATE(flush_check_entries), RATE(flush_check_bad), RATE(flush_check_af));
-        fprintf(stderr, "  cache drops/s: full %.0f, ASID %.0f, user VA %.0f, kernel VA %.0f, code %.0f (whole user half %.0f, filter full %.0f, big user range %.0f)\n", RATE(reset_why[0]),
-                RATE(reset_why[1]), RATE(reset_why[2]), RATE(reset_why[3]), RATE(reset_why[4]), RATE(reset_why[5]), RATE(reset_why[6]), RATE(reset_why[7]));
+        fprintf(stderr, "  cache drops/s: full %.0f, ASID %.0f, user VA %.0f, kernel VA %.0f, code %.0f (whole user half %.0f [va_nlog %.0f rng_nlog %.0f rng_big %.0f rng_hits %.0f], filter full %.0f, big user range %.0f)\n", RATE(reset_why[0]),
+                RATE(reset_why[1]), RATE(reset_why[2]), RATE(reset_why[3]), RATE(reset_why[4]), RATE(reset_why[5]),
+                RATE(reset5_why[0]), RATE(reset5_why[1]), RATE(reset5_why[2]), RATE(reset5_why[3]), RATE(reset_why[6]), RATE(reset_why[7]));
         { /* block hash health: chain lengths and how much of it is stale */
             uint64_t used = 0, stale = 0, maxlen = 0, sumsq = 0;
             uint32_t worst = 0;
@@ -1430,8 +1431,8 @@ static void print_stats(HvCpu *cpu, int force) {
                         conf_chunks += __builtin_popcountll(p0->shared_ijc[g].confirmed[0]) + __builtin_popcountll(p0->shared_ijc[g].confirmed[1]);
                     }
             }
-            fprintf(stderr, "  shared IJC switches: %.0f/s shared, %.0f/s private fallback (priv skips %.0f/s, range drops %.0f/s; cpu0: %d groups, %d conf/%d priv chunks)\n",
-                    RATE(shared_ijc_hits), RATE(shared_ijc_misses), RATE(shared_ijc_priv_skips), RATE(shared_ijc_range_drops),
+            fprintf(stderr, "  shared IJC switches: %.0f/s shared, %.0f/s private fallback (priv skips %.0f/s, range drops %.0f/s, sr skipped %.0f/s; cpu0: %d groups, %d conf/%d priv chunks)\n",
+                    RATE(shared_ijc_hits), RATE(shared_ijc_misses), RATE(shared_ijc_priv_skips), RATE(shared_ijc_range_drops), RATE(sr_flush_skipped),
                     active_groups, conf_chunks, priv_chunks);
         }
         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",
@@ -1447,10 +1448,57 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(slow_kind[0]) / 1e3, RATE(slow_kind[1]) / 1e3, RATE(slow_kind[2]) / 1e3, RATE(slow_kind[3]) / 1e3,
                 RATE(slow_kind[4]) / 1e3, RATE(slow_kind[5]) / 1e3, RATE(slow_kind[6]) / 1e3, RATE(slow_kind[7]) / 1e3,
                 RATE(slow_kind[8]) / 1e3, RATE(slow_kind[9]) / 1e3, RATE(slow_kind[10]) / 1e3);
-        fprintf(stderr, "  ijc fills into: empty %.0fK/s, live other salt %.0fK/s, dead salt %.0fK/s, same salt %.0fK/s\n",
-                RATE(fill_kind[0]) / 1e3, RATE(fill_kind[1]) / 1e3, RATE(fill_kind[3]) / 1e3, RATE(fill_kind[2]) / 1e3);
+        fprintf(stderr, "  ijc fills into: empty %.0fK/s, live other salt %.0fK/s, dead salt %.0fK/s, same salt %.0fK/s (dead_w0: drop %.0fK/s, kept_w1 %.0fK/s)\n",
+                RATE(fill_kind[0]) / 1e3, RATE(fill_kind[1]) / 1e3, RATE(fill_kind[3]) / 1e3, RATE(fill_kind[2]) / 1e3,
+                RATE(ijc_dead_w0[0]) / 1e3, RATE(ijc_dead_w0[1]) / 1e3);
         fprintf(stderr, "  light fills into: empty %.0fK/s, live other salt %.0fK/s, dead salt %.0fK/s, same salt %.0fK/s\n",
                 RATE(light_kind[0]) / 1e3, RATE(light_kind[1]) / 1e3, RATE(light_kind[3]) / 1e3, RATE(light_kind[2]) / 1e3);
+        if (m->cpus[0] && m->percpu[0].ijc) {
+            HvPerCpu *p0 = &m->percpu[0];
+            HvCpu *c0 = m->cpus[0];
+            uint32_t used = __atomic_load_n(&p0->ijc_tables_used, __ATOMIC_RELAXED);
+            const uint32_t sets = 1u << (HV_IJC_BITS - 1);
+            const uint32_t step = 32u;
+            const uint32_t samples = sets / step;
+            fprintf(stderr, "  ijc0 occ (non-empty/live w0/w1):");
+            for (int t = 0; t < HV_IJC_TABLES; t++) {
+                if (!(used & (1u << t))) continue;
+                const uint64_t *tab = p0->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8);
+                uint32_t n0 = 0, n1 = 0, l0 = 0, l1 = 0;
+                int kern = t & 1;
+                uint64_t kgen = __atomic_load_n(&c0->kernel_gen, __ATOMIC_RELAXED);
+                for (uint32_t s_i = 0; s_i < sets; s_i += step) {
+                    uint64_t t0 = __atomic_load_n(&tab[s_i * 4], __ATOMIC_RELAXED);
+                    uint64_t t1 = __atomic_load_n(&tab[s_i * 4 + 2], __ATOMIC_RELAXED);
+                    if (t0) {
+                        n0++;
+                        uint32_t cid = (uint32_t)(t0 >> 48);
+                        int live = kern ? (cid ^ 0xffffu) == kgen : (cid && __atomic_load_n(&c0->asid_cid[__atomic_load_n(&c0->cid_asid[cid], __ATOMIC_RELAXED)], __ATOMIC_RELAXED) == cid);
+                        if (!kern && !live && cid)
+                            for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++) {
+                                uint16_t scid = __atomic_load_n(&p0->shared_ijc[g].cid, __ATOMIC_RELAXED);
+                                if (scid && cid == scid) { live = 1; break; }
+                            }
+                        if (live) l0++;
+                    }
+                    if (t1) {
+                        n1++;
+                        uint32_t cid = (uint32_t)(t1 >> 48);
+                        int live = kern ? (cid ^ 0xffffu) == kgen : (cid && __atomic_load_n(&c0->asid_cid[__atomic_load_n(&c0->cid_asid[cid], __ATOMIC_RELAXED)], __ATOMIC_RELAXED) == cid);
+                        if (!kern && !live && cid)
+                            for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++) {
+                                uint16_t scid = __atomic_load_n(&p0->shared_ijc[g].cid, __ATOMIC_RELAXED);
+                                if (scid && cid == scid) { live = 1; break; }
+                            }
+                        if (live) l1++;
+                    }
+                }
+                fprintf(stderr, " t%d=%.0f/%.0f%%(live %.0f/%.0f%%)", t,
+                        100.0 * n0 / samples, 100.0 * n1 / samples,
+                        100.0 * l0 / samples, 100.0 * l1 / samples);
+            }
+            fprintf(stderr, "\n");
+        }
         fprintf(stderr, "  misses at: RET %.0fK/s, BR/BLR %.0fK/s, B/BL %.0fK/s, conditional %.0fK/s, MSR %.0fK/s, other %.0fK/s, unknown %.0fK/s\n",
                 RATE(miss_kind[0]) / 1e3, RATE(miss_kind[1]) / 1e3, RATE(miss_kind[2]) / 1e3, RATE(miss_kind[3]) / 1e3,
                 RATE(miss_kind[4]) / 1e3, RATE(miss_kind[5]) / 1e3, RATE(miss_kind[6]) / 1e3);

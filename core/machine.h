@@ -121,6 +121,7 @@ typedef struct HvStats {
     uint64_t shared_stash_restores, shared_stash_entries; /* Shared TLB stash: switches restored across kernel/idle, entries restored */
     uint64_t shared_ijc_hits, shared_ijc_misses;    /* HV_SHARED_IJC: switches that used shared_cid vs fell back to private salt */
     uint64_t shared_ijc_priv_skips, shared_ijc_range_drops; /* HV_SHARED_IJC: fills skipped due to priv[], groups dropped by range TLBI */
+    uint64_t sr_flush_skipped; /* local switch-path TLBI RVAAE1 [0x180000000, 0x300000000) skipped */
     uint64_t stash_stale;     /* process switches that found the stash dropped by a TLBI meanwhile */
     uint64_t slow_why[6];
     uint64_t small_pages;     /* of the TLB misses above: the guest maps the page with a granule under 16 KB (4 KB), which the TLB cannot hold */
@@ -145,6 +146,8 @@ typedef struct HvStats {
     uint64_t kernel_ranges;   /* big kernel-range TLBIs, dropped by range rather than with everything */
     uint64_t tlb_range_flushes; /* and that dropped only the TLB entries in the range */     /* of hv_ijc_resolve's lookups, ones that walked for the target page */   /* hv_ijc_resolve could not: chaining off/odd target, filters full, no TLB entry, block not made yet */   /* the same for hv_ijc_resolve's fills */
     uint64_t fill_kind[4];    /* ijc fills into an empty slot, over another live salt, over the same salt, over a dead salt */
+    uint64_t ijc_dead_w0[2];  /* hv_ijc_fill saw dead way-0: [0] way-1 empty, [1] kept non-empty way-1 */
+    uint64_t reset5_why[4];   /* reset_why[5] causes: [0] drop_va nlog, [1] drop_range nlog, [2] range>4096/no-asid, [3] range hits>64 */
     uint64_t flush_why[8];
     uint64_t flush_after_switch[4];
     uint64_t flush_checked, flush_check_entries, flush_check_bad, flush_check_af; /* HV_SWITCH_FLUSH=2: flushes checked, entries walked, out of date (the flush was done), only the access flag */
@@ -270,6 +273,7 @@ typedef struct HvPerCpu {
         uint64_t l2[256];      /* snapshot of 256 x 32 MB L2 descriptors for [0x180000000, 0x380000000) */
         uint16_t *slot;        /* HV_SHARED_TLB_CAP entries */
         HvTlbEntry *ent;       /* HV_SHARED_TLB_CAP entries */
+        uint8_t chunk[HV_SHARED_TLB_CAP]; /* cached 32 MB shared-region chunk [0..127] */
         uint64_t pg_bloom[HV_STASH_BLOOM_WORDS];
     } shared_tlb[HV_SHARED_TLB_SLOTS];
     uint64_t shared_tlb_clock;
@@ -338,11 +342,19 @@ typedef struct HvColdVaChunk {
     uint64_t *slabs[HV_COLD_VA_SLABS]; /* ((end_off - 1) << 46) | ((b->va >> 2) & ((1ull << 46) - 1)) */
 } HvColdVaChunk;
 
-/* What a chainable exit goes to, kept once per slot (hv_chain_thunk reads it). */
+/* What a chainable exit goes to, kept once per slot (hv_chain_thunk reads it).
+   Packed into 8 bytes: bits [63:56] = flags (HV_BLOCK_EL1..PAN), bits [55:0] = canonical
+   56-bit target VA (sign-extended from bit 55 on unpack in enter.S). Halves slot_info from
+   102.4 MiB to 51.2 MiB and doubles entries per 64-byte cache line (4 -> 8). */
 typedef struct HvExitInfo {
-    uint32_t flags, zero;
-    uint64_t target;
+    uint64_t packed;
 } HvExitInfo;
+_Static_assert(sizeof(HvExitInfo) == 8, "HvExitInfo layout used by host/enter.S");
+_Static_assert((HV_BLOCK_EL1 | HV_BLOCK_FPOFF | HV_BLOCK_SPX | HV_BLOCK_PAN) <= 0xffu,
+               "HvExitInfo flags must fit in bits [63:56]");
+static inline HvExitInfo hv_exit_pack(uint32_t flags, uint64_t target) {
+    return (HvExitInfo){((uint64_t)(flags & 0xffu) << 56) | (target & ((1ull << 56) - 1))};
+}
 
 typedef struct HvMachine {
     int locks_initialized;
@@ -395,6 +407,7 @@ typedef struct HvMachine {
     int log;             /* 1: unknown sysregs, undefined instructions, unmapped accesses; 2: also every exception */
     int slow_mem;        /* tests: send every load and store through hv_mem_emulate */
     uint64_t switch_flush_pc[4]; /* HV_SWITCH_FLUSH=3: PCs of the TLBI VMALLE1s seen within 20 us of a TTBR0 change (xnu's pmap switch) */
+    uint64_t sr_flush_pc[4];     /* local TLBI RVAAE1 [0x180000000, 0x300000000) PCs seen within 200 us of a TTBR0 change */
     uint64_t stat_slow_mem; /* hv_mem_emulate calls */
     uint64_t access_pc;  /* guest PC of the load/store being emulated, for logs */
     uint64_t watch_va;   /* debugging: log every write that touches this guest VA (0: off) */

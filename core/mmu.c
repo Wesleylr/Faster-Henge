@@ -555,6 +555,24 @@ static void ijc_update_shared(HvCpu *cpu) {
     cpu->ijc_shared_salt = (uint64_t)pcs->shared_ijc[slot].cid << 48;
 }
 
+/* Must run inside meta_begin/meta_end and only when nasid_log == HV_ASID_LOG.
+   Drops dead ASIDs (cleared by hv_ijc_drop_asid) and duplicates in place without libc
+   so normal churn never overflows HV_ASID_LOG and triggers whole-user-half IJC resets. */
+static void asid_log_compact(HvCpu *cpu) {
+    uint32_t n = cpu->nasid_log;
+    if (n > HV_ASID_LOG) return;
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint16_t a = cpu->asid_log[i];
+        if (!cpu->asid_cid[a]) continue;
+        int dup = 0;
+        for (uint32_t j = 0; j < out; j++)
+            if (cpu->asid_log[j] == a) { dup = 1; break; }
+        if (!dup) cpu->asid_log[out++] = a;
+    }
+    cpu->nasid_log = out;
+}
+
 void hv_ijc_switch(HvCpu *cpu) {
     meta_begin(cpu->pc_state);
     int asid = current_asid(cpu);
@@ -566,12 +584,17 @@ void hv_ijc_switch(HvCpu *cpu) {
         return;
     }
     uint64_t base = cpu->ttbr0_el1 & OA_MASK & ~1ull;
-    if (!cpu->asid_cid[asid] || cpu->asid_base[asid] != base) {
-        cpu->asid_cid[asid] = fresh_cid(cpu);
+    uint16_t had = cpu->asid_cid[asid];
+    if (!had || cpu->asid_base[asid] != base) {
+        if (!had && cpu->nasid_log == HV_ASID_LOG) asid_log_compact(cpu);
+        uint16_t ncid = fresh_cid(cpu);
+        cpu->asid_cid[asid] = ncid;
         cpu->asid_base[asid] = base;
-        cpu->cid_asid[cpu->asid_cid[asid]] = (uint16_t)asid;
-        if (cpu->nasid_log < HV_ASID_LOG) cpu->asid_log[cpu->nasid_log] = (uint16_t)asid;
-        if (cpu->nasid_log <= HV_ASID_LOG) cpu->nasid_log++;
+        cpu->cid_asid[ncid] = (uint16_t)asid;
+        if (!had || !cpu->nasid_log) {
+            if (cpu->nasid_log < HV_ASID_LOG) cpu->asid_log[cpu->nasid_log] = (uint16_t)asid;
+            if (cpu->nasid_log <= HV_ASID_LOG) cpu->nasid_log++;
+        }
     }
     cpu->ijc_salt[0] = (uint64_t)cpu->asid_cid[asid] << 48;
     ijc_update_shared(cpu);
@@ -831,6 +854,7 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
                     uint32_t nlog = __atomic_load_n(&cpu->nasid_log, __ATOMIC_ACQUIRE);
                     if (nlog > HV_ASID_LOG) {
                         if (remote) return -1;
+                        if (m->stats_interval) m->stats.reset5_why[0]++;
                         m->stats.reset_why[5]++;
                         hv_ijc_reset(cpu, 0);
                     } else {
@@ -915,43 +939,146 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
     if (!m) return;
     if (asid < 0) { /* every address space */
         ret_new(cpu, 0);
+        if (!len || va + len < va) return;
         uint64_t first = va >> HV_TLB_PAGE_BITS, last = (va + len - 1) >> HV_TLB_PAGE_BITS;
         uint64_t npages = last - first + 1;
-        if (cpu->pc_state && current_asid(cpu) >= 0 && npages <= 4096 && cpu->nasid_log <= HV_ASID_LOG) {
+        if (cpu->pc_state && current_asid(cpu) >= 0 && cpu->nasid_log <= HV_ASID_LOG) {
             HvPerCpu *pcs = cpu->pc_state;
-            uint32_t hits = 0;
-            for (uint64_t p = first; p <= last && hits <= 64; p++) {
-                uint32_t h = (uint32_t)p & 0xffff;
-                if (pcs->ijc_pages[0][h >> 6] >> (h & 63) & 1) hits++;
-            }
-            if (hits == 0) {
-                if (m->stats_interval) m->stats.range_spared++;
-                return;
-            }
-            if (hits <= 64) {
-                for (uint64_t p = first; p <= last; p++) {
+            if (npages <= 4096) {
+                uint32_t hits = 0;
+                for (uint64_t p = first; p <= last && hits <= 64; p++) {
                     uint32_t h = (uint32_t)p & 0xffff;
-                    if (!(pcs->ijc_pages[0][h >> 6] >> (h & 63) & 1)) continue;
-                    uint64_t pg = p << HV_TLB_PAGE_BITS;
-                    for (uint32_t k = 0; k < cpu->nasid_log; k++) {
-                        uint32_t cid = cpu->asid_cid[cpu->asid_log[k]];
-                        if (cid && ucode_has(pcs, cid, pg)) {
-                            m->stats.reset_why[2]++;
-                            ijc_clear_page(cpu, pg, 0, (uint64_t)cid << 48, 1);
-                        }
-                    }
-                    if (hv_va_in_shared_ijc(pg)) {
-                        for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++) {
-                            uint16_t scid = pcs->shared_ijc[g].cid;
-                            if (scid && ucode_has(pcs, scid, pg)) {
+                    if (pcs->ijc_pages[0][h >> 6] >> (h & 63) & 1) hits++;
+                }
+                if (hits == 0) {
+                    if (m->stats_interval) m->stats.range_spared++;
+                    return;
+                }
+                if (hits <= 64) {
+                    for (uint64_t p = first; p <= last; p++) {
+                        uint32_t h = (uint32_t)p & 0xffff;
+                        if (!(pcs->ijc_pages[0][h >> 6] >> (h & 63) & 1)) continue;
+                        uint64_t pg = p << HV_TLB_PAGE_BITS;
+                        for (uint32_t k = 0; k < cpu->nasid_log; k++) {
+                            uint32_t cid = cpu->asid_cid[cpu->asid_log[k]];
+                            if (cid && ucode_has(pcs, cid, pg)) {
                                 m->stats.reset_why[2]++;
-                                ijc_clear_page(cpu, pg, 0, (uint64_t)scid << 48, 1);
+                                ijc_clear_page(cpu, pg, 0, (uint64_t)cid << 48, 1);
+                            }
+                        }
+                        if (hv_va_in_shared_ijc(pg)) {
+                            for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++) {
+                                uint16_t scid = pcs->shared_ijc[g].cid;
+                                if (scid && ucode_has(pcs, scid, pg)) {
+                                    m->stats.reset_why[2]++;
+                                    ijc_clear_page(cpu, pg, 0, (uint64_t)scid << 48, 1);
+                                }
                             }
                         }
                     }
+                    return;
                 }
-                return;
+                if (m->stats_interval) m->stats.reset5_why[3]++;
+            } else {
+                /* Range > 64 MB: check each live cid and shared_ijc group via cid_chunks[]
+                   (32 MB granularity mod 8 GB) instead of wiping the whole user IJC + shared_ijc. */
+                uint64_t c0 = va >> 25, c1 = (va + len - 1) >> 25;
+                if (c1 - c0 < 255) {
+                    uint64_t rmask[4] = {0, 0, 0, 0};
+                    for (uint64_t c = c0; c <= c1; c++)
+                        rmask[(c & 255) >> 6] |= 1ull << (c & 63);
+                    int cur_asid = current_asid(cpu);
+                    int need_switch = 0;
+                    uint32_t dropped_p = 0, dropped_s = 0, cleared_p = 0;
+                    for (uint32_t k = 0; k < cpu->nasid_log; k++) {
+                        uint16_t a = cpu->asid_log[k];
+                        uint32_t cid = cpu->asid_cid[a];
+                        if (!cid) continue;
+                        const uint64_t *cc = pcs->cid_chunks[cid];
+                        if (!((cc[0] & rmask[0]) | (cc[1] & rmask[1]) | (cc[2] & rmask[2]) | (cc[3] & rmask[3])))
+                            continue;
+                        uint64_t sn = 0;
+                        for (uint64_t c = c0; c <= c1 && sn < 2048; c++)
+                            if (cc[(c & 255) >> 6] >> (c & 63) & 1) {
+                                uint64_t pa = c << 11 > first ? c << 11 : first;
+                                uint64_t pb = ((c + 1) << 11) - 1 < last ? ((c + 1) << 11) - 1 : last;
+                                sn += pb - pa + 1;
+                            }
+                        if (sn >= 2048) {
+                            meta_begin(pcs);
+                            cpu->asid_cid[a] = 0;
+                            meta_end(pcs);
+                            if (m->stats_interval) m->stats.ijc_reset_kind[3]++;
+                            dropped_p++;
+                            if (a == cur_asid) need_switch = 1;
+                        } else if (sn > 0) {
+                            uint64_t psalt = (uint64_t)cid << 48;
+                            for (uint64_t c = c0; c <= c1; c++) {
+                                if (!(cc[(c & 255) >> 6] >> (c & 63) & 1)) continue;
+                                uint64_t pa = c << 11 > first ? c << 11 : first;
+                                uint64_t pb = ((c + 1) << 11) - 1 < last ? ((c + 1) << 11) - 1 : last;
+                                for (uint64_t p = pa; p <= pb; p++)
+                                    if (ucode_has(pcs, cid, p << HV_TLB_PAGE_BITS)) {
+                                        m->stats.reset_why[2]++;
+                                        ijc_clear_page(cpu, p << HV_TLB_PAGE_BITS, 0, psalt, 1);
+                                        cleared_p++;
+                                    }
+                            }
+                        }
+                    }
+                    uint64_t sh_lo = SHARED_IJC_LO;
+                    uint64_t sh_hi = SHARED_IJC_LO + ((uint64_t)SHARED_IJC_CHUNKS << 25);
+                    if (va < sh_hi && va + len > sh_lo) {
+                        uint64_t lo = va > sh_lo ? va : sh_lo;
+                        uint64_t hi = va + len < sh_hi ? va + len : sh_hi;
+                        uint64_t sfirst = lo >> HV_TLB_PAGE_BITS, slast = (hi - 1) >> HV_TLB_PAGE_BITS;
+                        uint64_t sc0 = lo >> 25, sc1 = (hi - 1) >> 25;
+                        for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++) {
+                            uint32_t scid = pcs->shared_ijc[g].cid;
+                            if (!scid) continue;
+                            const uint64_t *cc = pcs->cid_chunks[scid];
+                            uint64_t sn = 0;
+                            for (uint64_t c = sc0; c <= sc1 && sn < 4096; c++)
+                                if (cc[(c & 255) >> 6] >> (c & 63) & 1) {
+                                    uint64_t pa = c << 11 > sfirst ? c << 11 : sfirst;
+                                    uint64_t pb = ((c + 1) << 11) - 1 < slast ? ((c + 1) << 11) - 1 : slast;
+                                    sn += pb - pa + 1;
+                                }
+                            if (sn >= 4096) {
+                                uint64_t ssalt = (uint64_t)scid << 48;
+                                meta_begin(pcs);
+                                /* Drop only cid (invalidates all cached targets in this group); keep valid/l2/confirmed/priv
+                                   intact so shared_tlb and the next switch don't lose all 114 confirmed chunks. */
+                                pcs->shared_ijc[g].cid = 0;
+                                meta_end(pcs);
+                                if (m->stats_interval) m->stats.shared_ijc_range_drops++;
+                                dropped_s++;
+                                if (ssalt == cpu->ijc_shared_salt) need_switch = 1;
+                            } else if (sn > 0) {
+                                uint64_t ssalt = (uint64_t)scid << 48;
+                                for (uint64_t c = sc0; c <= sc1; c++) {
+                                    if (!(cc[(c & 255) >> 6] >> (c & 63) & 1)) continue;
+                                    uint64_t pa = c << 11 > sfirst ? c << 11 : sfirst;
+                                    uint64_t pb = ((c + 1) << 11) - 1 < slast ? ((c + 1) << 11) - 1 : slast;
+                                    for (uint64_t p = pa; p <= pb; p++)
+                                        if (ucode_has(pcs, scid, p << HV_TLB_PAGE_BITS)) {
+                                            m->stats.reset_why[2]++;
+                                            ijc_clear_page(cpu, p << HV_TLB_PAGE_BITS, 0, ssalt, 1);
+                                            cleared_p++;
+                                        }
+                                }
+                            }
+                        }
+                    }
+                    if (need_switch) hv_ijc_switch(cpu);
+                    if (!dropped_p && !dropped_s && !cleared_p && m->stats_interval)
+                        m->stats.range_spared++;
+                    return;
+                }
+                if (m->stats_interval) m->stats.reset5_why[2]++;
             }
+        } else if (m->stats_interval) {
+            m->stats.reset5_why[cpu->nasid_log > HV_ASID_LOG ? 1 : 2]++;
         }
         m->stats.reset_why[5]++;
         hv_ijc_reset(cpu, 0);
@@ -1062,8 +1189,7 @@ static void stash_drop(HvPerCpu *p, int asid);
 /* Say where, so that the page becoming code drops just this entry (or, if
    this CPU now maps it writable twice, makes the protector scan). The check
    that must follow, after a full fence, is write_guard's last two lines. */
-static void write_hint(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code) {
-    uint64_t *hint = &ram->whint[(size_t)cpu->index * ram->npages + pg];
+static inline void write_hint_at(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code, uint64_t *hint) {
     uint64_t old = __atomic_load_n(hint, __ATOMIC_RELAXED);
     if (old & HV_WHINT_MANY) return;
     uint64_t mine = (uint64_t)code + 1;
@@ -1087,6 +1213,10 @@ static void write_hint(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code) {
             now = HV_WHINT_MANY;
     }
     __atomic_store_n(hint, now, __ATOMIC_RELAXED);
+}
+
+static void write_hint(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code) {
+    write_hint_at(cpu, ram, pg, code, &ram->whint[(size_t)cpu->index * ram->npages + pg]);
 }
 
 static void write_guard(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code, HvTlbEntry *e) {
@@ -1801,7 +1931,21 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
     }
     uint64_t tag = b->va ^ salt;
     uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
-    if (ent[0] != tag && ent[0]) ent[2] = ent[0], ent[3] = ent[1]; /* way 0's goes to way 1 (over this one's, if there) */
+    uint64_t old0 = ent[0];
+    if (old0 != tag && old0) {
+        /* Only demote way 0 to way 1 when way 0's salt is still live; replacing a dead
+           way 0 in place preserves a live entry sitting in way 1. */
+        uint32_t c0 = (uint32_t)(old0 >> 48);
+        int live = kernel ? (c0 ^ 0xffffu) == cpu->kernel_gen : (c0 && cpu->asid_cid[cpu->cid_asid[c0]] == c0);
+        if (!kernel && !live && c0)
+            for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++)
+                if (pcs->shared_ijc[g].cid && c0 == pcs->shared_ijc[g].cid) { live = 1; break; }
+        if (live) {
+            ent[2] = old0, ent[3] = ent[1]; /* way 0's goes to way 1 (over this one's, if there) */
+        } else if (m->stats_interval) {
+            m->stats.ijc_dead_w0[ent[2] ? 1 : 0]++;
+        }
+    }
     ent[0] = tag;
     ent[1] = (uint64_t)(uintptr_t)b->code;
     pcs->ijc_tables_used |= 1u << (b->flags & (HV_IJC_TABLES - 1));
@@ -2511,6 +2655,8 @@ static int user_entry(const HvTlbEntry *e) {
 }
 
 static HvRam *ram_of_host(HvMachine *m, const uint8_t *host) {
+    HvRam *mr = m->main_ram;
+    if (mr && (uint64_t)(host - mr->host) < mr->size) return mr;
     for (int i = 0; i < m->nram; i++)
         if ((uint64_t)(host - m->ram[i].host) < m->ram[i].size) return &m->ram[i];
     return NULL;
@@ -2613,10 +2759,9 @@ static uint64_t user_l2_table(HvCpu *cpu, uint64_t ttbr0, uint64_t *attrs) {
     return t;
 }
 
-/* Chunks (bit c: SHARED_LO + c * 32 MB) that old and now reach through the same level 2 entry. */
-static int shared_chunks(HvCpu *cpu, uint64_t old, uint64_t now, uint64_t keep[SHARED_CHUNKS / 64]) {
+/* Chunks (bit c: SHARED_LO + c * 32 MB) that resolved L2 tables to and tn share. */
+static int shared_chunks_l2(HvCpu *cpu, uint64_t to, uint64_t ao, uint64_t tn, uint64_t an, uint64_t keep[SHARED_CHUNKS / 64]) {
     for (int i = 0; i < SHARED_CHUNKS / 64; i++) __atomic_store_n(&keep[i], 0, __ATOMIC_RELAXED);
-    uint64_t ao = 0, an = 0, to = user_l2_table(cpu, old, &ao), tn = user_l2_table(cpu, now, &an);
     if (!to || !tn || ao != an || to == tn) return 0; /* the same table: the same process, nothing to compare */
     const uint64_t base_off = (SHARED_LO >> 25) * 8;
     const uint64_t bytes = (uint64_t)SHARED_CHUNKS * 8;
@@ -2631,12 +2776,6 @@ static int shared_chunks(HvCpu *cpu, uint64_t old, uint64_t now, uint64_t keep[S
         if (a == b && (a & 1)) keep[c / 64] |= 1ull << (c % 64), any = 1;
     }
     return any;
-}
-
-static int entry_kept(const HvTlbEntry *e, const uint64_t keep[SHARED_CHUNKS / 64]) {
-    uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) : e->write_tag + HV_TLB_ADJ;
-    uint64_t c = ((tag & 0x00ffffffffffffffull) - SHARED_LO) >> 25;
-    return c < SHARED_CHUNKS && (keep[c / 64] >> (c % 64) & 1);
 }
 
 /* Snapshot a process's 128 dyld shared-region L2 descriptors [0x180000000, 0x280000000)
@@ -2657,36 +2796,32 @@ static int snapshot_confirmed_shared_l2(HvCpu *cpu, uint64_t l2_pa, uint64_t att
     int any = 0;
     for (int g = 0; g < HV_SHARED_IJC_GROUPS; g++) {
         if (!pcs->shared_ijc[g].valid || pcs->shared_ijc[g].l1_attrs != attrs) continue;
-        uint64_t cm0 = pcs->shared_ijc[g].confirmed[0] & ~pcs->shared_ijc[g].priv[0];
-        uint64_t cm1 = pcs->shared_ijc[g].confirmed[1] & ~pcs->shared_ijc[g].priv[1];
-        if (!(cm0 | cm1)) continue;
-        for (uint32_t c = 0; c < SHARED_IJC_CHUNKS; c++) {
-            uint64_t bit = 1ull << (c & 63);
-            if (!((c < 64 ? cm0 : cm1) & bit)) continue;
-            uint64_t d = out[c];
-            if ((d & 1) && d == pcs->shared_ijc[g].l2[c]) {
-                conf_mask[c >> 6] |= bit;
-                any = 1;
+        uint64_t cm[2] = {
+            pcs->shared_ijc[g].confirmed[0] & ~pcs->shared_ijc[g].priv[0],
+            pcs->shared_ijc[g].confirmed[1] & ~pcs->shared_ijc[g].priv[1],
+        };
+        const uint64_t *gl2 = pcs->shared_ijc[g].l2;
+        for (int w = 0; w < 2; w++) {
+            uint64_t bits = cm[w];
+            while (bits) {
+                int b = __builtin_ctzll(bits);
+                uint32_t c = (uint32_t)(w * 64 + b);
+                uint64_t d = out[c];
+                if ((d & 1) && d == gl2[c]) {
+                    conf_mask[w] |= 1ull << b;
+                    any = 1;
+                }
+                bits &= bits - 1;
             }
         }
     }
     return any;
 }
 
-static inline int entry_in_shared_mask(const HvTlbEntry *e, const uint64_t mask[2]) {
-    /* Only immutable (read-only / exec) entries from confirmed nested dyld chunks. */
-    if (e->write_tag != HV_TLB_INVALID) return 0;
-    uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ
-                 : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend)
-                                                 : HV_TLB_INVALID;
-    if (tag == HV_TLB_INVALID) return 0;
-    uint64_t c = ((tag & 0x00ffffffffffffffull) - SHARED_IJC_LO) >> 25;
-    return c < SHARED_IJC_CHUNKS && ((mask[c >> 6] >> (c & 63)) & 1);
-}
-
 /* Fast body for hv_tlb_switch_user (and hv_ttbr0_fast): assumes p != NULL,
    current_asid >= 0, !no_stash, and nuser_fills <= HV_USER_FILLS. Calls no libc. */
-static void tlb_switch_user_fast_body(HvCpu *cpu, uint64_t old, uint64_t now) {
+static inline __attribute__((always_inline)) void
+tlb_switch_user_impl(HvCpu *cpu, uint64_t old, uint64_t now, int tmajor) {
     HvPerCpu *p = cpu->pc_state;
     HvMachine *m = cpu->m;
     uint32_t n = cpu->nuser_fills;
@@ -2696,7 +2831,9 @@ static void tlb_switch_user_fast_body(HvCpu *cpu, uint64_t old, uint64_t now) {
     uint64_t ao = 0, an = 0;
     uint64_t to = sk_on && old ? user_l2_table(cpu, old, &ao) : 0;
     uint64_t tn = sk_on && now ? user_l2_table(cpu, now, &an) : 0;
-    int keeping = sk_on && old && n <= HV_USER_FILLS && to && tn && ao == an && to != tn && shared_chunks(cpu, old, now, keep);
+    int keeping = sk_on && old && n <= HV_USER_FILLS && to && tn && ao == an && to != tn && shared_chunks_l2(cpu, to, ao, tn, an, keep);
+    uint64_t keep0 = keeping ? keep[0] : 0;
+    uint64_t keep1 = keeping ? keep[1] : 0;
     m->stats.tlb_flushes++;
     cpu->nuser_fills = 0;
     HvTlbStash *s = NULL;
@@ -2740,66 +2877,103 @@ static void tlb_switch_user_fast_body(HvCpu *cpu, uint64_t old, uint64_t now) {
         }
         save_shared_slot = best >= 0 ? best : empty >= 0 ? empty : lru;
     }
+    uint64_t conf0 = conf_mask[0], conf1 = conf_mask[1];
     uint32_t k = 0;
     uint32_t nkept = 0;
+    HvTlbEntry *tlb = cpu->tlb;
+    uint16_t *ufills = cpu->user_fills;
+    uint16_t *six = cpu->stash_ix;
+    HvL1TlbEntry (*l1)[HV_L1_TLB_SIZE] = cpu->l1_tlb;
     if (n <= HV_USER_FILLS) {
-        int has_shared_entries = 0;
+        int shared_started = 0;
+        uint16_t *sh_slot = NULL;
+        HvTlbEntry *sh_ent = NULL;
+        uint8_t *sh_chunk = NULL;
+        uint64_t *sh_bloom = NULL;
         if (save_shared_slot >= 0) {
-            for (uint32_t i = 0; i < n; i++) {
-                HvTlbEntry *e = &cpu->tlb[0] + cpu->user_fills[i];
-                if (user_entry(e) && entry_in_shared_mask(e, conf_mask)) { has_shared_entries = 1; break; }
-            }
-            if (!has_shared_entries) save_shared_slot = -1;
-            else {
-                __atomic_store_n(&p->shared_tlb[save_shared_slot].valid, 0, __ATOMIC_SEQ_CST);
-                memset(p->shared_tlb[save_shared_slot].pg_bloom, 0, sizeof p->shared_tlb[save_shared_slot].pg_bloom);
-            }
+            sh_slot = p->shared_tlb[save_shared_slot].slot;
+            sh_ent = p->shared_tlb[save_shared_slot].ent;
+            sh_chunk = p->shared_tlb[save_shared_slot].chunk;
+            sh_bloom = p->shared_tlb[save_shared_slot].pg_bloom;
         }
+        uint16_t *s_slot = s ? s->slot : NULL;
+        HvTlbEntry *s_ent = s ? s->ent : NULL;
+        uint64_t *s_bloom = s ? s->pg_bloom : NULL;
+        const uint64_t inv = HV_TLB_INVALID;
         for (uint32_t i = 0; i < n; i++) {
-            uint16_t code = cpu->user_fills[i];
-            HvTlbEntry *e = &cpu->tlb[0] + code;
-            if (!user_entry(e)) continue;
-            if (keeping && entry_kept(e, keep)) {
-                if (cpu->stash_ix[code] != 0xffff) {
-                    cpu->stash_ix[code] = 0xffff;
-                    cpu->user_fills[nkept++] = code;
+            if (i + 16 < n) {
+                uint16_t pf_code = ufills[i + 16];
+                __builtin_prefetch(tlb + pf_code, 1, 3);
+                __builtin_prefetch(six + pf_code, 1, 3);
+            }
+            uint16_t code = ufills[i];
+            HvTlbEntry *e = tlb + code;
+            uint64_t rt = e->read_tag, wt = e->write_tag, xt = e->exec_tag;
+            if (((rt ^ inv) | (wt ^ inv) | (xt ^ inv)) == 0) continue;
+            uint64_t tag = rt != inv ? rt + HV_TLB_ADJ
+                         : xt != inv ? hv_exec_key(xt, e->addend)
+                                     : wt + HV_TLB_ADJ;
+            if ((tag >> 55) & 1) continue;
+            uint64_t sh_c = ((tag & 0x00ffffffffffffffull) - SHARED_IJC_LO) >> 25;
+            if (keeping && sh_c < SHARED_CHUNKS && (((sh_c < 64 ? keep0 : keep1) >> (sh_c & 63)) & 1)) {
+                if (six[code] != 0xffff) {
+                    six[code] = 0xffff;
+                    ufills[nkept++] = code;
                 }
                 continue;
             }
+            uint32_t l2s = tmajor ? (code & (HV_TLB_SIZE - 1)) : (code >> 2);
+            int tbl = tmajor ? (code >> HV_TLB_BITS) : (code & 3);
+            if (tbl < 3) {
+                __builtin_prefetch(&l1[tbl * 2][l2s], 1, 3);
+                __builtin_prefetch(&l1[tbl * 2 + 1][l2s], 1, 3);
+            }
             int saved_shared = 0;
-            if (save_shared_slot >= 0 && entry_in_shared_mask(e, conf_mask)) {
-                uint32_t at = cpu->stash_ix[code];
+            if (save_shared_slot >= 0 && wt == inv && sh_c < SHARED_IJC_CHUNKS &&
+                (((sh_c < 64 ? conf0 : conf1) >> (sh_c & 63)) & 1)) {
+                if (!shared_started) {
+                    shared_started = 1;
+                    __atomic_store_n(&p->shared_tlb[save_shared_slot].valid, 0, __ATOMIC_SEQ_CST);
+                    memset(sh_bloom, 0, sizeof p->shared_tlb[save_shared_slot].pg_bloom);
+                }
+                uint32_t at = six[code];
                 if (at & 0x8000u) {
-                    p->shared_tlb[save_shared_slot].ent[(at & 0x7fffu) - 1] = *e;
-                    stash_bloom_add(p->shared_tlb[save_shared_slot].pg_bloom, e);
+                    uint32_t idx = (at & 0x7fffu) - 1;
+                    sh_ent[idx] = *e;
+                    sh_chunk[idx] = (uint8_t)sh_c;
+                    stash_bloom_add(sh_bloom, e);
                     saved_shared = 1;
                 } else if (!at && sk < HV_SHARED_TLB_CAP) {
-                    p->shared_tlb[save_shared_slot].slot[sk] = code;
-                    p->shared_tlb[save_shared_slot].ent[sk] = *e;
-                    stash_bloom_add(p->shared_tlb[save_shared_slot].pg_bloom, e);
-                    cpu->stash_ix[code] = (uint16_t)(0x8000u | ++sk);
+                    sh_slot[sk] = code;
+                    sh_ent[sk] = *e;
+                    sh_chunk[sk] = (uint8_t)sh_c;
+                    stash_bloom_add(sh_bloom, e);
+                    six[code] = (uint16_t)(0x8000u | ++sk);
                     saved_shared = 1;
                 }
             }
             if (!saved_shared && s) {
-                uint32_t at = cpu->stash_ix[code];
+                uint32_t at = six[code];
                 if (at && !(at & 0x8000u)) {
-                    s->ent[at - 1] = *e;
-                    stash_bloom_add(s->pg_bloom, e);
+                    s_ent[at - 1] = *e;
+                    stash_bloom_add(s_bloom, e);
                 } else if (!at && k < HV_STASH_CAP) {
-                    s->slot[k] = code;
-                    s->ent[k] = *e;
-                    stash_bloom_add(s->pg_bloom, e);
-                    cpu->stash_ix[code] = (uint16_t)++k;
+                    s_slot[k] = code;
+                    s_ent[k] = *e;
+                    stash_bloom_add(s_bloom, e);
+                    six[code] = (uint16_t)++k;
                 }
             }
             tlb_ent_clear(e);
-            l1_drop_code(cpu, code);
+            if (tbl < 3) {
+                l1[tbl * 2][l2s].tag = inv;
+                l1[tbl * 2 + 1][l2s].tag = inv;
+            }
         }
         if (s)
-            for (uint32_t i = 0; i < k; i++) cpu->stash_ix[s->slot[i]] = 0;
-        if (save_shared_slot >= 0) {
-            for (uint32_t i = 0; i < sk; i++) cpu->stash_ix[p->shared_tlb[save_shared_slot].slot[i]] = 0;
+            for (uint32_t i = 0; i < k; i++) six[s_slot[i]] = 0;
+        if (shared_started) {
+            for (uint32_t i = 0; i < sk; i++) six[sh_slot[i]] = 0;
             p->shared_tlb[save_shared_slot].n = sk;
             p->shared_tlb[save_shared_slot].l1_attrs = ao;
             p->shared_tlb[save_shared_slot].used = ++p->shared_tlb_clock;
@@ -2807,7 +2981,7 @@ static void tlb_switch_user_fast_body(HvCpu *cpu, uint64_t old, uint64_t now) {
             p->shared_tlb[save_shared_slot].saved_gen = __atomic_load_n(&p->shared_tlb[save_shared_slot].gen, __ATOMIC_SEQ_CST);
             __atomic_store_n(&p->shared_tlb[save_shared_slot].valid, 1, __ATOMIC_SEQ_CST);
         }
-        for (uint32_t i = 0; i < nkept; i++) cpu->stash_ix[cpu->user_fills[i]] = 0;
+        for (uint32_t i = 0; i < nkept; i++) six[ufills[i]] = 0;
     } else {
         for (uint32_t i = 0; i < HV_TLB_SIZE; i++)
             for (int t = 0; t < 3; t++) {
@@ -2820,15 +2994,22 @@ static void tlb_switch_user_fast_body(HvCpu *cpu, uint64_t old, uint64_t now) {
                     stash_bloom_add(s->pg_bloom, e);
                 }
                 tlb_ent_clear(e);
-                cpu->l1_tlb[t * 2][i].tag = HV_TLB_INVALID;
-                cpu->l1_tlb[t * 2 + 1][i].tag = HV_TLB_INVALID;
+                l1[t * 2][i].tag = HV_TLB_INVALID;
+                l1[t * 2 + 1][i].tag = HV_TLB_INVALID;
             }
     }
     if (s) s->n = k;
-    cpu->nuser_fills = nkept;
+    uint32_t nu = nkept;
     if (keeping && m->stats_interval) m->stats.shared_keeps++, m->stats.shared_kept += nkept;
 
     struct { HvRam *ram; uint32_t pg; uint16_t slot; } pend[HV_STASH_CAP];
+    const uint64_t inv = HV_TLB_INVALID;
+    HvRam *mr = m->main_ram;
+    const uint8_t *mr_host = mr ? mr->host : NULL;
+    uint64_t mr_size = mr ? mr->size : 0;
+    const uint8_t *mr_code = mr ? mr->code_pages : NULL;
+    size_t cidx = (size_t)cpu->index;
+    uint64_t *mr_whint = mr ? mr->whint + cidx * mr->npages : NULL;
     for (int i = 0; i < HV_STASHES; i++) {
         HvTlbStash *r = &p->stash[i];
         if (r->ttbr0 != now) continue;
@@ -2839,27 +3020,46 @@ static void tlb_switch_user_fast_body(HvCpu *cpu, uint64_t old, uint64_t now) {
             if (m->stats_interval) m->stats.stash_stale++;
             break;
         }
-        uint32_t npend = 0;
-        for (uint32_t j = 0; j < r->n; j++) {
-            const HvTlbEntry *from = &r->ent[j];
-            if (from->read_tag == HV_TLB_INVALID && from->write_tag == HV_TLB_INVALID && from->exec_tag == HV_TLB_INVALID)
+        uint32_t npend = 0, rn = r->n;
+        const uint16_t *rslot = r->slot;
+        const HvTlbEntry *rent = r->ent;
+        for (uint32_t j = 0; j < rn; j++) {
+            if (j + 16 < rn) {
+                __builtin_prefetch(rent + j + 16, 0, 3);
+                __builtin_prefetch(tlb + rslot[j + 16], 1, 3);
+            }
+            const HvTlbEntry *from = rent + j;
+            if (((from->read_tag ^ inv) | (from->write_tag ^ inv) | (from->exec_tag ^ inv)) == 0)
                 continue;
-            uint16_t code = r->slot[j];
-            HvTlbEntry *e = &cpu->tlb[0] + code;
+            uint16_t code = rslot[j];
+            uint32_t l2s = tmajor ? (code & (HV_TLB_SIZE - 1)) : (code >> 2);
+            int tbl = tmajor ? (code >> HV_TLB_BITS) : (code & 3);
+            if (tbl < 3) {
+                __builtin_prefetch(&l1[tbl * 2][l2s], 1, 3);
+                __builtin_prefetch(&l1[tbl * 2 + 1][l2s], 1, 3);
+            }
+            HvTlbEntry *e = tlb + code;
             *e = *from;
-            if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = code;
-            if (cpu->nuser_fills <= HV_USER_FILLS) cpu->nuser_fills++;
+            if (nu < HV_USER_FILLS) ufills[nu] = code;
+            if (nu <= HV_USER_FILLS) nu++;
             int queued = 0;
-            if (e->write_tag != HV_TLB_INVALID) {
+            if (from->write_tag != inv) {
                 const uint8_t *host = (const uint8_t *)(uintptr_t)(from->write_tag + HV_TLB_ADJ + from->addend);
-                HvRam *ram = ram_of_host(m, host);
-                if (!ram) e->write_tag = HV_TLB_INVALID;
+                HvRam *ram;
+                uint64_t off = (uint64_t)(host - mr_host);
+                if (mr && off < mr_size) {
+                    ram = mr;
+                } else {
+                    ram = ram_of_host(m, host);
+                    off = ram ? (uint64_t)(host - ram->host) : 0;
+                }
+                if (!ram) e->write_tag = inv;
                 else {
-                    uint64_t pg = (uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS;
-                    if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED))
-                        e->write_tag = HV_TLB_INVALID;
+                    uint64_t pg = off >> HV_TLB_PAGE_BITS;
+                    const uint8_t *cp = (ram == mr) ? mr_code : ram->code_pages;
+                    if (__atomic_load_n(&cp[pg], __ATOMIC_RELAXED))
+                        e->write_tag = inv;
                     else {
-                        write_hint(cpu, ram, pg, code);
                         pend[npend].ram = ram;
                         pend[npend].pg = (uint32_t)pg;
                         pend[npend++].slot = code;
@@ -2867,29 +3067,48 @@ static void tlb_switch_user_fast_body(HvCpu *cpu, uint64_t old, uint64_t now) {
                     }
                 }
             }
-            if (!queued) {
-                uint32_t l2s = hv_tlb_tmajor ? (code & (HV_TLB_SIZE - 1)) : (code >> 2);
-                int tbl = hv_tlb_tmajor ? (code >> HV_TLB_BITS) : (code & 3);
+            if (!queued && tbl < 3)
+                l1_fill_entry(cpu, l2s, tbl, from);
+        }
+        if (npend) {
+            for (uint32_t q = 0; q < npend; q++) {
+                if (q + 16 < npend) {
+                    HvRam *pr = pend[q + 16].ram;
+                    uint64_t *pwh = (pr == mr) ? (mr_whint + pend[q + 16].pg)
+                                               : &pr->whint[cidx * pr->npages + pend[q + 16].pg];
+                    __builtin_prefetch(pwh, 1, 3);
+                }
+                HvRam *qr = pend[q].ram;
+                uint32_t qpg = pend[q].pg;
+                uint64_t *wh = (qr == mr) ? (mr_whint + qpg) : &qr->whint[cidx * qr->npages + qpg];
+                write_hint_at(cpu, qr, qpg, pend[q].slot, wh);
+            }
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            for (uint32_t q = 0; q < npend; q++) {
+                if (q + 16 < npend) {
+                    HvRam *pr = pend[q + 16].ram;
+                    const uint8_t *pcp = (pr == mr) ? mr_code : pr->code_pages;
+                    __builtin_prefetch(&pcp[pend[q + 16].pg], 0, 3);
+                    __builtin_prefetch(tlb + pend[q + 16].slot, 1, 3);
+                }
+                uint16_t code = pend[q].slot;
+                HvTlbEntry *e = tlb + code;
+                HvRam *qr = pend[q].ram;
+                const uint8_t *qcp = (qr == mr) ? mr_code : qr->code_pages;
+                if (__atomic_load_n(&qcp[pend[q].pg], __ATOMIC_RELAXED))
+                    e->write_tag = inv;
+                uint32_t l2s = tmajor ? (code & (HV_TLB_SIZE - 1)) : (code >> 2);
+                int tbl = tmajor ? (code >> HV_TLB_BITS) : (code & 3);
                 if (tbl < 3) l1_fill_entry(cpu, l2s, tbl, e);
             }
         }
-        if (npend) __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        for (uint32_t q = 0; q < npend; q++) {
-            uint16_t code = pend[q].slot;
-            HvTlbEntry *e = &cpu->tlb[0] + code;
-            if (__atomic_load_n(&pend[q].ram->code_pages[pend[q].pg], __ATOMIC_RELAXED))
-                e->write_tag = HV_TLB_INVALID;
-            uint32_t l2s = hv_tlb_tmajor ? (code & (HV_TLB_SIZE - 1)) : (code >> 2);
-            int tbl = hv_tlb_tmajor ? (code >> HV_TLB_BITS) : (code & 3);
-            if (tbl < 3) l1_fill_entry(cpu, l2s, tbl, e);
-        }
         if (m->stats_interval) m->stats.stash_hits++;
-        if (m->stats_interval) m->stats.stash_entries += r->n;
+        if (m->stats_interval) m->stats.stash_entries += rn;
         break;
     }
 
     /* Restore matching confirmed read-only shared-region TLB entries when !keeping. */
-    if (!keeping && sk_on && now && tn && cpu->nuser_fills < HV_USER_FILLS - 128 &&
+    if (!keeping && sk_on && now && tn && nu < HV_USER_FILLS - 128 &&
         snapshot_confirmed_shared_l2(cpu, tn, an, snap, conf_mask)) {
         int best = -1, best_chunks = 0;
         uint64_t best_match[2] = {0, 0};
@@ -2899,10 +3118,17 @@ static void tlb_switch_user_fast_body(HvCpu *cpu, uint64_t old, uint64_t now) {
             if (p->shared_tlb[g].l1_attrs != an) continue;
             uint64_t match[2] = {0, 0};
             int mc = 0;
-            for (uint32_t c = 0; c < SHARED_IJC_CHUNKS; c++) {
-                if (((conf_mask[c >> 6] >> (c & 63)) & 1) && (snap[c] & 1) && snap[c] == p->shared_tlb[g].l2[c]) {
-                    match[c >> 6] |= 1ull << (c & 63);
-                    mc++;
+            const uint64_t *gl2 = p->shared_tlb[g].l2;
+            for (int w = 0; w < 2; w++) {
+                uint64_t bits = conf_mask[w];
+                while (bits) {
+                    int b = __builtin_ctzll(bits);
+                    uint32_t c = (uint32_t)(w * 64 + b);
+                    if ((snap[c] & 1) && snap[c] == gl2[c]) {
+                        match[w] |= 1ull << b;
+                        mc++;
+                    }
+                    bits &= bits - 1;
                 }
             }
             if (mc > best_chunks) {
@@ -2915,19 +3141,29 @@ static void tlb_switch_user_fast_body(HvCpu *cpu, uint64_t old, uint64_t now) {
         if (best >= 0) {
             uint32_t sn = p->shared_tlb[best].n;
             if (sn > HV_SHARED_TLB_CAP) sn = HV_SHARED_TLB_CAP;
+            const uint16_t *sslot = p->shared_tlb[best].slot;
+            const HvTlbEntry *sent = p->shared_tlb[best].ent;
+            const uint8_t *schunk = p->shared_tlb[best].chunk;
+            uint64_t bm0 = best_match[0], bm1 = best_match[1];
             uint32_t restored = 0;
-            for (uint32_t j = 0; j < sn && cpu->nuser_fills < HV_USER_FILLS - 64; j++) {
-                const HvTlbEntry *from = &p->shared_tlb[best].ent[j];
-                if (!entry_in_shared_mask(from, best_match)) continue;
-                uint16_t code = p->shared_tlb[best].slot[j];
-                HvTlbEntry *e = &cpu->tlb[0] + code;
-                if (e->read_tag != HV_TLB_INVALID || e->write_tag != HV_TLB_INVALID || e->exec_tag != HV_TLB_INVALID)
+            for (uint32_t j = 0; j < sn && nu < HV_USER_FILLS - 64; j++) {
+                if (j + 16 < sn) {
+                    __builtin_prefetch(schunk + j + 16, 0, 3);
+                    __builtin_prefetch(sent + j + 16, 0, 3);
+                    __builtin_prefetch(tlb + sslot[j + 16], 1, 3);
+                }
+                uint8_t c = schunk[j];
+                if (!(((c < 64 ? bm0 : bm1) >> (c & 63)) & 1)) continue;
+                uint16_t code = sslot[j];
+                HvTlbEntry *e = tlb + code;
+                if (((e->read_tag ^ inv) | (e->write_tag ^ inv) | (e->exec_tag ^ inv)) != 0)
                     continue;
+                const HvTlbEntry *from = sent + j;
                 *e = *from;
-                cpu->user_fills[cpu->nuser_fills++] = code;
-                uint32_t l2s = hv_tlb_tmajor ? (code & (HV_TLB_SIZE - 1)) : (code >> 2);
-                int tbl = hv_tlb_tmajor ? (code >> HV_TLB_BITS) : (code & 3);
-                if (tbl < 3) l1_fill_entry(cpu, l2s, tbl, e);
+                ufills[nu++] = code;
+                uint32_t l2s = tmajor ? (code & (HV_TLB_SIZE - 1)) : (code >> 2);
+                int tbl = tmajor ? (code >> HV_TLB_BITS) : (code & 3);
+                if (tbl < 3) l1_fill_entry(cpu, l2s, tbl, from);
                 restored++;
             }
             if (restored) {
@@ -2939,7 +3175,15 @@ static void tlb_switch_user_fast_body(HvCpu *cpu, uint64_t old, uint64_t now) {
             }
         }
     }
+    cpu->nuser_fills = nu;
     walk_end(cpu);
+}
+
+static void tlb_switch_user_fast_body(HvCpu *cpu, uint64_t old, uint64_t now) {
+    if (__builtin_expect(hv_tlb_tmajor != 0, 1))
+        tlb_switch_user_impl(cpu, old, now, 1);
+    else
+        tlb_switch_user_impl(cpu, old, now, 0);
 }
 
 /* TTBR0 went from old to now (a process switch): keep old's user entries

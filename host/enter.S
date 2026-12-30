@@ -632,13 +632,16 @@ Lfast_ret_target:
 // w7 is the slot index (bit 31 = xjump via IJC, ~95%+ of calls), and HvMachine.slot_info[slot]
 // holds its flags and target. Guest x30 is untouched.
 // xjump path sits first so it falls straight through without a taken branch or icache line jump.
+// 64B-align so the way-0 hit path fits inside exactly two 64B cache lines (0x00..0x7c).
+    .p2align 6
 _hv_chain_thunk:
     tbz w7, #31, Lchain_direct
     // w7 = slot_index | (1 << 31): look up slot_info[slot].target via IJC (replaces 5-word put_xjump stub).
-    bic w7, w7, #0x80000000
     ldr x15, [x28, #CPU_SLOT_INFO]
-    add x15, x15, x7, lsl #4
-    ldp x6, x7, [x15]                // x6 = flags (low 32), x7 = target
+    ubfiz x7, x7, #3, #31            // clear bit 31 and scale slot_index by 8
+    ldr x7, [x15, x7]                // packed: [63:56]=flags, [55:0]=canonical target
+    lsr x6, x7, #56                  // x6 = flags (low 8)
+    sbfx x7, x7, #0, #56             // x7 = sign-extended canonical target
     tbnz w6, #0, 10f
     lsr x15, x7, #31
     sub x15, x15, #3
@@ -660,15 +663,16 @@ _hv_chain_thunk:
     eor x6, x6, x7, lsr #46
     ubfx x6, x6, #2, #(IJC_BITS - 1)
     add x6, x15, x6, lsl #5
-    ldr x15, [x6]
-    eor x15, x15, x7
-    cbnz x15, 12f
-    ldr x6, [x6, #8]
-    br x6
-12: ldr x15, [x6, #16]
-    eor x15, x15, x7
-    cbnz x15, Lijc_resolve
-    ldr x6, [x6, #24]
+    ldr x15, [x6]                    // way 0 tag
+    eor x15, x15, x7                 // d0 = tag0 ^ tag (0 iff way 0 hit)
+    neg x7, x15                      // -d0 (tag is already saved in CPU_SPILL3)
+    orr x15, x15, x7                 // bit 63 = (d0 != 0), no NZCV clobber
+    ldr x7, [x28, #CPU_SPILL3]       // reload tag in parallel with shift/add/ldp
+    lsr x15, x15, #63                // 0 if way 0 hit, 1 if way 0 miss
+    add x6, x6, x15, lsl #4          // &set[0] or &set[1]
+    ldp x15, x6, [x6]                // {tag_sel, code_sel} (same 64B line)
+    eor x15, x15, x7                 // 0 iff selected way matched
+    cbnz x15, Lijc_resolve           // only taken on full 2-way miss
     br x6
 
 Lchain_direct:
@@ -698,8 +702,9 @@ Lchain_direct:
     mov x0, x28
     mov w1, w7
     ldr x15, [x28, #CPU_SLOT_INFO]
-    add x15, x15, x7, lsl #4
-    ldr x2, [x15, #8]
+    add x15, x15, x7, lsl #3
+    ldr x2, [x15]
+    sbfx x2, x2, #0, #56
     bl _hv_chain_resolve
     mov x6, x0
     ldr x0, [x28, #CPU_SP]
@@ -724,8 +729,9 @@ Lchain_direct:
     str x6, [x28, #CPU_LAST_STUB]
 1:  stp x0, x1, [x28]
     ldr x15, [x28, #CPU_SLOT_INFO]
-    add x15, x15, x7, lsl #4
-    ldr x0, [x15, #8]
+    add x15, x15, x7, lsl #3
+    ldr x0, [x15]
+    sbfx x0, x0, #0, #56
     str x0, [x28, #CPU_PC]
     ldr x1, [x28, #CPU_EXIT]
     br x1

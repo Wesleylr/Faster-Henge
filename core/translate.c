@@ -522,7 +522,7 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     }
     e->m->slot_xa[slot_index] = xa;
     e->m->slot_xpa[slot_index] = 0;
-    e->m->slot_info[slot_index] = (HvExitInfo){.flags = e->flags & ~(HV_BLOCK_NOGROUP | 0x80000000u), .target = target};
+    e->m->slot_info[slot_index] = hv_exit_pack(e->flags & ~(HV_BLOCK_NOGROUP | 0x80000000u), target);
     uint32_t to_exit = ~0u;
     if (check) {
         put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 15); /* ldr w15, [x28, #exit_req] */

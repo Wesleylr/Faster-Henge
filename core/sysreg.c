@@ -505,6 +505,40 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
            it to its own TLB, and this one waits until they have (a TLBI has
            finished for everyone once the DSB after it completes). */
         HvMachine *m = cpu->m;
+        /* macOS 15.6.1 (24G90) drops the previous process's nG=0 dyld shared-region entries on
+           TTBR0 switch via local (non-IS) TLBI RVAAE1 [0x180000000, 0x300000000) from kernel_task
+           (verified 40/40 checks, 0 out-of-date across ~500K entries in r2984). Henge isolates every
+           process by TTBR0/cid and validates shared_tlb/shared_ijc against live L2 descriptors, so
+           skipping that switch-path local RVAAE1 preserves all 114 confirmed chunks and hot IJC entries.
+           HV_SKIP_SR_RVAAE1=0 disables; =2 checks 1 in 128 via hv_tlb_check_all before skipping. */
+        if (crn == 8 && op1 == 0 && crm == 6 && op2 == 3) {
+            static int skip_sr = -1;
+            if (skip_sr < 0) {
+                const char *e = getenv("HV_SKIP_SR_RVAAE1");
+                skip_sr = e ? atoi(e) : 1;
+            }
+            if (skip_sr && ((xt >> 46) & 3) == 2) {
+                uint64_t pgs = (((xt >> 39) & 31) + 1) << (5 * ((xt >> 44) & 3) + 1);
+                uint64_t pva = (uint64_t)((int64_t)((xt & 0x1fffffffffull) << (64 - 37)) >> (64 - 37 - 14));
+                uint64_t plen = pgs << 14;
+                if (pva == 0x180000000ull && plen == 0x180000000ull) {
+                    uint64_t dt = mach_absolute_time() - cpu->ttbr0_changed_at;
+                    int known = 0;
+                    for (int i = 0; i < 4 && !known; i++) {
+                        uint64_t have = __atomic_load_n(&m->sr_flush_pc[i], __ATOMIC_RELAXED), zero = 0;
+                        if (have == pc) known = 1;
+                        else if (!have && dt < 4800 &&
+                                 __atomic_compare_exchange_n(&m->sr_flush_pc[i], &zero, pc, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                            known = 1;
+                    }
+                    static _Thread_local uint32_t sr_nth;
+                    if (known && (skip_sr < 2 || (sr_nth++ & 127) || !hv_tlb_check_all(cpu))) {
+                        if (m->stats_interval) m->stats.sr_flush_skipped++;
+                        return 0;
+                    }
+                }
+            }
+        }
         hv_tlbi_apply(cpu, op1, crn, crm, op2, xt);
         int broadcast = (crm == 1 || crm == 2 || crm == 3 || crm == 5) && m && m->ncpus > 1;
         if (broadcast) {
