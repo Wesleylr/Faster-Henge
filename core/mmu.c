@@ -2834,6 +2834,8 @@ tlb_switch_user_impl(HvCpu *cpu, uint64_t old, uint64_t now, int tmajor) {
     int keeping = sk_on && old && n <= HV_USER_FILLS && to && tn && ao == an && to != tn && shared_chunks_l2(cpu, to, ao, tn, an, keep);
     uint64_t keep0 = keeping ? keep[0] : 0;
     uint64_t keep1 = keeping ? keep[1] : 0;
+    uint64_t keep2 = keeping ? keep[2] : 0;
+    uint64_t keep3 = keeping ? keep[3] : 0;
     m->stats.tlb_flushes++;
     cpu->nuser_fills = 0;
     HvTlbStash *s = NULL;
@@ -2915,12 +2917,15 @@ tlb_switch_user_impl(HvCpu *cpu, uint64_t old, uint64_t now, int tmajor) {
                                      : wt + HV_TLB_ADJ;
             if ((tag >> 55) & 1) continue;
             uint64_t sh_c = ((tag & 0x00ffffffffffffffull) - SHARED_IJC_LO) >> 25;
-            if (keeping && sh_c < SHARED_CHUNKS && (((sh_c < 64 ? keep0 : keep1) >> (sh_c & 63)) & 1)) {
-                if (six[code] != 0xffff) {
-                    six[code] = 0xffff;
-                    ufills[nkept++] = code;
+            if (keeping && sh_c < SHARED_CHUNKS) {
+                uint64_t kw = sh_c < 128 ? (sh_c < 64 ? keep0 : keep1) : (sh_c < 192 ? keep2 : keep3);
+                if ((kw >> (sh_c & 63)) & 1) {
+                    if (six[code] != 0xffff) {
+                        six[code] = 0xffff;
+                        ufills[nkept++] = code;
+                    }
+                    continue;
                 }
-                continue;
             }
             uint32_t l2s = tmajor ? (code & (HV_TLB_SIZE - 1)) : (code >> 2);
             int tbl = tmajor ? (code >> HV_TLB_BITS) : (code & 3);
@@ -3068,7 +3073,7 @@ tlb_switch_user_impl(HvCpu *cpu, uint64_t old, uint64_t now, int tmajor) {
                 }
             }
             if (!queued && tbl < 3)
-                l1_fill_entry(cpu, l2s, tbl, from);
+                l1_fill_entry(cpu, l2s, tbl, e);
         }
         if (npend) {
             for (uint32_t q = 0; q < npend; q++) {

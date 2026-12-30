@@ -918,6 +918,64 @@ int main(void) {
             printf("  FAIL remote VA TLBI did not invalidate PWC slot\n"), failures++;
     }
 
+    /* Regression tests for 771a041 TLB bugs:
+       1) SHARED_CHUNKS [128..255] ([0x280000000, 0x380000000)) must not alias keep[1] ([64..127]).
+       2) Stash restore must not populate L1 write_tag with stale from->write_tag when page became code. */
+    {
+        static HvCpu c7;
+        hv_cpu_reset_index(&c7, &m, 4);
+        c7.sctlr_el1 = 1, c7.mair_el1 = 0x00ff;
+        c7.tcr_el1 = 17 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32;
+        uint64_t l1a = alloc_table(), l1b = alloc_table();
+        uint64_t l2a = alloc_table(), l2b = alloc_table();
+        uint64_t l3_shared = alloc_table(), l3_priv_a = alloc_table(), l3_priv_b = alloc_table();
+        uint64_t shared_va = 0x200004000ull; /* chunk 64 -> keep[1] bit 0 */
+        uint64_t priv_va   = 0x280004000ull; /* chunk 128 -> keep[2] bit 0 (must NOT alias keep[1] bit 0) */
+        HvRam *ram = &m.ram[0];
+        uint64_t pa_sh = ram->pa + ((ram->npages - 4) << HV_TLB_PAGE_BITS);
+        uint64_t pa_a  = ram->pa + ((ram->npages - 5) << HV_TLB_PAGE_BITS);
+        uint64_t pa_b  = ram->pa + ((ram->npages - 6) << HV_TLB_PAGE_BITS);
+        host(l1a)[0] = l2a | PAGE;
+        host(l1b)[0] = l2b | PAGE;
+        host(l2a)[shared_va >> 25] = l3_shared | PAGE;
+        host(l2b)[shared_va >> 25] = l3_shared | PAGE;
+        host(l3_shared)[(shared_va >> 14) & 0x7ff] = pa_sh | PAGE | AF | AP(1);
+        host(l2a)[priv_va >> 25] = l3_priv_a | PAGE;
+        host(l2b)[priv_va >> 25] = l3_priv_b | PAGE;
+        host(l3_priv_a)[(priv_va >> 14) & 0x7ff] = pa_a | PAGE | AF | AP(1);
+        host(l3_priv_b)[(priv_va >> 14) & 0x7ff] = pa_b | PAGE | AF | AP(1);
+        int saved_sk = hv_knob[HV_K_SHAREDKEEP];
+        hv_knob[HV_K_SHAREDKEEP] = 1;
+        uint64_t t_a = (1ull << 48) | l1a, t_b = (2ull << 48) | l1b;
+        c7.ttbr0_el1 = t_a;
+        hv_tlb_flush(&c7);
+        uint64_t out_pa = 0;
+        hv_mmu_access(&c7, shared_va, HV_ACC_READ, 0, &out_pa);
+        hv_mmu_access(&c7, priv_va, HV_ACC_WRITE, 0, &out_pa);
+        uint32_t priv_slot = (uint32_t)(priv_va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+        c7.ttbr0_el1 = t_b;
+        hv_tlb_switch_user(&c7, t_a, t_b);
+        checks++;
+        if (hv_tlb_ent(&c7, priv_slot, 0)->write_tag != HV_TLB_INVALID ||
+            c7.l1_tlb[1][priv_slot].tag != HV_TLB_INVALID)
+            printf("  FAIL keep[2] aliased keep[1] across switch: l2=%llx l1=%llx\n",
+                   (unsigned long long)hv_tlb_ent(&c7, priv_slot, 0)->write_tag,
+                   (unsigned long long)c7.l1_tlb[1][priv_slot].tag), failures++;
+        /* Now mark priv_va's page as code while t_a is stashed, then switch back to t_a. */
+        uint64_t pg_a = (pa_a - ram->pa) >> HV_TLB_PAGE_BITS;
+        ram->code_pages[pg_a] = 1;
+        c7.ttbr0_el1 = t_a;
+        hv_tlb_switch_user(&c7, t_b, t_a);
+        checks++;
+        if (hv_tlb_ent(&c7, priv_slot, 0)->write_tag != HV_TLB_INVALID ||
+            c7.l1_tlb[1][priv_slot].tag != HV_TLB_INVALID)
+            printf("  FAIL stash restore leaked stale writable L1 entry on code page: l2=%llx l1=%llx\n",
+                   (unsigned long long)hv_tlb_ent(&c7, priv_slot, 0)->write_tag,
+                   (unsigned long long)c7.l1_tlb[1][priv_slot].tag), failures++;
+        ram->code_pages[pg_a] = 0;
+        hv_knob[HV_K_SHAREDKEEP] = saved_sk;
+    }
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
