@@ -648,7 +648,9 @@ static int wait_for_interrupt(HvCpu *cpu) {
     hv_qos_check(cpu);
     hv_big_lock(m);
     m->stats.wfi++;
-    m->stats.wfi_ticks += mach_absolute_time() - t0;
+    uint64_t wfi_dt = mach_absolute_time() - t0;
+    m->stats.wfi_ticks += wfi_dt;
+    __atomic_fetch_add(&p->wfi_ticks, wfi_dt, __ATOMIC_RELAXED);
     m->tick(m, cpu);
     return 0;
 }
@@ -735,6 +737,82 @@ static void print_profile(HvMachine *m) {
     }
 }
 
+static int guest_read_el0(HvCpu *cpu, uint64_t va, void *out, size_t n) {
+    HvMachine *m = cpu->m;
+    uint8_t *dst = out;
+    while (n) {
+        size_t chunk = 4096u - (size_t)(va & 4095u);
+        if (chunk > n) chunk = n;
+        HvWalk w;
+        hv_mmu_walk(cpu, va, HV_ACC_READ, 0, &w);
+        HvRam *r = !w.fsc ? hv_ram_lookup(m, w.pa) : NULL;
+        if (!r || (w.pa - r->pa) + chunk > r->size) return 0;
+        memcpy(dst, r->host + (w.pa - r->pa), chunk);
+        dst += chunk;
+        va += chunk;
+        n -= chunk;
+    }
+    return 1;
+}
+
+/* Returns: 1 = cache contains sel_name and its IMP starts with bare RET (0xd65f03c0),
+            0 = cache contains sel_name with non-RET IMP (must NOT treat as no-op),
+           -1 = cache unmapped or sel_name not currently cached. */
+static int objc_cls_cache_is_noop_ret(HvCpu *cpu, uint64_t cls_va, const char *sel_name) {
+    if (cls_va < 0x180000000ull || cls_va >= 0x300000000ull || (cls_va & 7)) return -1;
+    uint64_t bval = 0;
+    if (!guest_read_el0(cpu, cls_va + 0x10, &bval, 8)) return -1;
+    uint64_t mask = bval >> 48;
+    uint64_t bptr = bval & 0x00007fffffffffffULL;
+    if (!mask || mask > 255 || (bptr & 0xf) || bptr < 0x100000000ull) return -1;
+    size_t want_len = strlen(sel_name) + 1;
+    for (uint64_t i = 0; i <= mask; i++) {
+        uint64_t bucket[2];
+        if (!guest_read_el0(cpu, bptr + i * 16u, bucket, 16)) return -1;
+        uint64_t imp = bucket[0] & 0x00007fffffffffffULL;
+        uint64_t sel = bucket[1];
+        if (!sel || sel == ~0ull || sel < 0x100000000ull || sel >= 0x800000000000ull) continue;
+        char sbuf[16];
+        if (want_len > sizeof sbuf || !guest_read_el0(cpu, sel, sbuf, want_len)) continue;
+        if (memcmp(sbuf, sel_name, want_len) != 0) continue;
+        if (imp < 0x180000000ull || imp >= 0x300000000ull || (imp & 3)) return 0;
+        uint32_t insn0 = 0;
+        if (!guest_read_el0(cpu, imp, &insn0, 4)) return -1;
+        return insn0 == 0xd65f03c0u ? 1 : 0;
+    }
+    return -1;
+}
+
+static void objc_cls_name_el0(HvCpu *cpu, uint64_t cls_va, char out[32]) {
+    out[0] = 0;
+    if (cls_va <= 0x100000000ull || cls_va >= 0x800000000000ull) return;
+    uint64_t bits = 0;
+    if (!guest_read_el0(cpu, cls_va + 0x20, &bits, 8)) return;
+    uint64_t ro_va = bits & 0x00007ffffffffff8ull;
+    if (ro_va <= 0x100000000ull || ro_va >= 0x800000000000ull) return;
+    uint32_t rw_flags = 0;
+    if (guest_read_el0(cpu, ro_va, &rw_flags, 4) && (rw_flags & 0x80000000u)) {
+        uint64_t ro_ext = 0;
+        if (!guest_read_el0(cpu, ro_va + 8, &ro_ext, 8)) return;
+        if (ro_ext & 1) {
+            if (!guest_read_el0(cpu, ro_ext & ~1ull, &ro_va, 8)) return;
+        } else {
+            ro_va = ro_ext;
+        }
+        ro_va &= 0x00007ffffffffff8ull;
+    }
+    uint64_t name_va = 0;
+    if (ro_va <= 0x100000000ull || ro_va >= 0x800000000000ull || !guest_read_el0(cpu, ro_va + 0x18, &name_va, 8)) return;
+    if (name_va <= 0x100000000ull || name_va >= 0x800000000000ull) return;
+    int ci = 0;
+    for (; ci < 31; ci++) {
+        unsigned char ch = 0;
+        if (!guest_read_el0(cpu, name_va + (uint64_t)ci, &ch, 1) || !ch) break;
+        out[ci] = (ch >= 32 && ch < 127) ? (char)ch : '?';
+    }
+    out[ci] = 0;
+}
+
 static void print_stats(HvCpu *cpu, int force) {
     static HvMachine *last_m;
     static uint64_t last_t, start_t;
@@ -744,6 +822,8 @@ static void print_stats(HvCpu *cpu, int force) {
     __asm__ volatile("msr fpcr, %0" ::"r"(zero));
     static HvStats last;
     static uint64_t last_rt_hits[5], last_rt_bails[5], last_rt_bail_why[5][8];
+    static double last_cpu_u[HV_MAX_CPUS], last_cpu_s[HV_MAX_CPUS];
+    static uint64_t last_cpu_wfi[HV_MAX_CPUS];
     HvMachine *m = cpu->m;
     uint64_t now = mach_absolute_time();
     if (!start_t || last_m != m || m->stats.blocks < last.blocks) {
@@ -752,6 +832,9 @@ static void print_stats(HvCpu *cpu, int force) {
         memset(last_rt_hits, 0, sizeof last_rt_hits);
         memset(last_rt_bails, 0, sizeof last_rt_bails);
         memset(last_rt_bail_why, 0, sizeof last_rt_bail_why);
+        memset(last_cpu_u, 0, sizeof last_cpu_u);
+        memset(last_cpu_s, 0, sizeof last_cpu_s);
+        memset(last_cpu_wfi, 0, sizeof last_cpu_wfi);
         start_t = last_t = now;
     }
     if (!force && now - last_t < (uint64_t)m->stats_interval * 24000000ull) {
@@ -782,15 +865,50 @@ static void print_stats(HvCpu *cpu, int force) {
             double busy = ti.user_time.seconds + ti.user_time.microseconds / 1e6 + ti.system_time.seconds +
                           ti.system_time.microseconds / 1e6;
             fprintf(stderr, "  cpu thread ran %.0f%% of the interval\n", 100 * (busy - last_busy) / dt);
-            if (m->ncpus > 1) {
-                fprintf(stderr, "  cpus:");
-                for (int i = 0; i < m->ncpus; i++)
-                    if (m->cpus[i])
-                        fprintf(stderr, " [%d] %s el%u pc %llx", i, m->cpus[i]->off ? "off" : "on", m->cpus[i]->el,
-                                (unsigned long long)m->cpus[i]->pc);
-                fprintf(stderr, "\n");
-            }
             last_busy = busy;
+        }
+        {
+            extern int hv_qos_base;
+            double sum_pct = 0;
+            fprintf(stderr, "  per-cpu host%%:");
+            for (int i = 0; i < m->ncpus && i < HV_MAX_CPUS; i++) {
+                mach_port_t t = i == 0 ? self : (mach_port_t)m->percpu[i].thread;
+                uint64_t wfi_now = __atomic_load_n(&m->percpu[i].wfi_ticks, __ATOMIC_RELAXED);
+                double wfi_pct = 100.0 * (double)(wfi_now - last_cpu_wfi[i]) / (double)(now - last_t);
+                last_cpu_wfi[i] = wfi_now;
+                if (!t) {
+                    fprintf(stderr, " [%d] none(wfi%.0f%%)", i, wfi_pct);
+                    continue;
+                }
+                thread_basic_info_data_t cti;
+                mach_msg_type_number_t ccnt = THREAD_BASIC_INFO_COUNT;
+                if (thread_info(t, THREAD_BASIC_INFO, (thread_info_t)&cti, &ccnt) != KERN_SUCCESS) {
+                    fprintf(stderr, " [%d] err(wfi%.0f%%)", i, wfi_pct);
+                    continue;
+                }
+                double ut = cti.user_time.seconds + cti.user_time.microseconds / 1e6;
+                double st = cti.system_time.seconds + cti.system_time.microseconds / 1e6;
+                double du = last_cpu_u[i] > 0 || last_cpu_s[i] > 0 ? ut - last_cpu_u[i] : 0;
+                double ds = last_cpu_u[i] > 0 || last_cpu_s[i] > 0 ? st - last_cpu_s[i] : 0;
+                last_cpu_u[i] = ut;
+                last_cpu_s[i] = st;
+                double pct = 100.0 * (du + ds) / dt;
+                sum_pct += pct;
+                fprintf(stderr, " [%d] %.0f%%(u%.0f/s%.0f wfi%.0f%% r%d cu%d slp%d)",
+                        i, pct, 100.0 * du / dt, 100.0 * ds / dt, wfi_pct,
+                        (int)cti.run_state, (int)cti.cpu_usage, (int)cti.sleep_time);
+            }
+            fprintf(stderr, " sum=%.0f%% qos=%#x(base=%#x want=%d on=%d) thermal=%d\n",
+                    sum_pct, (unsigned)qos_class_self(), (unsigned)hv_qos_base,
+                    m->qos.apply, m->qos.on, hv_get_host_thermal_pressure());
+        }
+        if (m->ncpus > 1) {
+            fprintf(stderr, "  cpus:");
+            for (int i = 0; i < m->ncpus; i++)
+                if (m->cpus[i])
+                    fprintf(stderr, " [%d] %s el%u pc %llx", i, m->cpus[i]->off ? "off" : "on", m->cpus[i]->el,
+                            (unsigned long long)m->cpus[i]->pc);
+            fprintf(stderr, "\n");
         }
         mach_port_deallocate(mach_task_self(), self);
         fprintf(stderr, "  whole-TLB flushes/s: TLBI all here %.0f, TLBI all shared %.0f, SCTLR %.0f, TTBR1 %.0f, TCR %.0f, MAIR %.0f, range of all %.0f, requests overflowed %.0f\n",
@@ -1009,6 +1127,91 @@ static void print_stats(HvCpu *cpu, int force) {
                             last_rt_bail_why[j][w] = s->rt_bail_why[j][w];
                         }
                         if (!first) fprintf(stderr, "]");
+                    }
+                    fprintf(stderr, "\n");
+                }
+                static const char *const samp_name[4] = {"ret.raw", "ret.nodrr", "rel.raw", "rel.nodrr"};
+                for (int b = 0; b < 4; b++) {
+                    struct { uint64_t isa, aux, obj, lr; uint32_t n; char cls[32]; } agg[16];
+                    int nagg = 0;
+                    for (int k = 0; k < 16; k++) {
+                        uint64_t isa = s->rt_bail_samp[b][k].isa;
+                        uint64_t aux = s->rt_bail_samp[b][k].aux;
+                        uint64_t obj = s->rt_bail_samp[b][k].obj;
+                        uint64_t lr = s->rt_bail_samp[b][k].lr;
+                        if (!isa && !obj && !lr) continue;
+                        s->rt_bail_samp[b][k].isa = 0;
+                        s->rt_bail_samp[b][k].aux = 0;
+                        s->rt_bail_samp[b][k].obj = 0;
+                        s->rt_bail_samp[b][k].lr = 0;
+                        int found = -1;
+                        uint64_t cls_key = (isa & 1) ? (((isa >> 3) & ((1ull << 44) - 1)) << 3) : (isa & 0x00007ffffffffff8ull);
+                        uint64_t key_isa = (b & 1) ? cls_key : isa;
+                        for (int a = 0; a < nagg; a++) {
+                            uint64_t a_cls = (agg[a].isa & 1) ? (((agg[a].isa >> 3) & ((1ull << 44) - 1)) << 3) : (agg[a].isa & 0x00007ffffffffff8ull);
+                            uint64_t a_isa = (b & 1) ? a_cls : agg[a].isa;
+                            if (a_isa == key_isa && agg[a].aux == aux) { found = a; break; }
+                        }
+                        if (found >= 0) { agg[found].n++; continue; }
+                        agg[nagg].isa = isa; agg[nagg].aux = aux; agg[nagg].obj = obj; agg[nagg].lr = lr; agg[nagg].n = 1;
+                        objc_cls_name_el0(cpu, cls_key, agg[nagg].cls);
+                        /* Learn verified bare-RET raw_isa classes for objc_retain (b==0) / objc_release (b==2). */
+                        if ((b == 0 || b == 2) && (isa & 1) == 0) {
+                            int is_rel = b == 2 ? 1 : 0;
+                            const char *sname = is_rel ? "release" : "retain";
+                            if (objc_cls_cache_is_noop_ret(cpu, isa, sname) == 1) {
+                                int have = 0, free_slot = -1;
+                                for (int ns = 0; ns < 8; ns++) {
+                                    uint64_t v = __atomic_load_n(&s->rt_noop_cls[is_rel][ns], __ATOMIC_RELAXED);
+                                    if (v == isa) { have = 1; break; }
+                                    if (!v && free_slot < 0) free_slot = ns;
+                                }
+                                if (!have && free_slot >= 0)
+                                    __atomic_store_n(&s->rt_noop_cls[is_rel][free_slot], isa, __ATOMIC_RELEASE);
+                            }
+                        }
+                        nagg++;
+                    }
+                    if (!nagg) continue;
+                    fprintf(stderr, "  rt bail samp %s:", samp_name[b]);
+                    for (int a = 0; a < nagg && a < 8; a++) {
+                        uint64_t cls_va = (agg[a].isa & 1) ? (((agg[a].isa >> 3) & ((1ull << 44) - 1)) << 3) : (agg[a].isa & 0x00007ffffffffff8ull);
+                        fprintf(stderr, " [x%u isa=%#llx cls=%#llx",
+                                agg[a].n, (unsigned long long)agg[a].isa, (unsigned long long)cls_va);
+                        if (agg[a].cls[0]) fprintf(stderr, "(%s)", agg[a].cls);
+                        fprintf(stderr, " aux=%#llx lr=%#llx]",
+                                (unsigned long long)agg[a].aux, (unsigned long long)agg[a].lr);
+                    }
+                    fprintf(stderr, "\n");
+                }
+                /* Re-verify learned no-op classes if still in cpu0's cache; log active entries. */
+                int any_noop = 0;
+                for (int is_rel = 0; is_rel < 2; is_rel++) {
+                    const char *sname = is_rel ? "release" : "retain";
+                    for (int ns = 0; ns < 8; ns++) {
+                        uint64_t v = __atomic_load_n(&s->rt_noop_cls[is_rel][ns], __ATOMIC_RELAXED);
+                        if (!v) continue;
+                        if (objc_cls_cache_is_noop_ret(cpu, v, sname) == 0) {
+                            __atomic_store_n(&s->rt_noop_cls[is_rel][ns], 0, __ATOMIC_RELEASE);
+                            continue;
+                        }
+                        any_noop = 1;
+                    }
+                }
+                if (any_noop) {
+                    fprintf(stderr, "  rt noop cls:");
+                    for (int is_rel = 0; is_rel < 2; is_rel++) {
+                        fprintf(stderr, " %s=[", is_rel ? "rel" : "ret");
+                        int first = 1;
+                        for (int ns = 0; ns < 8; ns++) {
+                            uint64_t v = __atomic_load_n(&s->rt_noop_cls[is_rel][ns], __ATOMIC_RELAXED);
+                            if (!v) continue;
+                            char cname[32];
+                            objc_cls_name_el0(cpu, v, cname);
+                            fprintf(stderr, "%s%#llx(%s)", first ? "" : " ", (unsigned long long)v, cname[0] ? cname : "?");
+                            first = 0;
+                        }
+                        fprintf(stderr, "]");
                     }
                     fprintf(stderr, "\n");
                 }

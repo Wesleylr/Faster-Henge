@@ -27,7 +27,7 @@ extern void (*hv_prof_register)(void);
 static thread_act_t threads[MAX_THREADS];
 static _Atomic int nthreads;
 static struct { uintptr_t off; uint32_t n; } slots[SLOTS];
-static uint64_t total, idle, jit, other_image, unknown;
+static uint64_t total, idle, r4_total, r4_fail, jit, other_image, unknown;
 static uintptr_t image_base;
 static int words_on;
 static int guest_on;
@@ -37,7 +37,52 @@ static int guest_on;
 #define GUEST_SLOTS 8192
 static struct { uint64_t va; uint32_t n; } guest_slots[GUEST_SLOTS];
 static uint64_t guest_lost;
-static uint64_t thread_samples[MAX_THREADS], thread_idle[MAX_THREADS];
+static uint64_t thread_samples[MAX_THREADS], thread_idle[MAX_THREADS], thread_r4[MAX_THREADS];
+
+/* Track TH_STATE_UNINTERRUPTIBLE (r4) PC + caller LR so we can see where vCPUs stall. */
+#define R4_SLOTS 256
+static struct { uintptr_t pc, lr; uint8_t pc_kind, lr_kind; const char *pc_name, *lr_name; uint32_t n; } r4_slots[R4_SLOTS];
+
+static uintptr_t classify_addr(uintptr_t a, uintptr_t lo, uintptr_t hi, uint8_t *kind, const char **name) {
+    *name = NULL;
+    if (a >= lo && a < hi) { *kind = 2; return a - lo; } /* jit */
+    Dl_info info;
+    if (dladdr((void *)a, &info)) {
+        if ((uintptr_t)info.dli_fbase == image_base) { *kind = 1; return a - image_base; } /* app */
+        *kind = 3;
+        *name = info.dli_sname;
+        return info.dli_saddr ? (uintptr_t)info.dli_saddr : a; /* other image */
+    }
+    *kind = 0;
+    return a;
+}
+
+static void count_r4(uintptr_t pc, uintptr_t lr, uintptr_t lo, uintptr_t hi) {
+    uint8_t pk = 0, lk = 0;
+    const char *pn = NULL, *ln = NULL;
+    uintptr_t pv = classify_addr(pc, lo, hi, &pk, &pn);
+    uintptr_t lv = classify_addr(lr, lo, hi, &lk, &ln);
+    uint32_t h = (uint32_t)(((pv ^ (lv >> 2)) >> 2) * 2654435761u) % R4_SLOTS;
+    for (int k = 0; k < 32; k++, h = (h + 1) % R4_SLOTS) {
+        if (r4_slots[h].n && r4_slots[h].pc == pv && r4_slots[h].lr == lv &&
+            r4_slots[h].pc_kind == pk && r4_slots[h].lr_kind == lk) {
+            r4_slots[h].n++;
+            return;
+        }
+        if (!r4_slots[h].n) {
+            r4_slots[h].pc = pv; r4_slots[h].lr = lv;
+            r4_slots[h].pc_kind = pk; r4_slots[h].lr_kind = lk;
+            r4_slots[h].pc_name = pn; r4_slots[h].lr_name = ln;
+            r4_slots[h].n = 1;
+            return;
+        }
+    }
+}
+
+static int by_count_r4(const void *a, const void *b) {
+    const __typeof__(r4_slots[0]) *x = a, *y = b;
+    return (int)y->n - (int)x->n;
+}
 
 static uint64_t guest_va_for_pc(HvMachine *m, uintptr_t pc) {
     if (!m || !m->blocks) return 0;
@@ -136,16 +181,36 @@ static void dump(void) {
     static __typeof__(slots[0]) sorted[SLOTS];
     memcpy(sorted, slots, sizeof slots);
     qsort(sorted, SLOTS, sizeof sorted[0], by_count);
-    uint64_t busy = total - idle;
-    fprintf(stderr, "hvprof: %llu samples, idle %.1f%%, of busy: jit %.1f%%, other images %.1f%%, base %#lx\n",
-            (unsigned long long)total, total ? 100.0 * idle / total : 0, busy ? 100.0 * jit / busy : 0,
-            busy ? 100.0 * other_image / busy : 0, (unsigned long)image_base);
+    uint64_t busy = total - idle - r4_total;
+    fprintf(stderr, "hvprof: %llu samples, idle %.1f%%, r4 %.1f%% (fail %llu), of busy: jit %.1f%%, other images %.1f%%, base %#lx\n",
+            (unsigned long long)total, total ? 100.0 * idle / total : 0,
+            total ? 100.0 * r4_total / total : 0, (unsigned long long)r4_fail,
+            busy ? 100.0 * jit / busy : 0, busy ? 100.0 * other_image / busy : 0, (unsigned long)image_base);
     int nt = atomic_load(&nthreads);
     for (int i = 0; i < nt && i < MAX_THREADS; i++) {
         uint64_t ts = thread_samples[i];
-        fprintf(stderr, "hvprof: cpu[%d] busy %.1f%% (%llu samples)%s", i,
-                ts ? 100.0 * (double)(ts - thread_idle[i]) / (double)ts : 0.0,
+        fprintf(stderr, "hvprof: cpu[%d] busy %.1f%% r4 %.1f%% (%llu samples)%s", i,
+                ts ? 100.0 * (double)(ts - thread_idle[i] - thread_r4[i]) / (double)ts : 0.0,
+                ts ? 100.0 * (double)thread_r4[i] / (double)ts : 0.0,
                 (unsigned long long)ts, i + 1 == nt ? "\n" : "  ");
+    }
+    if (r4_total) {
+        static __typeof__(r4_slots[0]) rsorted[R4_SLOTS];
+        memcpy(rsorted, r4_slots, sizeof r4_slots);
+        qsort(rsorted, R4_SLOTS, sizeof rsorted[0], by_count_r4);
+        for (int i = 0; i < 15 && rsorted[i].n; i++) {
+            char pbuf[96], lbuf[96];
+            if (rsorted[i].pc_kind == 1) snprintf(pbuf, sizeof pbuf, "+%#lx", (unsigned long)rsorted[i].pc);
+            else if (rsorted[i].pc_kind == 2) snprintf(pbuf, sizeof pbuf, "jit+%#lx", (unsigned long)rsorted[i].pc);
+            else if (rsorted[i].pc_kind == 3) snprintf(pbuf, sizeof pbuf, "%s", rsorted[i].pc_name ? rsorted[i].pc_name : "other");
+            else snprintf(pbuf, sizeof pbuf, "%#lx", (unsigned long)rsorted[i].pc);
+            if (rsorted[i].lr_kind == 1) snprintf(lbuf, sizeof lbuf, "+%#lx", (unsigned long)rsorted[i].lr);
+            else if (rsorted[i].lr_kind == 2) snprintf(lbuf, sizeof lbuf, "jit+%#lx", (unsigned long)rsorted[i].lr);
+            else if (rsorted[i].lr_kind == 3) snprintf(lbuf, sizeof lbuf, "%s", rsorted[i].lr_name ? rsorted[i].lr_name : "other");
+            else snprintf(lbuf, sizeof lbuf, "%#lx", (unsigned long)rsorted[i].lr);
+            fprintf(stderr, "hvprof-r4: %5.2f%% (%u) pc=%s lr=%s\n",
+                    100.0 * rsorted[i].n / (double)r4_total, rsorted[i].n, pbuf, lbuf);
+        }
     }
     if (guest_on) {
         fprintf(stderr, "hvprof-gu: guest-block samples, lost %llu\n", (unsigned long long)guest_lost);
@@ -171,9 +236,11 @@ static void dump(void) {
     if (words_on) dump_words();
     memset(other, 0, sizeof other);
     memset(slots, 0, sizeof slots);
-    total = idle = jit = other_image = unknown = 0;
+    memset(r4_slots, 0, sizeof r4_slots);
+    total = idle = r4_total = r4_fail = jit = other_image = unknown = 0;
     memset(thread_samples, 0, sizeof thread_samples);
     memset(thread_idle, 0, sizeof thread_idle);
+    memset(thread_r4, 0, sizeof thread_r4);
 }
 
 static void *sampler(void *unused) {
@@ -191,6 +258,17 @@ static void *sampler(void *unused) {
             if (thread_info(threads[i], THREAD_BASIC_INFO, (thread_info_t)&ti, &ni) != KERN_SUCCESS) continue;
             total++;
             thread_samples[i]++;
+            if (ti.run_state == TH_STATE_UNINTERRUPTIBLE) {
+                r4_total++;
+                thread_r4[i]++;
+                arm_thread_state64_t st;
+                mach_msg_type_number_t sn = ARM_THREAD_STATE64_COUNT;
+                if (thread_get_state(threads[i], ARM_THREAD_STATE64, (thread_state_t)&st, &sn) == KERN_SUCCESS)
+                    count_r4((uintptr_t)arm_thread_state64_get_pc(st), (uintptr_t)arm_thread_state64_get_lr(st), lo, hi);
+                else
+                    r4_fail++;
+                continue;
+            }
             if (ti.run_state != TH_STATE_RUNNING) { idle++; thread_idle[i]++; continue; }
             arm_thread_state64_t st;
             mach_msg_type_number_t sn = ARM_THREAD_STATE64_COUNT;

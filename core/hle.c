@@ -18,6 +18,25 @@ static uint32_t g_min_after_words;
 static uint32_t g_max_bytes = HV_HLE_DEFAULT_MAX_BYTES;
 static int g_inited;
 
+/* Fast lookup index built in refresh_bounds() to avoid scanning all signatures
+   and recomputing FNV-1a + pc_relative_mask_ex on every block/branch.
+   - g_entry8: signatures whose prefix hashes code[0..7] (len >= 32, not exact raw).
+     When code[0..7] has no PC-relative instruction, one unmasked FNV-1a probes
+     g_pref_tab directly for all of them.
+   - g_fast0_tab: subset of g_entry8 with back == 0 && flags == 0, probed when
+     code[0..7] has PC-relative instructions whose masks agree at min/max len.
+   - g_entry8_ext: the few g_entry8 entries with back != 0 || flags != 0.
+   - g_other: exact-raw and back > 0 masked-prefix signatures (e.g. bcopy, sin/cos/tan). */
+#define HLE_PREF_TAB_SIZE 256u
+static uint8_t g_pref_tab[HLE_PREF_TAB_SIZE];   /* sig_idx + 1, 0 = empty */
+static uint8_t g_fast0_tab[HLE_PREF_TAB_SIZE];  /* sig_idx + 1, 0 = empty */
+static uint8_t g_fast0_idx[HV_HLE_MAX_TABLE];
+static uint32_t g_fast0_count, g_fast0_min_len, g_fast0_max_len, g_fast0_min_after_w;
+static uint8_t g_entry8_ext[HV_HLE_MAX_TABLE];
+static uint32_t g_entry8_ext_count, g_entry8_min_after_w;
+static uint8_t g_other[HV_HLE_MAX_TABLE];
+static uint32_t g_other_count;
+
 static const char *const id_names[HV_HLE_COUNT] = {
     [HV_HLE_MEMMOVE] = "memmove",
     [HV_HLE_BZERO] = "bzero",
@@ -84,13 +103,45 @@ static uint32_t sig_span_bytes(const HvHleSig *s) {
     return (s->flags & HV_HLE_SIG_DATA_PREFIX) ? s->length : (uint32_t)s->length;
 }
 
+static void pref_tab_insert(uint8_t tab[HLE_PREF_TAB_SIZE], uint64_t pref, uint32_t sig_idx) {
+    uint32_t slot = (uint32_t)(pref ^ (pref >> 32)) & (HLE_PREF_TAB_SIZE - 1u);
+    while (tab[slot]) slot = (slot + 1u) & (HLE_PREF_TAB_SIZE - 1u);
+    tab[slot] = (uint8_t)(sig_idx + 1u);
+}
+
 static void refresh_bounds(void) {
     uint64_t mask = 0;
     uint32_t minw = ~0u;
+    memset(g_pref_tab, 0, sizeof g_pref_tab);
+    memset(g_fast0_tab, 0, sizeof g_fast0_tab);
+    g_fast0_count = 0;
+    g_fast0_min_len = ~0u;
+    g_fast0_max_len = 0;
+    g_fast0_min_after_w = ~0u;
+    g_entry8_ext_count = 0;
+    g_entry8_min_after_w = ~0u;
+    g_other_count = 0;
     for (uint32_t i = 0; i < g_table_count; i++) {
-        if (g_table[i].id < HV_HLE_COUNT) mask |= 1ull << g_table[i].id;
-        uint32_t w = sig_after_bytes(&g_table[i]) / 4u;
+        const HvHleSig *s = &g_table[i];
+        if (s->id < HV_HLE_COUNT) mask |= 1ull << s->id;
+        uint32_t w = sig_after_bytes(s) / 4u;
         if (w < minw) minw = w;
+        if (!is_exact_full(s) && (!is_masked_prefix(s) || s->back == 0) && sig_span_bytes(s) >= HV_HLE_PREFIX_BYTES) {
+            pref_tab_insert(g_pref_tab, s->prefix, i);
+            if (w < g_entry8_min_after_w) g_entry8_min_after_w = w;
+            if (s->back == 0 && s->flags == 0 && s->data_len == 0) {
+                pref_tab_insert(g_fast0_tab, s->prefix, i);
+                g_fast0_idx[g_fast0_count++] = (uint8_t)i;
+                uint32_t tlen = (uint32_t)s->length;
+                if (tlen < g_fast0_min_len) g_fast0_min_len = tlen;
+                if (tlen > g_fast0_max_len) g_fast0_max_len = tlen;
+                if (w < g_fast0_min_after_w) g_fast0_min_after_w = w;
+            } else {
+                g_entry8_ext[g_entry8_ext_count++] = (uint8_t)i;
+            }
+        } else {
+            g_other[g_other_count++] = (uint8_t)i;
+        }
     }
     g_enabled_mask = mask;
     g_min_after_words = g_table_count ? minw : ~0u;
@@ -378,6 +429,9 @@ static uint64_t prefix_hash_ex(const uint32_t *entry, uint32_t total_len,
     return fnv1a_words(entry, total_len, flags, back, data_len);
 }
 
+static inline int is_pcrel_word(uint32_t word);
+static inline uint64_t fnv1a_step_u32(uint64_t h, uint32_t mw);
+
 /* FNV-1a over the first min(32, total_len) bytes of base, with PC-relative fields
    masked as in digest_span (flags == 0).  Small (16-byte) spans hash all words. */
 static uint64_t masked_prefix_hash(const uint32_t *base, uint32_t total_len) {
@@ -385,11 +439,8 @@ static uint64_t masked_prefix_hash(const uint32_t *base, uint32_t total_len) {
     uint32_t nw = total_len < HV_HLE_PREFIX_BYTES ? total_len / 4u : HV_HLE_PREFIX_BYTES / 4u;
     for (uint32_t i = 0; i < nw; i++) {
         uint32_t w = base[i];
-        uint32_t mw = w & ~pc_relative_mask_ex(w, i * 4u, total_len, 0, 0, 0);
-        for (int b = 0; b < 4; b++) {
-            h ^= (uint64_t)((mw >> (b * 8)) & 0xffu);
-            h *= 0x0100000001b3ull;
-        }
+        uint32_t mw = is_pcrel_word(w) ? (w & ~pc_relative_mask_ex(w, i * 4u, total_len, 0, 0, 0)) : w;
+        h = fnv1a_step_u32(h, mw);
     }
     return h;
 }
@@ -509,21 +560,171 @@ int hv_hle_compute_sig(uint8_t id, const uint32_t *words, uint32_t nwords, uint1
     return hv_hle_compute_sig_ex(id, 0, 0, words, nwords, 0, 0, exit_off, out);
 }
 
+static inline int is_pcrel_word(uint32_t word) {
+    return ((word & 0x7c000000u) == 0x14000000u) ||
+           ((word & 0xff000000u) == 0x54000000u) ||
+           ((word & 0x7e000000u) == 0x34000000u) ||
+           ((word & 0x7e000000u) == 0x36000000u) ||
+           ((word & 0x1f000000u) == 0x10000000u) ||
+           ((word & 0x3b000000u) == 0x18000000u);
+}
+
+static inline uint64_t fnv1a_step_u32(uint64_t h, uint32_t mw) {
+    h ^= (uint64_t)(mw & 0xffu); h *= 0x0100000001b3ull;
+    h ^= (uint64_t)((mw >> 8) & 0xffu); h *= 0x0100000001b3ull;
+    h ^= (uint64_t)((mw >> 16) & 0xffu); h *= 0x0100000001b3ull;
+    h ^= (uint64_t)((mw >> 24) & 0xffu); h *= 0x0100000001b3ull;
+    return h;
+}
+
+static inline uint64_t fnv1a_raw8(const uint32_t w[8]) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int i = 0; i < 8; i++) h = fnv1a_step_u32(h, w[i]);
+    return h;
+}
+
+static int verify_and_fill(const HvHleSig *s, const uint32_t *code, uint8_t *out_id,
+                           uint16_t *out_after, uint16_t *out_exit, uint16_t *out_back) {
+    uint8_t dig[32];
+    uint16_t after_bytes;
+    if (is_exact_full(s)) {
+        const uint8_t *base = (const uint8_t *)(code - (s->back / 4u));
+        digest_exact_raw(base, sig_span_bytes(s), dig);
+        after_bytes = s->length;
+    } else if (is_masked_prefix(s)) {
+        const uint32_t *base = code - (s->back / 4u);
+        digest_span(base, (uint32_t)s->back + (uint32_t)s->length, 0, 0, 0, dig);
+        after_bytes = s->length;
+    } else {
+        digest_span(code, s->length, s->flags, s->back, s->data_len, dig);
+        after_bytes = (uint16_t)sig_after_bytes(s);
+    }
+    if (memcmp(dig, s->digest, 32) != 0) return 0;
+    if (out_id) *out_id = s->id;
+    if (out_after) *out_after = after_bytes;
+    if (out_exit) *out_exit = s->exit;
+    if (out_back) *out_back = s->back;
+    return 1;
+}
+
+static int probe_pref_tab(const uint8_t tab[HLE_PREF_TAB_SIZE], uint64_t pref,
+                          const uint32_t *code, uint32_t before_words, uint32_t avail_words,
+                          uint8_t *out_id, uint16_t *out_after, uint16_t *out_exit, uint16_t *out_back) {
+    uint32_t slot = (uint32_t)(pref ^ (pref >> 32)) & (HLE_PREF_TAB_SIZE - 1u);
+    for (uint32_t k = 0; k < HLE_PREF_TAB_SIZE; k++, slot = (slot + 1u) & (HLE_PREF_TAB_SIZE - 1u)) {
+        uint8_t ent = tab[slot];
+        if (!ent) return 0;
+        const HvHleSig *s = &g_table[ent - 1u];
+        if (s->prefix != pref) continue;
+        if (!(g_enabled_mask & (1ull << s->id))) continue;
+        uint32_t back_w = s->back / 4u;
+        uint32_t after_w = sig_after_bytes(s) / 4u;
+        if (back_w > before_words || after_w > avail_words) continue;
+        if (verify_and_fill(s, code, out_id, out_after, out_exit, out_back)) return 1;
+    }
+    return 0;
+}
+
 int hv_hle_match_ex(const uint32_t *code, uint32_t before_words, uint32_t avail_words,
                     uint8_t *out_id, uint16_t *out_after, uint16_t *out_exit, uint16_t *out_back) {
     if (!g_inited || !code || avail_words < g_min_after_words || !hv_hle_enabled()) return 0;
+    if (avail_words >= 8u && avail_words >= g_entry8_min_after_w) {
+        uint32_t w[8];
+        memcpy(w, code, sizeof w);
+        int any_pcrel = 0;
+        for (int i = 0; i < 8; i++)
+            if (is_pcrel_word(w[i])) { any_pcrel = 1; break; }
+        if (!any_pcrel) {
+            uint64_t h0 = fnv1a_raw8(w);
+            if (probe_pref_tab(g_pref_tab, h0, code, before_words, avail_words,
+                               out_id, out_after, out_exit, out_back))
+                return 1;
+        } else {
+            if (g_fast0_count && avail_words >= g_fast0_min_after_w) {
+                uint32_t m_lo[8], m_hi[8];
+                uint8_t diff_bits = 0;
+                uint64_t h_common = 0xcbf29ce484222325ull;
+                for (int i = 0; i < 8; i++) {
+                    m_lo[i] = is_pcrel_word(w[i]) ? pc_relative_mask_ex(w[i], (uint32_t)i * 4u, g_fast0_min_len, 0, 0, 0) : 0u;
+                    m_hi[i] = is_pcrel_word(w[i]) ? pc_relative_mask_ex(w[i], (uint32_t)i * 4u, g_fast0_max_len, 0, 0, 0) : 0u;
+                    if (m_lo[i] != m_hi[i]) diff_bits |= (uint8_t)(1u << i);
+                    else if (!diff_bits) h_common = fnv1a_step_u32(h_common, w[i] & ~m_lo[i]);
+                }
+                if (!diff_bits) {
+                    if (probe_pref_tab(g_fast0_tab, h_common, code, before_words, avail_words,
+                                       out_id, out_after, out_exit, out_back))
+                        return 1;
+                } else {
+                    /* Most blocks have only 1-2 branches in [min_len, max_len), collapsing all
+                       41 FAST0 lengths to 2-4 distinct mask bitsets -> probe g_fast0_tab directly. */
+                    uint8_t seen[8];
+                    int nseen = 0;
+                    for (uint32_t idx = 0; idx < g_fast0_count; idx++) {
+                        const HvHleSig *s = &g_table[g_fast0_idx[idx]];
+                        if (!(g_enabled_mask & (1ull << s->id))) continue;
+                        if (sig_after_bytes(s) / 4u > avail_words) continue;
+                        uint32_t len = (uint32_t)s->length;
+                        uint8_t mb = 0;
+                        for (uint8_t db = diff_bits; db; db &= (uint8_t)(db - 1u)) {
+                            int b = __builtin_ctz(db);
+                            if (pc_relative_mask_ex(w[b], (uint32_t)b * 4u, len, 0, 0, 0)) mb |= (uint8_t)(1u << b);
+                        }
+                        int dup = 0;
+                        for (int k = 0; k < nseen; k++) if (seen[k] == mb) { dup = 1; break; }
+                        if (dup) continue;
+                        if (nseen < 8) seen[nseen++] = mb;
+                        uint64_t pref = 0xcbf29ce484222325ull;
+                        for (int i = 0; i < 8; i++) {
+                            uint32_t mask_i = (diff_bits & (1u << i)) ? ((mb & (1u << i)) ? m_lo[i] : 0u) : m_lo[i];
+                            pref = fnv1a_step_u32(pref, w[i] & ~mask_i);
+                        }
+                        if (probe_pref_tab(g_fast0_tab, pref, code, before_words, avail_words,
+                                           out_id, out_after, out_exit, out_back))
+                            return 1;
+                    }
+                }
+            }
+            /* Deduplicate the 7 back>0/data-prefix entry8 sigs by their exact 8-word mask pattern. */
+            uint32_t ext_mw[4][8];
+            uint64_t ext_h[4];
+            int next_memo = 0;
+            for (uint32_t idx = 0; idx < g_entry8_ext_count; idx++) {
+                const HvHleSig *s = &g_table[g_entry8_ext[idx]];
+                if (!(g_enabled_mask & (1ull << s->id))) continue;
+                uint32_t back_w = s->back / 4u;
+                uint32_t after_w = sig_after_bytes(s) / 4u;
+                if (back_w > before_words || after_w > avail_words) continue;
+                uint32_t base_off = (s->flags & HV_HLE_SIG_DATA_PREFIX) ? 0u : (uint32_t)s->back;
+                uint32_t mw[8];
+                for (int i = 0; i < 8; i++)
+                    mw[i] = is_pcrel_word(w[i])
+                                ? (w[i] & ~pc_relative_mask_ex(w[i], base_off + (uint32_t)i * 4u, s->length, s->flags, s->back, s->data_len))
+                                : w[i];
+                uint64_t pref = 0;
+                int hit_m = 0;
+                for (int k = 0; k < next_memo; k++) {
+                    if (memcmp(ext_mw[k], mw, sizeof mw) == 0) { pref = ext_h[k]; hit_m = 1; break; }
+                }
+                if (!hit_m) {
+                    pref = fnv1a_raw8(mw);
+                    if (next_memo < 4) { memcpy(ext_mw[next_memo], mw, sizeof mw); ext_h[next_memo++] = pref; }
+                }
+                if (pref == s->prefix && verify_and_fill(s, code, out_id, out_after, out_exit, out_back))
+                    return 1;
+            }
+        }
+    }
     uint64_t raw_pref0 = 0;
     int raw0_done = 0;
-    for (uint32_t i = 0; i < g_table_count; i++) {
-        const HvHleSig *s = &g_table[i];
+    for (uint32_t idx = 0; idx < g_other_count; idx++) {
+        const HvHleSig *s = &g_table[g_other[idx]];
         if (!(g_enabled_mask & (1ull << s->id))) continue;
         uint32_t back_w = s->back / 4u;
-        uint32_t after_bytes = sig_after_bytes(s);
-        uint32_t after_w = after_bytes / 4u;
+        uint32_t after_w = sig_after_bytes(s) / 4u;
         if (back_w > before_words || after_w > avail_words) continue;
+        uint64_t pref;
         if (is_exact_full(s)) {
             const uint8_t *base = (const uint8_t *)(code - back_w);
-            uint64_t pref;
             uint32_t span = sig_span_bytes(s);
             if (back_w == 0 && span >= HV_HLE_PREFIX_BYTES) {
                 if (!raw0_done) {
@@ -534,43 +735,12 @@ int hv_hle_match_ex(const uint32_t *code, uint32_t before_words, uint32_t avail_
             } else {
                 pref = prefix_hash_raw(base, span);
             }
-            if (pref != s->prefix) continue;
-            uint8_t dig[32];
-            digest_exact_raw(base, span, dig);
-            if (memcmp(dig, s->digest, 32) == 0) {
-                if (out_id) *out_id = s->id;
-                if (out_after) *out_after = (uint16_t)after_bytes;
-                if (out_exit) *out_exit = s->exit;
-                if (out_back) *out_back = s->back;
-                return 1;
-            }
-            continue;
-        }
-        if (is_masked_prefix(s)) {
+        } else {
             const uint32_t *base = code - back_w;
-            uint32_t span = (uint32_t)s->back + (uint32_t)s->length;
-            if (masked_prefix_hash(base, span) != s->prefix) continue;
-            uint8_t dig[32];
-            digest_span(base, span, 0, 0, 0, dig);
-            if (memcmp(dig, s->digest, 32) == 0) {
-                if (out_id) *out_id = s->id;
-                if (out_after) *out_after = s->length;
-                if (out_exit) *out_exit = s->exit;
-                if (out_back) *out_back = s->back;
-                return 1;
-            }
-            continue;
+            pref = masked_prefix_hash(base, (uint32_t)s->back + (uint32_t)s->length);
         }
-        if (prefix_hash_ex(code, s->length, s->flags, s->back, s->data_len) != s->prefix) continue;
-        uint8_t dig[32];
-        digest_span(code, s->length, s->flags, s->back, s->data_len, dig);
-        if (memcmp(dig, s->digest, 32) == 0) {
-            if (out_id) *out_id = s->id;
-            if (out_after) *out_after = (uint16_t)after_bytes;
-            if (out_exit) *out_exit = s->exit;
-            if (out_back) *out_back = s->back;
+        if (pref == s->prefix && verify_and_fill(s, code, out_id, out_after, out_exit, out_back))
             return 1;
-        }
     }
     return 0;
 }

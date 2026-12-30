@@ -1184,6 +1184,29 @@ static void inl_objc_default_rr(Emit *e, InlineBails *b) {
     inl_bail_if_zero_w(e, b, 6, 6); /* no_default_rr */
 }
 
+static uint32_t inl_cbz(Emit *e, int rt);
+
+/* Check learned dyld shared-cache raw_isa classes whose retain(0)/release(1)
+   IMP was verified to be bare RET (0xd65f03c0).  Entered only when nonpointer==0
+   with raw_isa in x15; preserves x0 and x30 on hit. */
+static void inl_objc_raw_noop_check(Emit *e, InlineBails *b, int is_rel) {
+    _Static_assert(offsetof(HvStats, rt_noop_cls) + sizeof(((HvStats *)0)->rt_noop_cls) <= 32760u, "rt_noop_cls offset");
+    inl_bail_if_zero_w(e, b, 15, 1); /* null isa never matches an empty slot */
+    put(e, LDR_X(6, 28, HV_CPU_STATS_PTR));
+    put_add_imm(e, 6, 6, (int64_t)(offsetof(HvStats, rt_noop_cls) + (uint32_t)is_rel * 8u * 8u));
+    uint32_t hit[8];
+    for (int k = 0; k < 8; k++) {
+        put(e, LDR_X(7, 6, (uint32_t)k * 8u));
+        put(e, SUB_X(7, 15, 7));
+        hit[k] = inl_cbz(e, 7);
+    }
+    inl_bail_b_w(e, b, 1); /* raw_isa */
+    uint32_t hit_at = e->n;
+    for (int k = 0; k < 8; k++) patch_branch(&e->w[hit[k]], (int64_t)hit_at - hit[k]);
+    inl_inc_counter(e, HV_CPU_RT_HITS, e->inline_slot);
+    put_return(e);
+}
+
 /* objc_retain: increment the inline extra_rc field in the object's isa word with a
    relaxed CAS.  Only nonpointer isas, extra_rc 1..254, no sidetable, and classes
    with the default RR implementation qualify.  Check write permission only right
@@ -1196,7 +1219,7 @@ static void inl_objc_retain(Emit *e, InlineBails *b) {
     put(e, LDR_X(15, 15, 0));
     put(e, STR_X(15, 28, HV_CPU_SPILL(1))); /* raw isa */
     put(e, UBFM_X(6, 15, 0, 0));
-    inl_bail_if_zero_w(e, b, 6, 1); /* nonpointer */
+    uint32_t raw_br = inl_cbz(e, 6); /* nonpointer == 0: check learned no-op raw_isa classes */
     put(e, UBFM_X(6, 15, 55, 55));
     inl_bail_if_nonzero_w(e, b, 6, 2); /* has_sidetable_rc: slow path */
     put(e, UBFM_X(6, 15, 56, 63));
@@ -1215,6 +1238,8 @@ static void inl_objc_retain(Emit *e, InlineBails *b) {
     inl_bail_if_nonzero_w(e, b, 7, 7); /* cas_fail */
     inl_inc_counter(e, HV_CPU_RT_HITS, e->inline_slot);
     put_return(e);
+    patch_branch(&e->w[raw_br], (int64_t)e->n - raw_br);
+    inl_objc_raw_noop_check(e, b, 0);
 }
 
 /* objc_release: decrement extra_rc with a release CAS, but only when the result
@@ -1229,7 +1254,7 @@ static void inl_objc_release(Emit *e, InlineBails *b) {
     put(e, LDR_X(15, 15, 0));
     put(e, STR_X(15, 28, HV_CPU_SPILL(1)));
     put(e, UBFM_X(6, 15, 0, 0));
-    inl_bail_if_zero_w(e, b, 6, 1);
+    uint32_t raw_br = inl_cbz(e, 6); /* nonpointer == 0: check learned no-op raw_isa classes */
     put(e, UBFM_X(6, 15, 55, 55));
     inl_bail_if_nonzero_w(e, b, 6, 2);
     put(e, UBFM_X(6, 15, 56, 63));
@@ -1247,6 +1272,8 @@ static void inl_objc_release(Emit *e, InlineBails *b) {
     inl_bail_if_nonzero_w(e, b, 7, 7); /* cas_fail */
     inl_inc_counter(e, HV_CPU_RT_HITS, e->inline_slot);
     put_return(e);
+    patch_branch(&e->w[raw_br], (int64_t)e->n - raw_br);
+    inl_objc_raw_noop_check(e, b, 1);
 }
 
 /* Swift's retain/release entry starts with ADRP+LDRB of the instrumentation
@@ -2088,6 +2115,23 @@ static int emit_inline_hle(Emit *e, uint8_t id, const uint32_t *code, uint32_t a
             put(e, LDR_X(7, 6, off));
             inl_add_imm(e, 7, 7, 1);
             put(e, STR_X(7, 6, off));
+            if ((e->inline_slot == 1 || e->inline_slot == 2) && (w == 1 || w == 6)) {
+                _Static_assert(offsetof(HvStats, rt_bail_samp) + sizeof(((HvStats *)0)->rt_bail_samp) <= 32760u, "rt_bail_samp offset");
+                uint32_t samp_idx = (uint32_t)(e->inline_slot - 1) * 2u + (w == 6 ? 1u : 0u);
+                uint32_t samp_base = (uint32_t)offsetof(HvStats, rt_bail_samp) + samp_idx * 16u * 32u;
+                put(e, 0xf2401cffu); /* tst x7, #0xff (sample 1/256) */
+                uint32_t skip_samp = e->n;
+                put(e, 0x54000001u); /* b.ne skip */
+                put(e, UBFM_X(7, 7, 8, 11)); /* pos = (cnt >> 8) & 15 */
+                put_add_imm(e, 6, 6, (int64_t)samp_base);
+                put(e, ADD_LSL(6, 6, 7, 5)); /* &rt_bail_samp[samp_idx][pos] (32B stride) */
+                put(e, STR_X(w == 6 ? 15 : 31, 6, 8)); /* class_data_bits for no_drr; 0 for raw_isa */
+                put(e, LDR_X(15, 28, HV_CPU_SPILL(1))); /* raw isa */
+                put(e, STR_X(15, 6, 0));
+                put(e, STR_X(0, 6, 16)); /* obj */
+                put(e, STR_X(30, 6, 24)); /* caller lr */
+                patch_branch(&e->w[skip_samp], (int64_t)e->n - skip_samp);
+            }
             to_fail[n_stubs++] = e->n;
             put(e, B_OP);
         }

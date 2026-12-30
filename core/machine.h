@@ -79,7 +79,7 @@ _Static_assert((HV_BLOCK_EL1 | HV_BLOCK_FPOFF | HV_BLOCK_SPX | HV_BLOCK_PAN | HV
 
 #define HV_MAX_RAM 8
 #define HV_MAX_MMIO 48
-#define HV_BLOCK_HASH (1 << 22) /* 4M buckets (32 MB): keeps load factor < 1 at 3.5M+ blocks */
+#define HV_BLOCK_HASH (1 << 23) /* 8M buckets (64 MB): keeps load factor < 0.7 at 5M+ blocks */
 #define HV_JC_BITS 16
 #define HV_MAX_BLOCKS (3 << 20) /* a macOS boot runs well over a million distinct blocks; a full flush retranslates them all */
 #define HV_PROF_RING (1 << 16)
@@ -165,6 +165,8 @@ typedef struct HvStats {
     uint64_t hle_rt_installed[5]; /* translator-native ObjC/Swift fast paths installed */
     uint64_t hle_rt_mem_installed[5]; /* translator-native mem/string inline fast paths installed */
     uint64_t rt_bail_why[5][8];   /* HV_HLE_RT_STATS: per-reason bail counts for msgSend/objc_rr/swift_rr */
+    struct { uint64_t isa, aux, obj, lr; } rt_bail_samp[4][16]; /* HV_HLE_RT_STATS: sampled retain/release raw_isa & no_drr */
+    uint64_t rt_noop_cls[2][8]; /* learned dyld shared-cache raw_isa classes whose retain(0)/release(1) IMP is bare RET */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
     uint64_t wfi, wfi_ticks;  /* WFI exits, host ticks spent asleep */
 } HvStats;
@@ -296,6 +298,7 @@ typedef struct HvPerCpu {
     uint16_t gs_span;            /* last OOL_GROUP refill failure span */
     uint8_t gs_why, gs_first;    /* last OOL_GROUP failure reason (0..4) and grp->first insn index */
     struct { uint64_t va; uint32_t hits; } gs_seen[1024]; /* repeat detector for auto-demoting hot GROUP_SLOW blocks */
+    uint64_t wfi_ticks;          /* host ticks spent asleep in WFI by this CPU */
 } HvPerCpu;
 
 /* Adaptive host QoS: with input idle and the guest lightly loaded, the CPU threads can
@@ -510,7 +513,7 @@ static inline int hv_jit_metadata_set(const HvMachine *m, HvJitMetadata *table, 
 
 static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
     uint64_t h = (va >> 2) * 0xbf58476d1ce4e5b9ull ^ (pa >> 2) * 0x9e3779b97f4a7c15ull ^ (uint64_t)flags * 0x94d049bb133111ebull;
-    return (uint32_t)((h ^ (h >> 30)) >> (64 - 22)) & (HV_BLOCK_HASH - 1);
+    return (uint32_t)((h ^ (h >> 30)) >> (64 - 23)) & (HV_BLOCK_HASH - 1);
 }
 
 /* Lock-free: blocks are only added (release store) until a flush, which stops every CPU. */
@@ -550,6 +553,7 @@ extern int hv_knob[HV_K_COUNT];
 int hv_knob_set(HvMachine *m, const char *name, int value);
 /* HV_SYNC_WAIT=2 parks long acknowledgement waits only under reported host heat pressure. */
 void hv_set_host_thermal_pressure(int high);
+int hv_get_host_thermal_pressure(void);
 /* Debugging (HV_WATCH): which pages keep losing their translations. */
 extern uint32_t *hv_smc_counts;
 extern uint64_t *hv_smc_last;
