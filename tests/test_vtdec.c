@@ -972,6 +972,66 @@ static void check_release_timeout(void) {
         CHECK(hv_vtdec_msg_parse(&um, out, rlen));
         CHECK(hv_vtdec_msg_s32(&um, be32key(",err"), &uerr) == 1 && uerr == -12782);
     }
+
+    /* a Dbuf timeout with a queued frame pumps the next frame in FIFO order and arms dbuf_at;
+       a stale Dbuf reply for the timed-out req_id returns Dfub+rels without disturbing it */
+    n = 0;
+    put_header(req, &n, "dfrm", 1, 404);
+    memset(req + 16, 0x44, 16);
+    put_param_u64(req, &n, be32key(",frm"), "=s64", 10);
+    put_param(req, &n, be32key(",dfl"), "=u32", 1); /* async */
+    put_param_bytes(req, &n, be32key(",sbf"), "=sbf", stub, (uint32_t)sizeof stub);
+    nsent = 0;
+    CHECK(hv_vtdec_answer(&d, req, n, &st, out, sizeof out, &rlen, &gver) == 1);
+    CHECK(nsent == 1 && !memcmp(sent[0] + 8, "Dbuf", 4));
+    uint64_t stale_req = be64get(sent[0] + 32);
+
+    n = 0;
+    put_header(req, &n, "dfrm", 1, 405);
+    memset(req + 16, 0x44, 16);
+    put_param_u64(req, &n, be32key(",frm"), "=s64", 11);
+    put_param(req, &n, be32key(",dfl"), "=u32", 1); /* async, queued in later */
+    put_param_bytes(req, &n, be32key(",sbf"), "=sbf", stub, (uint32_t)sizeof stub);
+    nsent = 0;
+    CHECK(hv_vtdec_answer(&d, req, n, &st, out, sizeof out, &rlen, &gver) == 1);
+    CHECK(nsent == 0 && d.sessions[0].nlater == 1);
+
+    d.sessions[0].dbuf_at = hv_vtdec_now_ms() - HV_VTDEC_DBUF_WAIT_MS - 1;
+    nsent = 0;
+    hv_vtdec_wire_timeout(&d);
+    CHECK(nsent == 2 && !memcmp(sent[0] + 8, "Demt", 4) && !memcmp(sent[1] + 8, "Dbuf", 4));
+    CHECK(d.sessions[0].pending == 1 && d.sessions[0].frame_id == 11);
+    CHECK(d.sessions[0].nlater == 0 && d.sessions[0].dbuf_at != 0);
+    CHECK(d.dbuf_timeouts == 2);
+    uint64_t req11 = be64get(sent[1] + 32);
+    CHECK(req11 != stale_req && d.sessions[0].req_id == (uint32_t)req11);
+
+    rn = 0;
+    be32set(reply + rn, 48), memcpy(reply + rn + 4, "subs", 4);
+    be32set(reply + rn + 8, 0), be32set(reply + rn + 12, 564);
+    rn += 48;
+    put_header(reply, &rn, "Dbuf", 8, stale_req);
+    memcpy(reply + 64, d.sessions[0].uuid, 16);
+    put_param(reply, &rn, be32key(",err"), "=s32", 0);
+    {
+        uint8_t *a = reply + rn;
+        be32set(a, 32);
+        memcpy(a + 4, "para", 4);
+        be32set(a + 8, be32key(",uui"));
+        memcpy(a + 12, "=uui", 4);
+        memset(a + 16, 0x77, 16);
+        rn += 32;
+    }
+    nsent = 0;
+    CHECK(hv_vtdec_msg_parse(&g, reply, rn));
+    CHECK(hv_vtdec_handle_host_reply(&d, &g, &st) == 1);
+    CHECK(nsent == 2 && !memcmp(sent[0] + 8, "Dfub", 4) && !memcmp(sent[1] + 4, "rels", 4));
+    CHECK(be64get(sent[1] + 8) == 564);
+    CHECK(d.stale_dbuf == 1 && d.sessions[0].pending == 1 && d.sessions[0].frame_id == 11);
+    free(d.sessions[0].sbf);
+    d.sessions[0].sbf = NULL;
+    free(d.sessions[0].later);
+    d.sessions[0].later = NULL;
 }
 
 /* The Annex B access unit from a stored sample buffer and the format description's record:

@@ -301,6 +301,9 @@ uint32_t hv_vtdec_build_rels(uint8_t *buf, uint32_t cap, const uint64_t *ids, ui
    sub-layers (sps_max_sub_layers_minus1) is put at the highest it names. Its length, or 0 when
    the sample has no access unit. Caller frees the result. */
 uint32_t hv_vtdec_annexb(const HvVtdecSession *s, uint8_t **out);
+/* Same, optionally omitting out-of-band avcC/hvcC parameter sets when the live decoder
+   session already holds its active (possibly in-band updated) parameter sets. */
+uint32_t hv_vtdec_annexb_ex(const HvVtdecSession *s, int include_ps, uint8_t **out);
 
 /* The guest's answer to a host request (`VT_FLAG_REPLY_TO_HOST`): 1 handled, 0 not ours. Its
    statuses: *status set from `,err` (0 when absent). */

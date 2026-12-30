@@ -117,8 +117,10 @@ typedef struct {
     int broken;                   /* the decoder failed a frame and was dropped: this stream waits
                                      for a keyframe, which makes the decoder anew. A frame missing
                                      from a decoder's reference frames leaves every frame after it
-                                     failing (kVTVideoDecoderMalfunctionErr, -12909), so the next
+                                     failing (kVTVideoDecoderBadDataErr, -12909), so the next
                                      decode is not to be tried on a decoder that cannot go on. */
+    int fail_streak;              /* consecutive non-IDR decode failures on this live session */
+    uint32_t broken_skips;        /* frames skipped while waiting for a keyframe */
 } VtStream;
 
 struct HvVtdecDecode {
@@ -201,6 +203,7 @@ static void drop_stream(VtStream *s) {
     s->fourcc = 0;
     s->tile = 0;
     s->tiles = 0;
+    s->fail_streak = 0;
 }
 
 /* One frame the decoder's output callback fills in, waited for on its condition variable. */
@@ -404,6 +407,11 @@ void hv_vtdec_decode_forget(HvVtdecDecode *d, int slot) {
     pool_put(d, &d->s[slot]);
 }
 
+int hv_vtdec_decode_has_session(const HvVtdecDecode *d, int slot) {
+    if (!d || slot < 0 || slot >= HV_VTDEC_DECODE_SLOTS) return 0;
+    return d->s[slot].session != NULL;
+}
+
 size_t hv_vtdec_picture_bytes(uint32_t width, uint32_t height) {
     size_t luma = (size_t)width * 2 * height;
     size_t chroma = (size_t)((width + 1) / 2) * 4 * ((height + 1) / 2);
@@ -584,16 +592,25 @@ int hv_vtdec_decode_frame_native(HvVtdecDecode *d, int slot, int codec, const ui
     int key = codec == HV_VTDEC_H264 ? first_type == 5 : (first_type >= 16 && first_type <= 21);
     if (s->broken) {
         if (!key) {
+            s->broken_skips++;
+            if (s->broken_skips == 1 || (s->broken_skips % 60) == 0)
+                fprintf(stderr, "vtdec: slot=%d broken skip #%u (codec=%d type=%d %ux%u)\n",
+                        slot, s->broken_skips, codec, first_type, width, height);
             free(avcc);
             return fail(err, errlen, "the stream waits for a keyframe (a decoder it cannot go on from)");
         }
+        if (s->broken_skips)
+            fprintf(stderr, "vtdec: slot=%d keyframe (type=%d) resumed after %u skipped frames\n",
+                    slot, first_type, s->broken_skips);
         s->broken = 0; /* the frame starts the decoder anew, made of the sets below */
+        s->broken_skips = 0;
+        s->fail_streak = 0;
     }
     uint8_t needed = codec == HV_VTDEC_H264 ? (uint8_t)(1u << PS_SPS | 1u << PS_PPS) : 0x7;
     PsSet merged;
     memset(&merged, 0, sizeof merged);
     int from_pool = 0;
-    if ((now.have & needed) == needed) {
+    if (now.have && (((s->session && s->codec == codec ? s->ps.have : 0) | now.have) & needed) == needed) {
         merged = s->ps;
         for (int i = 0; i < PS_MAX; i++)
             if (now.have & (1u << i)) {
@@ -601,7 +618,21 @@ int hv_vtdec_decode_frame_native(HvVtdecDecode *d, int slot, int codec, const ui
                 merged.len[i] = now.len[i];
                 merged.have |= (uint8_t)(1u << i);
             }
+        int had_session = (s->session != NULL);
         if (!s->session || s->codec != codec || !ps_same(&merged, &s->ps)) {
+            if (had_session && !tile) {
+                static uint32_t said_ps;
+                if (said_ps++ < 16 || (said_ps % 32) == 0) {
+                    unsigned diff = 0;
+                    for (int i = 0; i < PS_MAX; i++)
+                        if (merged.len[i] != s->ps.len[i] ||
+                            (merged.len[i] && memcmp(merged.data[i], s->ps.data[i], merged.len[i])))
+                            diff |= 1u << i;
+                    fprintf(stderr, "vtdec: slot=%d PS change (key=%d type=%d npic=%zu sps:%u->%u pps:%u->%u vps:%u->%u diff=0x%x); recreate\n",
+                            slot, key, first_type, npic, s->ps.len[PS_SPS], merged.len[PS_SPS],
+                            s->ps.len[PS_PPS], merged.len[PS_PPS], s->ps.len[PS_VPS], merged.len[PS_VPS], diff);
+                }
+            }
             if (s->session) drop_stream(s);
             /* A tile session's decoder from the pool is one the hardware already made: the guest
                opens a decoder session for each wallpaper tile, and making a hardware session costs
@@ -612,6 +643,18 @@ int hv_vtdec_decode_frame_native(HvVtdecDecode *d, int slot, int codec, const ui
             if (!from_pool && make_session(s, codec, &merged, surface_fourcc, tile, err, errlen) != 0) {
                 free(avcc);
                 return -1;
+            }
+            if (!tile) {
+                static uint32_t said_sess;
+                if (said_sess++ < 16 || (said_sess % 32) == 0) {
+                    char pf[5] = {
+                        (char)(s->fourcc >> 24), (char)(s->fourcc >> 16),
+                        (char)(s->fourcc >> 8), (char)s->fourcc, 0
+                    };
+                    fprintf(stderr, "vtdec: slot=%d session open (codec=%d key=%d type=%d npic=%zu %ux%u sps=%u pps=%u out='%s')\n",
+                            slot, codec, key, first_type, npic, width, height,
+                            s->ps.len[PS_SPS], s->ps.len[PS_PPS], pf);
+                }
             }
         } else if (tile) {
             s->tile = 1; /* the guest closed it from a tile session: keep it in the pool */
@@ -629,6 +672,7 @@ int hv_vtdec_decode_frame_native(HvVtdecDecode *d, int slot, int codec, const ui
        tried once more on a decoder made fresh from this stream's own parameter sets: the pooled one
        may hold another stream's reference frames or output. */
     for (int attempt = 0;; attempt++) {
+        int last_status = 0, last_done = 1;
         CMBlockBufferRef bb = NULL;
         OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, navcc, kCFAllocatorDefault, NULL, 0, navcc,
                                                          kCMBlockBufferAssureMemoryNowFlag, &bb);
@@ -696,6 +740,7 @@ int hv_vtdec_decode_frame_native(HvVtdecDecode *d, int slot, int codec, const ui
         w.image = NULL;
         pthread_mutex_unlock(&w.mu);
         if (!done) {
+            last_done = 0;
             /* The decoder stalled: finish what it still holds and drop the session, so nothing comes
                back into w after it goes. */
             VTDecompressionSessionWaitForAsynchronousFrames(s->session);
@@ -715,6 +760,7 @@ int hv_vtdec_decode_frame_native(HvVtdecDecode *d, int slot, int codec, const ui
         pthread_cond_destroy(&w.cv);
         pthread_mutex_destroy(&w.mu);
         if (status != noErr || !pb) {
+            last_status = (int)status;
             if (pb) CVPixelBufferRelease(pb);
             /* the sample's NAL count, its first NAL's type and the first bytes of that NAL: 19/20/21
                an IDR frame, 1 a P frame (a P frame with no reference of its own is
@@ -759,6 +805,8 @@ int hv_vtdec_decode_frame_native(HvVtdecDecode *d, int slot, int codec, const ui
             CVPixelBufferGetIOSurface(pb) && planar_view(pb, out, f, NULL, 0) == 0) {
             *native = pb; /* transfer the retain and the read lock while the guest write reads these planes */
             s->broken = 0;
+            s->broken_skips = 0;
+            s->fail_streak = 0;
             free(avcc);
             return 0;
         }
@@ -771,17 +819,36 @@ int hv_vtdec_decode_frame_native(HvVtdecDecode *d, int slot, int codec, const ui
         CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
         CVPixelBufferRelease(pb);
         s->broken = 0; /* the decoder came through: the stream goes on from it */
+        s->broken_skips = 0;
+        s->fail_streak = 0;
         free(avcc);
         return r;
 
     retry_or_return:
         if (attempt == 0) {
-            /* the decoder failed the picture: a fresh decoder of this stream's own is made, and
-               the picture is tried on it once more (a pooled one may hold another stream's
-               reference frames; a frame's own may have failed the one frame in it) */
             char why[200];
             int pooled = from_pool;
             snprintf(why, sizeof why, "%s", err && errlen && err[0] ? err : "the decoder failed the picture");
+            /* A non-IDR frame returning kVTVideoDecoderBadDataErr (-12909) on the stream's own
+               live decoder must NOT destroy the decoder and retry on an empty session: that wipes
+               all valid DPB references, guarantees a second -12909, and forces s->broken = 1 until
+               the next keyframe. Keep the session alive across isolated bad/reordered frames; only
+               drop and wait for a keyframe after 8 consecutive failures. */
+            if (!pooled && !tile && !key && last_done && last_status == kVTVideoDecoderBadDataErr &&
+                s->session) {
+                s->fail_streak++;
+                static uint32_t said_keep;
+                if (said_keep++ < 16 || (said_keep % 32) == 0)
+                    fprintf(stderr, "vtdec: slot=%d non-IDR fail streak=%d (%s); action=%s\n",
+                            slot, s->fail_streak, why, s->fail_streak >= 8 ? "wait_key" : "keep");
+                if (s->fail_streak >= 8) {
+                    drop_stream(s);
+                    s->broken = 1;
+                    s->broken_skips = 0;
+                }
+                free(avcc);
+                return -1;
+            }
             drop_stream(s);
             from_pool = 0;
             if (make_session(s, codec, &merged, surface_fourcc, tile, err, errlen) != 0) {
@@ -789,17 +856,25 @@ int hv_vtdec_decode_frame_native(HvVtdecDecode *d, int slot, int codec, const ui
                 return -1;
             }
             if (tile) s->tiles = 1; /* this is the first tile of the decoder just made */
-            static int said_retry;
-            if (said_retry++ < 8)
-                fprintf(stderr, "vtdec: a %s fails on its %s decoder (%s); a fresh one is made\n",
-                        tile ? "tile" : "frame", pooled ? "pooled" : "own", why);
+            static uint32_t said_retry;
+            if (said_retry++ < 16 || (said_retry % 32) == 0)
+                fprintf(stderr, "vtdec: slot=%d a %s fails on its %s decoder (key=%d done=%d st=%d, %s); recreate\n",
+                        slot, tile ? "tile" : "frame", pooled ? "pooled" : "own", key, last_done,
+                        last_status, why);
             continue;
         }
         /* the decoder made fresh for it fails it too: the stream cannot go on from here (a frame
            it never decoded is missing from every frame after it), so the decoder goes and the
            stream waits for a keyframe rather than failing the guest's frames one by one on it */
+        {
+            static uint32_t said_broken;
+            if (said_broken++ < 16 || (said_broken % 32) == 0)
+                fprintf(stderr, "vtdec: slot=%d retry failed (key=%d type=%d st=%d); wait_key\n",
+                        slot, key, first_type, last_status);
+        }
         drop_stream(s);
         s->broken = 1;
+        s->broken_skips = 0;
         free(avcc);
         return -1;
     }

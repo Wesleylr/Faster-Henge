@@ -97,8 +97,9 @@ typedef struct HvVtdecSession {
     /* How long a `Dbuf` waits for the guest's answer (the reference host's BUFFER_REPLY_WAIT,
        reims-vgpu's paravirt decoder): past it the frame fails (`Demt` with kVTParameterErr, no
        buffer) rather than wait for an answer that may never come, and an answer that arrives
-       then is a buffer no frame takes: named unused (`Dfub`), its surface let go of. */
-#define HV_VTDEC_DBUF_WAIT_MS 1100u
+       then is a buffer no frame takes: named unused (`Dfub`), its surface let go of. Set to
+       3000 ms so transient host/guest GPU bursts do not drop reference frames mid-GOP. */
+#define HV_VTDEC_DBUF_WAIT_MS 3000u
     /* A synchronous frame's answer, held back: a frame sent without
        kVTDecodeFrame_EnableAsynchronousDecompression is answered only once it is emitted (the
        reference host's order), so the guest's VideoToolbox sees the decoded frame before its
@@ -180,7 +181,12 @@ typedef struct HvVtdec {
     uint64_t sent;        /* messages a receive buffer took */
     uint64_t dropped_out; /* messages the outbox had no room for */
     uint64_t small_rx;    /* receive buffers too small for the message (given back empty) */
+    uint64_t dbuf_timeouts; /* pending Dbuf requests timed out */
+    uint64_t stale_dbuf;    /* late or mismatched Dbuf replies discarded */
+    uint64_t later_dropped; /* queued frames dropped past HV_VTDEC_LATER_BYTES */
+    uint64_t last_diag_ms;  /* rate-limit un-gated error summary line */
     uint64_t fragments;   /* fragments kept toward a whole message */
+    uint8_t frag_uuid[16]; /* session UUID owning the buffered partial fragment */
     /* the driver's last request and the status it was answered with, so the next message says
        whether the answer was taken (the same ask again: no; a close after a nonzero status: it
        read it as an error) */
@@ -191,7 +197,7 @@ typedef struct HvVtdec {
     uint64_t retried;           /* the same request and identifier after a nonzero status */
     uint64_t closed_after_error; /* a close right after a nonzero status */
     /* messages waiting for a receive buffer of queue 1, oldest first */
-#define HV_VTDEC_OUTBOX 32
+#define HV_VTDEC_OUTBOX 128
     struct { uint8_t *b; uint32_t len; } out[HV_VTDEC_OUTBOX];
     uint32_t out_head, out_n;
     /* a fragmented message's bytes so far (the guest splits a sample buffer's) */

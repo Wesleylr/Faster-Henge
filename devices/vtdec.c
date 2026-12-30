@@ -252,9 +252,9 @@ static int deliver_one(HvVtdec *d, const uint8_t *msg, uint32_t len, int log) {
 static void out_push(HvVtdec *d, const uint8_t *msg, uint32_t len) {
     if (d->out_n == HV_VTDEC_OUTBOX) {
         d->dropped_out++;
-        if (say(d))
-            fprintf(stderr, "vtdec: the outbox is full: a %u-byte message dropped (nothing to send it in)\n",
-                    len);
+        if (d->dropped_out <= 8 || (d->dropped_out % 64) == 0 || say(d))
+            fprintf(stderr, "vtdec: the outbox is full (%u): a %u-byte message dropped (total %llu)\n",
+                    (unsigned)HV_VTDEC_OUTBOX, len, (unsigned long long)d->dropped_out);
         return;
     }
     uint32_t slot = (d->out_head + d->out_n) % HV_VTDEC_OUTBOX;
@@ -465,9 +465,18 @@ static void handle_request(HvVtdec *d, HvVirtqElem *e, int q, int log) {
     int partial = d->frag_len != 0;
     if (more) {
         uint32_t add = skip && skip <= len ? len - skip : 0;
+        if (partial && memcmp(d->frag_uuid, m.uuid, 16) != 0) {
+            static uint32_t said_interleave;
+            if (said_interleave++ < 8)
+                fprintf(stderr, "vtdec: fragment session switch dropped %u stale bytes\n", d->frag_len);
+            d->frag_len = 0;
+            partial = 0;
+        }
         if (d->frag_len + add > HV_VTDEC_FRAG_MAX) {
             d->frag_len = 0;
-            if (log) fprintf(stderr, "vtdec: a fragmented message past %u bytes: dropped\n", HV_VTDEC_FRAG_MAX);
+            static uint32_t said_frag_max;
+            if (said_frag_max++ < 8 || log)
+                fprintf(stderr, "vtdec: a fragmented message past %u bytes: dropped\n", HV_VTDEC_FRAG_MAX);
         } else if (add) {
             if (d->frag_len + add > d->frag_cap) {
                 uint32_t grow = d->frag_len + add + 65536;
@@ -475,6 +484,7 @@ static void handle_request(HvVtdec *d, HvVirtqElem *e, int q, int log) {
                 if (p) d->frag = p, d->frag_cap = grow;
             }
             if (d->frag && d->frag_len + add <= d->frag_cap) {
+                if (!partial) memcpy(d->frag_uuid, m.uuid, 16);
                 memcpy(d->frag + d->frag_len, head + skip, add);
                 d->frag_len += add;
                 d->fragments++;
@@ -493,6 +503,15 @@ static void handle_request(HvVtdec *d, HvVirtqElem *e, int q, int log) {
         return;
     }
     if (partial) {
+        if (memcmp(d->frag_uuid, m.uuid, 16) != 0) {
+            static uint32_t said_interleave_end;
+            if (said_interleave_end++ < 8)
+                fprintf(stderr, "vtdec: last fragment session mismatch dropped %u stale bytes\n", d->frag_len);
+            d->frag_len = 0;
+            handle_message(d, e, q, head, len, log);
+            free(head);
+            return;
+        }
         /* the last fragment ends the message: its own bytes, then what was kept of the rest */
         uint32_t whole = len + d->frag_len;
         uint8_t *buf = malloc(whole);
@@ -607,6 +626,18 @@ static void vtdec_notify(HvVirtio *v, int q) {
     hv_vtdec_wire_timeout(d);
     if (out_flush(d, log)) raised = 1;
     if (done || raised) hv_virtio_interrupt(v);
+    if (d->decode_failed || d->dbuf_timeouts || d->stale_dbuf || d->later_dropped || d->dropped_out) {
+        uint64_t now = hv_vtdec_now_ms();
+        if (now - d->last_diag_ms >= 5000) {
+            d->last_diag_ms = now;
+            fprintf(stderr, "vtdec: diag decoded=%llu failed=%llu dbuf_to=%llu stale_dbuf=%llu "
+                            "later_drop=%llu out_drop=%llu out_n=%u\n",
+                    (unsigned long long)d->decoded, (unsigned long long)d->decode_failed,
+                    (unsigned long long)d->dbuf_timeouts, (unsigned long long)d->stale_dbuf,
+                    (unsigned long long)d->later_dropped, (unsigned long long)d->dropped_out,
+                    (unsigned)d->out_n);
+        }
+    }
     if (stall) {
         uint64_t dt = mach_absolute_time() - t0;
         if (dt >= stall)
@@ -713,13 +744,15 @@ void hv_vtdec_destroy(HvVtdec *d) {
                 "vtdec: end: %llu requests answered, %llu refused; %llu replies built, %llu sent, "
                 "%llu still waiting; %llu too-small buffers, %llu messages dropped; %llu fragments "
                 "kept; %llu retried after a status, %llu closed on one; %llu frames decoded, %llu "
-                "failed to decode; config %u reads %u writes\n",
+                "failed to decode; %llu dbuf timeouts, %llu stale dbuf, %llu later dropped; config %u reads %u writes\n",
                 (unsigned long long)d->answered, (unsigned long long)d->refused,
                 (unsigned long long)d->replies, (unsigned long long)d->sent,
                 (unsigned long long)d->out_n, (unsigned long long)d->small_rx,
                 (unsigned long long)d->dropped_out, (unsigned long long)d->fragments,
                 (unsigned long long)d->retried, (unsigned long long)d->closed_after_error,
-                (unsigned long long)d->decoded, (unsigned long long)d->decode_failed, d->reads,
+                (unsigned long long)d->decoded, (unsigned long long)d->decode_failed,
+                (unsigned long long)d->dbuf_timeouts, (unsigned long long)d->stale_dbuf,
+                (unsigned long long)d->later_dropped, d->reads,
                 d->writes);
     for (uint32_t i = 0; i < HV_VTDEC_OUTBOX; i++) free(d->out[i].b);
     free(d->frag);

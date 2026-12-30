@@ -31,6 +31,8 @@ typedef struct HvVtdecDecode HvVtdecDecode;
    memory. */
 HvVtdecDecode *hv_vtdec_decode_new(void);
 void hv_vtdec_decode_free(HvVtdecDecode *d);
+/* Returns 1 if `slot` currently holds a live VideoToolbox decoder session. */
+int hv_vtdec_decode_has_session(const HvVtdecDecode *d, int slot);
 
 /* Called about once a millisecond while a decode is waiting for VideoToolbox; lets a
    guest's vCPU thread service pending cross-CPU requests (TLBIs) in the meantime. */
