@@ -32,6 +32,11 @@ uint32_t hv_pvg_lite_task_page(HvPvgLite *p, uint32_t task, uint64_t offset);
 uint8_t *hv_pvg_lite_page(HvPvgLite *p, uint32_t guest_page);
 void *hv_pvg_lite_phys(HvPvgLite *p, uint64_t pa, uint64_t length);
 uint64_t hv_pvg_lite_task_objects(HvPvgLite *p, uint32_t task);
+/* Update a task's root page table or object list (serialized on the Metal worker when active).
+   hv_pvg_lite_set_task_root clears stale object-list offsets when the root page changes and
+   returns 1 if an existing non-zero root was replaced, 0 otherwise. */
+int hv_pvg_lite_set_task_root(HvPvgLite *p, uint32_t task, uint32_t page);
+void hv_pvg_lite_set_task_objects(HvPvgLite *p, uint32_t task, uint64_t objects, uint64_t placement);
 /* The guest's GPU driver is an older one (macOS 14 seen): no object list command, compact surface descriptions. */
 int hv_pvg_lite_old_driver(HvPvgLite *p);
 /* A surface's descriptor (1 KB), or NULL if the mapper has none for it. */

@@ -88,6 +88,7 @@ struct HvPvgLite {
     uint32_t task_root[512]; /* page of each task's root, by the id in commands */
     uint64_t task_objects[512], task_placement[512]; /* task offsets of its object lists */
     int old_driver; /* macOS 14's (and older?) GPU driver: object lists at a fixed place, compact surface descriptions */
+    int seen_obj_list; /* once op 0x44 is observed, never misclassify a reused/mid-init task as old_driver */
     uint8_t obj_seen[512][8192];
     int tally;
     uint64_t counts[6][256];
@@ -136,7 +137,7 @@ static void do_root(HvPvgLite *p) {
         if (p->log) fprintf(stderr, "hengevm: pvg-lite: root op %x len %x stamp %x\n", hdr[0], hdr[1], hdr[2]);
         if ((hdr[0] & 0xffff) == 0x38 && hdr[1] >= 28) {
             uint32_t *id = guest32(p, buf + off + (at + 12) % ring), *page = guest32(p, buf + off + (at + 24) % ring);
-            if (id && page && *id >> 1 < 512) p->task_root[*id >> 1] = *page;
+            if (id && page) hv_pvg_lite_set_task_root(p, *id >> 1, *page);
         }
         if ((hdr[0] & 0xffff) == 0x3a && hdr[1] >= 24) {
             uint32_t *count = guest32(p, buf + off + (at + 12) % ring), *page = guest32(p, buf + off + (at + 20) % ring);
@@ -185,7 +186,7 @@ void hv_pvg_lite_set_mode(uint32_t width, uint32_t height) {
 static void display_set_page(HvPvgLite *p, uint64_t pa) {
     uint8_t *d = hv_phys_ptr(p->m, pa, 0x4000);
     if (!d) return;
-    p->display_pa = pa;
+    __atomic_store_n(&p->display_pa, pa, __ATOMIC_RELEASE);
 #define PUT32(off, v) (*(uint32_t *)(d + (off)) = (uint32_t)(v))
 #define PUTF(off, v) (*(float *)(d + (off)) = (v))
     PUT32(0x00, 1);
@@ -244,7 +245,8 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
 }
 
 static void display_ack(HvPvgLite *p, uint32_t seq) {
-    uint8_t *d = p->display_pa ? hv_phys_ptr(p->m, p->display_pa, 0x4000) : NULL;
+    uint64_t pa = __atomic_load_n(&p->display_pa, __ATOMIC_ACQUIRE);
+    uint8_t *d = pa ? hv_phys_ptr(p->m, pa, 0x4000) : NULL;
     if (!d) return;
     *(uint32_t *)(d + 0xfbc) = seq;
     d[0xfa9] = 0;
@@ -252,12 +254,13 @@ static void display_ack(HvPvgLite *p, uint32_t seq) {
 }
 
 static int task_read(HvPvgLite *p, uint32_t task, uint64_t off, void *to, uint32_t n);
-static void display_swap(HvPvgLite *p, uint64_t mapping, const uint32_t *args) {
-    uint8_t *d = p->display_pa ? hv_phys_ptr(p->m, p->display_pa, 0x4000) : NULL;
+static void display_swap(HvPvgLite *p, uint64_t mapping, const uint32_t *args, uint32_t nbytes) {
+    uint64_t pa = __atomic_load_n(&p->display_pa, __ATOMIC_ACQUIRE);
+    uint8_t *d = pa ? hv_phys_ptr(p->m, pa, 0x4000) : NULL;
     if (!d) return;
-    memcpy(d + 0xf80, args + 4, 16); /* gamma table offset, length */
-    memcpy(d + 0xf90, args + 8, 8);  /* gamma entries, sum */
-    {   /* m4 fork: say what the gamma table is whenever it changes (colour is washed out without it) */
+    if (nbytes >= 32) memcpy(d + 0xf80, args + 4, 16); /* gamma table offset, length */
+    if (nbytes >= 40) memcpy(d + 0xf90, args + 8, 8);  /* gamma entries, sum */
+    if (nbytes >= 40) {   /* m4 fork: say what the gamma table is whenever it changes (colour is washed out without it) */
         static uint32_t last[6];
         if (memcmp(last, args + 4, sizeof last)) {
             memcpy(last, args + 4, sizeof last);
@@ -302,11 +305,11 @@ static void display_swap(HvPvgLite *p, uint64_t mapping, const uint32_t *args) {
             fprintf(stderr, "\n");
         }
     }
-    p->swaps++;
-    *(uint32_t *)(d + 0xf98) = (uint32_t)p->swaps;
+    uint64_t swaps = __atomic_add_fetch(&p->swaps, 1, __ATOMIC_RELAXED);
+    *(uint32_t *)(d + 0xf98) = (uint32_t)swaps;
     *(uint32_t *)(d + 0xfb0) = (uint32_t)mapping;
     __atomic_fetch_or((uint32_t *)(d + 0x100), 2, __ATOMIC_RELEASE);
-    if (p->log) fprintf(stderr, "hengevm: pvg-lite: swap %llu: mapping %llu\n", (unsigned long long)p->swaps, (unsigned long long)mapping);
+    if (p->log) fprintf(stderr, "hengevm: pvg-lite: swap %llu: mapping %llu\n", (unsigned long long)swaps, (unsigned long long)mapping);
 }
 
 /* Task memory: the root page holds {table page, depth}; each level has 4096
@@ -418,6 +421,7 @@ void *hv_pvg_lite_phys(HvPvgLite *p, uint64_t pa, uint64_t length) {
 uint64_t hv_pvg_lite_task_objects(HvPvgLite *p, uint32_t task) {
     if (task >= 512) return 0;
     if (!p->task_objects[task] && p->task_root[task]) {
+        if (__atomic_load_n(&p->seen_obj_list, __ATOMIC_ACQUIRE)) return 0;
         if (!p->old_driver) {
             p->old_driver = 1;
             fprintf(stderr, "hengevm: pvg-lite: an older guest GPU driver (no object list command): its own layouts\n");
@@ -425,6 +429,25 @@ uint64_t hv_pvg_lite_task_objects(HvPvgLite *p, uint32_t task) {
         return OLD_DRIVER_OBJECTS;
     }
     return p->task_objects[task];
+}
+
+int hv_pvg_lite_set_task_root(HvPvgLite *p, uint32_t task, uint32_t page) {
+    if (!p || task >= 512) return 0;
+    uint32_t prev = p->task_root[task];
+    p->task_root[task] = page;
+    if (prev != page) {
+        p->task_objects[task] = 0;
+        p->task_placement[task] = 0;
+        return prev != 0;
+    }
+    return 0;
+}
+
+void hv_pvg_lite_set_task_objects(HvPvgLite *p, uint32_t task, uint64_t objects, uint64_t placement) {
+    if (!p || task >= 512) return;
+    if (objects) __atomic_store_n(&p->seen_obj_list, 1, __ATOMIC_RELEASE);
+    p->task_objects[task] = objects;
+    p->task_placement[task] = placement;
 }
 
 int hv_pvg_lite_old_driver(HvPvgLite *p) { return p->old_driver; }
@@ -477,7 +500,8 @@ void hv_pvg_lite_stats_periodic(HvPvgLite *p, int interval_s) {
 }
 
 uint64_t hv_pvg_lite_gpu_frames(HvPvgLite *p) {
-    return p && p->metal ? hv_pvg_metal_gpu_frames(p->metal) : 0;
+    HvPvgMetal *metal = p ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
+    return metal ? hv_pvg_metal_gpu_frames(metal) : 0;
 }
 
 void hv_pvg_lite_surface_written(HvPvgLite *p, uint32_t mapping, CVPixelBufferRef buffer) {
@@ -486,11 +510,13 @@ void hv_pvg_lite_surface_written(HvPvgLite *p, uint32_t mapping, CVPixelBufferRe
 }
 
 int hv_pvg_lite_snapshot(HvPvgLite *p, uint8_t *bgra, uint32_t width, uint32_t height) {
-    return p && p->metal ? hv_pvg_metal_snapshot(p->metal, bgra, width, height) : -1;
+    HvPvgMetal *metal = p ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
+    return metal ? hv_pvg_metal_snapshot(metal, bgra, width, height) : -1;
 }
 
 int hv_pvg_lite_frame(HvPvgLite *p, const uint8_t **pixels, uint32_t *width, uint32_t *height) {
-    return p && p->metal ? hv_pvg_metal_frame(p->metal, pixels, width, height) : -1;
+    HvPvgMetal *metal = p ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
+    return metal ? hv_pvg_metal_frame(metal, pixels, width, height) : -1;
 }
 
 static void tally_object(HvPvgLite *p, uint32_t task, uint32_t ref, const char *why) {
@@ -612,16 +638,20 @@ static void channel_command(HvPvgLite *p, const uint32_t *table, uint32_t size, 
         }
     }
     if (op == 0x38) {
-        ring_read(p, table, size, rd + 12 + skip, args, 16);
-        if (args[0] >> 1 < 512) p->task_root[args[0] >> 1] = args[3];
+        if (!p->metal && n >= 16) {
+            ring_read(p, table, size, rd + 12 + skip, args, 16);
+            hv_pvg_lite_set_task_root(p, args[0] >> 1, args[3]);
+        }
         return;
     }
     if (op == 0x44) {
-        ring_read(p, table, size, rd + 12 + skip, args, 28);
-        if (args[0] < 512) {
-            p->task_objects[args[0]] = (uint64_t)args[2] << 32 | args[1];
-            p->task_placement[args[0]] = (uint64_t)args[4] << 32 | args[3];
-            if (p->tally) fprintf(stderr, "pvgobj list task %u objects %llx len %x placement %llx len %x\n", args[0], (unsigned long long)p->task_objects[args[0]], args[5], (unsigned long long)p->task_placement[args[0]], args[6]);
+        if (!p->metal && n >= 28) {
+            ring_read(p, table, size, rd + 12 + skip, args, 28);
+            if (args[0] < 512) {
+                hv_pvg_lite_set_task_objects(p, args[0], (uint64_t)args[2] << 32 | args[1],
+                                             (uint64_t)args[4] << 32 | args[3]);
+                if (p->tally) fprintf(stderr, "pvgobj list task %u objects %llx len %x placement %llx len %x\n", args[0], (unsigned long long)p->task_objects[args[0]], args[5], (unsigned long long)p->task_placement[args[0]], args[6]);
+            }
         }
         return;
     }
@@ -630,9 +660,9 @@ static void channel_command(HvPvgLite *p, const uint32_t *table, uint32_t size, 
     if (op != 1 && op != 2 && op != 8) return;
     memset(args, 0, sizeof args);
     ring_read(p, table, size, rd + 12 + skip, args, n);
-    if (op == 1) display_set_page(p, (uint64_t)args[1] << 14);
-    else if (op == 2) display_ack(p, args[1]);
-    else display_swap(p, (uint64_t)args[3] << 32 | args[2], args);
+    if (op == 1 && n >= 8) display_set_page(p, (uint64_t)args[1] << 14);
+    else if (op == 2 && n >= 8) display_ack(p, args[1]);
+    else if (op == 8 && n >= 16) display_swap(p, (uint64_t)args[3] << 32 | args[2], args, n);
 }
 
 /* The mapper's table: a u32 per 16 KB of descriptors, physical address >> 12 with bit 0 meaning present. */
@@ -647,7 +677,8 @@ const uint8_t *hv_pvg_lite_surface(HvPvgLite *p, uint32_t mapping) {
 }
 
 uint8_t *hv_pvg_lite_display_page(HvPvgLite *p) {
-    return p->display_pa ? hv_phys_ptr(p->m, p->display_pa, 0x4000) : NULL;
+    uint64_t pa = p ? __atomic_load_n(&p->display_pa, __ATOMIC_ACQUIRE) : 0;
+    return pa ? hv_phys_ptr(p->m, pa, 0x4000) : NULL;
 }
 
 void hv_pvg_lite_command(HvPvgLite *p, const uint32_t *cmd, uint32_t len) {
@@ -656,7 +687,7 @@ void hv_pvg_lite_command(HvPvgLite *p, const uint32_t *cmd, uint32_t len) {
     const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
     if (op == 1 && n >= 8) display_set_page(p, (uint64_t)args[1] << 14);
     else if (op == 2 && n >= 8) display_ack(p, args[1]);
-    else if (op == 8 && n >= 16) display_swap(p, (uint64_t)args[3] << 32 | args[2], args);
+    else if (op == 8 && n >= 16) display_swap(p, (uint64_t)args[3] << 32 | args[2], args, n);
 }
 
 /* The Metal side, made the first time the guest's GPU work needs it. */
@@ -735,12 +766,18 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
         }
         if (blocked) break;
         channel_command(p, table, size, rd, hdr);
-        p->submitted[ch] = hdr[2];
         if (p->metal) {
             uint32_t *copy = malloc(hdr[1]);
+            if (!copy) {
+                fprintf(stderr, "hengevm: pvg-lite: out of memory for ch %u cmd %x (%u bytes)\n", ch, hdr[0], hdr[1]);
+                p->chan_pending |= 1u << ch;
+                break;
+            }
+            p->submitted[ch] = hdr[2];
             ring_read(p, table, size, rd, copy, hdr[1]);
             hv_pvg_metal_submit(p->metal, p, ch, copy, hdr[1]);
         } else {
+            p->submitted[ch] = hdr[2];
             last = hdr[2], any = 1;
         }
         rd += hdr[1];

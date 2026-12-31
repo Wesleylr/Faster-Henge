@@ -71,7 +71,14 @@ static int cursor_scale(void) {
 enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OBJ_LINEAR_TEXTURE = 8, OBJ_MAPPED_TEXTURE = 0xb };
 
 /* Aliases share the ordinary upload state even when the retained native image is evicted. */
-@interface HvPlaneState : NSObject { @public uint64_t hashes[4]; BOOL video_pending, exported_texture_id; }
+@interface HvPlaneState : NSObject {
+@public
+    os_unfair_lock sync_lock;
+    uint64_t hashes[4];
+    uint64_t write_gen;
+    BOOL guest_stale;
+    BOOL video_pending, exported_texture_id;
+}
 @end
 @implementation HvPlaneState
 @end
@@ -102,11 +109,11 @@ static NSMutableArray<HvTexturePoolEntry *> *hv_tex_jumbo_pool;
 static uint64_t hv_tex_pool_big_bytes, hv_tex_pool_small_bytes, hv_tex_jumbo_bytes;
 static uint64_t hv_tex_pool_vol_bytes;
 static uint64_t hv_tex_pool_purged, hv_tex_pool_purged_bytes;
-static uint64_t hv_tex_jumbo_hits, hv_tex_jumbo_new, hv_tex_jumbo_evicts;
+static _Atomic uint64_t hv_tex_jumbo_hits, hv_tex_jumbo_new, hv_tex_jumbo_evicts;
 static uint64_t hv_tex_pool_big_evicts, hv_tex_pool_small_evicts;
 static uint64_t hv_tex_pool_big_evict_bytes, hv_tex_pool_small_evict_bytes;
 static uint64_t hv_tex_pool_big_hits, hv_tex_pool_small_hits;
-static uint64_t hv_tex_pool_big_new, hv_tex_pool_small_new;
+static _Atomic uint64_t hv_tex_pool_big_new, hv_tex_pool_small_new;
 static uint64_t hv_tex_pool_evicts;
 static uint64_t hv_tex_pool_skips;
 static _Atomic uint64_t hv_tex_fps_big_ev, hv_tex_fps_big_ev_bytes;
@@ -284,7 +291,8 @@ static void hv_tex_pool_put(NSData *key, id<MTLTexture> texture);
     id<MTLBuffer> heap_whole;
     /* A heap's or a private texture's copy in guest memory, and which side has the newest bytes. */
     id<MTLBuffer> guest_copy;
-    BOOL host_valid, guest_stale;
+    os_unfair_lock sync_lock; /* IOSurface sync when not sharing a plane_state */
+    BOOL host_valid, guest_stale, unmapped;
     uint64_t write_gen; /* IOSurface: latest GPU write generation, protects readback from stale copies */
     /* What this one is made from, kept for as long as it lives. */
     HvObject *parent;
@@ -377,6 +385,9 @@ static void hv_tex_pool_put(NSData *key, id<MTLTexture> texture);
     id state;
     id descriptor;
     uint32_t tag;
+    NSData *lru_key;
+    HvPipelineCacheEntry *__unsafe_unretained lru_prev;
+    HvPipelineCacheEntry *__unsafe_unretained lru_next;
 }
 @end
 @implementation HvPipelineCacheEntry
@@ -457,6 +468,8 @@ typedef struct {
 @public
     uint64_t upto_cb, value;
     HvStampGate *gate;
+    BOOL is_unmap;
+    void (^onDone)(void);
 }
 @end
 @implementation HvFenceRecord
@@ -499,7 +512,8 @@ typedef struct {
     uint64_t video_candidates, video_imported, video_sampled, video_fallback;
     uint64_t video_epoch;
     double video_import_seconds, video_validate_seconds;
-    uint64_t execs, draws, failed, skipped_compute, heap_bytes, synced, remaps, surfaces_created;
+    uint64_t execs, draws, skipped_compute, heap_bytes, synced, remaps, surfaces_created;
+    _Atomic uint64_t failed;
     uint64_t objects_created;
     double stall_ms;
     BOOL lazy_scanout; /* HV_PVG_LAZY_SCANOUT=0: make scanout views eagerly as before */
@@ -561,6 +575,9 @@ typedef struct {
     _Atomic uint64_t cb_done_seq; /* highest committed-CB sequence whose completion handler ran */
     os_unfair_lock fence_lock;
     NSMutableArray<HvFenceRecord *> *fence_waits;
+    NSMutableArray<NSNumber *> *rb_pending_seqs;
+    _Atomic int rb_pending_count;
+    uint64_t event_signaled; /* guarded by fence_lock: keeps gpu_event monotonic */
     _Atomic int stopping;
     dispatch_group_t completions;
     id<MTLCommandBuffer> last_cb;
@@ -617,7 +634,9 @@ typedef struct {
     /* Pipeline state cache / single-flight, guarded by cache_lock. */
     os_unfair_lock cache_lock;
     NSMutableDictionary<NSData *, HvPipelineCacheEntry *> *pipeline_ready;
-    NSMutableArray<NSData *> *pipeline_ready_order; /* simple bounded LRU */
+    NSMutableArray<NSData *> *pipeline_ready_order; /* kept for test ivar compatibility */
+    HvPipelineCacheEntry *__unsafe_unretained pipeline_lru_head; /* oldest */
+    HvPipelineCacheEntry *__unsafe_unretained pipeline_lru_tail; /* newest */
     NSMutableDictionary<NSData *, HvPipelineJob *> *pipeline_inflight;
     NSMutableDictionary<NSData *, HvPipelinePrekey *> *pipeline_prekeys;
     NSCache<NSData *, id> *function_cache; /* library content digest -> MTLFunction */
@@ -743,7 +762,8 @@ static NSUInteger pixel_bytes(MTLPixelFormat f) {
     case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatRGB10A2Uint: case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB9E5Float:
     case MTLPixelFormatBGR10A2Unorm: return 4;
     case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRG32Float: case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA16Snorm:
-    case MTLPixelFormatRGBA16Uint: case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA16Float: return 8;
+    case MTLPixelFormatRGBA16Uint: case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA16Float:
+    case MTLPixelFormatBGRA10_XR: case MTLPixelFormatBGRA10_XR_sRGB: return 8;
     case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint: case MTLPixelFormatRGBA32Float: return 16;
     default: return 0;
     }
@@ -777,26 +797,37 @@ static NSData *hv_tex_pool_key(MTLTextureDescriptor *t) {
     return [NSData dataWithBytes:&k length:sizeof k];
 }
 
-static uint64_t hv_tex_desc_bytes(MTLTextureDescriptor *t) {
-    uint64_t bpp = pixel_bytes(t.pixelFormat);
+static uint64_t hv_tex_bytes_checked(MTLPixelFormat fmt, MTLTextureType type, NSUInteger width, NSUInteger height,
+                                     NSUInteger depth, NSUInteger arrayLen, NSUInteger samples, NSUInteger mips) {
+    uint64_t bpp = fmt == MTLPixelFormatDepth32Float_Stencil8 ? 8 : pixel_bytes(fmt);
     if (!bpp) bpp = 4;
-    uint64_t n = (uint64_t)t.width * (t.height ? (uint64_t)t.height : 1) *
-                 (t.depth ? (uint64_t)t.depth : 1) * (t.arrayLength ? (uint64_t)t.arrayLength : 1);
-    if (t.sampleCount > 1) n *= t.sampleCount;
-    uint64_t bytes = n * bpp;
-    if (t.mipmapLevelCount > 1) bytes += bytes / 3;
-    return bytes;
+    uint64_t h = height ? (uint64_t)height : 1;
+    uint64_t d = depth ? (uint64_t)depth : 1;
+    uint64_t a = arrayLen ? (uint64_t)arrayLen : 1;
+    uint64_t faces = (type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray) ? 6 : 1;
+    uint64_t n = 0;
+    if (__builtin_mul_overflow((uint64_t)width, h, &n) ||
+        __builtin_mul_overflow(n, d, &n) ||
+        __builtin_mul_overflow(n, a, &n) ||
+        __builtin_mul_overflow(n, faces, &n) ||
+        (samples > 1 && __builtin_mul_overflow(n, (uint64_t)samples, &n)) ||
+        __builtin_mul_overflow(n, bpp, &n))
+        return UINT64_MAX;
+    if (mips > 1) {
+        uint64_t extra = n / 3;
+        if (__builtin_add_overflow(n, extra, &n)) return UINT64_MAX;
+    }
+    return n;
+}
+
+static uint64_t hv_tex_desc_bytes(MTLTextureDescriptor *t) {
+    return hv_tex_bytes_checked(t.pixelFormat, t.textureType, t.width, t.height, t.depth,
+                                t.arrayLength, t.sampleCount, t.mipmapLevelCount);
 }
 
 static uint64_t hv_tex_bytes(id<MTLTexture> t) {
-    uint64_t bpp = pixel_bytes(t.pixelFormat);
-    if (!bpp) bpp = 4;
-    uint64_t n = (uint64_t)t.width * (t.height ? (uint64_t)t.height : 1) *
-                 (t.depth ? (uint64_t)t.depth : 1) * (t.arrayLength ? (uint64_t)t.arrayLength : 1);
-    if (t.sampleCount > 1) n *= t.sampleCount;
-    uint64_t bytes = n * bpp;
-    if (t.mipmapLevelCount > 1) bytes += bytes / 3;
-    return bytes;
+    return hv_tex_bytes_checked(t.pixelFormat, t.textureType, t.width, t.height, t.depth,
+                                t.arrayLength, t.sampleCount, t.mipmapLevelCount);
 }
 
 static void hv_tex_ev_record_locked(const HvTexturePoolEntry *old) {
@@ -850,7 +881,7 @@ static void hv_tex_pool_mark_volatile_locked(NSMutableArray<HvTexturePoolEntry *
     if (!pool.count || !hv_tex_pool_purgeable_enabled()) return;
     for (NSUInteger i = 0; i < pool.count; ) {
         HvTexturePoolEntry *e = pool[i];
-        if (e->put_seq > done_seq) break;
+        if (e->put_seq > done_seq) { i++; continue; }
         if (e->is_volatile || e->vol_checked || !e->texture) { i++; continue; }
         e->vol_checked = YES;
         BOOL emptied = NO;
@@ -967,6 +998,8 @@ static void hv_tex_jumbo_put(NSData *key, id<MTLTexture> texture, uint64_t bytes
     e->w = (uint32_t)texture.width, e->h = (uint32_t)texture.height, e->fmt = (uint32_t)texture.pixelFormat;
     NSMutableArray<HvTexturePoolEntry *> *dropped = nil;
     os_unfair_lock_lock(&hv_tex_pool_lock);
+    uint64_t put_seq_locked = atomic_load_explicit(&hv_global_enc_seq, memory_order_acquire);
+    e->put_seq = put_seq_locked;
     hv_tex_jumbo_sweep_locked(now, &dropped);
     if (!hv_tex_jumbo_pool) hv_tex_jumbo_pool = [NSMutableArray new];
     while (hv_tex_jumbo_pool.count &&
@@ -1022,7 +1055,7 @@ static id<MTLTexture> hv_tex_pool_take_info(NSData *key, uint64_t bytes, uint64_
     for (NSUInteger i = 0; i < pool.count; ) {
         HvTexturePoolEntry *e = pool[i];
         if (![e->key isEqualToData:key]) { i++; continue; }
-        if (guard_ns && e->put_ns && now > e->put_ns && now - e->put_ns < guard_ns) { i++; continue; }
+        if (guard_ns && e->put_ns && (now <= e->put_ns || now - e->put_ns < guard_ns)) { i++; continue; }
         if (wait_done && e->put_seq > done_seq) { i++; continue; }
         BOOL was_vol = e->is_volatile;
         hv_tex_entry_unaccount_locked(e);
@@ -1089,6 +1122,8 @@ static void hv_tex_pool_put(NSData *key, id<MTLTexture> texture) {
     e->w = (uint32_t)texture.width, e->h = (uint32_t)texture.height, e->fmt = (uint32_t)texture.pixelFormat;
     NSMutableArray<HvTexturePoolEntry *> *dropped = nil;
     os_unfair_lock_lock(&hv_tex_pool_lock);
+    uint64_t put_seq_locked = atomic_load_explicit(&hv_global_enc_seq, memory_order_acquire);
+    e->put_seq = put_seq_locked;
     NSMutableArray<HvTexturePoolEntry *> *pool = big ? hv_tex_pool_big : hv_tex_pool_small;
     if (!pool) {
         pool = [NSMutableArray new];
@@ -1128,10 +1163,19 @@ static void hv_tex_pool_put(NSData *key, id<MTLTexture> texture) {
 /* Metal aborts the app, rather than failing, on a linear texture whose rows don't hold its width or don't fit the buffer.
    A view the guest makes in another format, or a surface read with the wrong description, can ask for one. */
 static BOOL linear_texture_fits(id<MTLDevice> device, MTLTextureDescriptor *t, uint64_t offset, uint64_t row, NSUInteger length) {
+    if (!t || !t.width || !t.height || t.textureType != MTLTextureType2D ||
+        t.depth > 1 || t.mipmapLevelCount > 1 || t.arrayLength > 1 || t.sampleCount > 1)
+        return NO;
     NSUInteger bpp = pixel_bytes(t.pixelFormat);
-    if (!bpp) return YES; /* not checked: as before */
+    if (!bpp) return YES; /* not checked: keep compatibility for unlisted formats */
     NSUInteger align = [device minimumLinearTextureAlignmentForPixelFormat:t.pixelFormat];
-    BOOL ok = row >= t.width * bpp && (!align || (row % align == 0 && offset % align == 0)) && offset + row * t.height <= length;
+    uint64_t min_row = 0, total = 0, end = 0;
+    BOOL ok = !__builtin_mul_overflow((uint64_t)t.width, (uint64_t)bpp, &min_row) &&
+              row >= min_row &&
+              (!align || (row % align == 0 && offset % align == 0)) &&
+              !__builtin_mul_overflow(row, (uint64_t)t.height, &total) &&
+              !__builtin_add_overflow(offset, total, &end) &&
+              end <= (uint64_t)length;
     if (!ok) {
         static int told;
         if (told++ < 8) fprintf(stderr, "hengevm: pvg-metal: a %lux%lu format %lu texture can't sit on rows of %llu bytes at %llu in %lu: left empty\n",
@@ -1328,7 +1372,7 @@ static id<MTLBuffer> buffer_over_mapping(HvReplay *r, HvObject *o) {
 
 /* The guest's table for this range against what is mapped: a change means a new mapping. */
 static void refresh_pages(HvReplay *r, uint32_t task, HvObject *o) {
-    if (!o->mapped) return;
+    if (!o || !o->mapped) return;
     uint64_t n = (o->length + 0x3fff) >> 14;
     if (hv_pvg_lite_pages_match(r->lite, task, o->vpage, n, o->pages)) return;
     double t0 = r->stall_ms > 0 ? now_seconds() : 0;
@@ -1549,13 +1593,11 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
             uint64_t prev = atomic_load_explicit(&fps_new_tex_max_bytes, memory_order_relaxed);
             while (bytes > prev && !atomic_compare_exchange_weak_explicit(&fps_new_tex_max_bytes, &prev, bytes, memory_order_relaxed, memory_order_relaxed)) {}
         }
-        os_unfair_lock_lock(&hv_tex_pool_lock);
-        if (use_jumbo) hv_tex_jumbo_new++;
-        if (bytes >= HV_TEX_POOL_BIG_THRESH) hv_tex_pool_big_new++;
-        else hv_tex_pool_small_new++;
-        os_unfair_lock_unlock(&hv_tex_pool_lock);
+        if (use_jumbo) atomic_fetch_add_explicit(&hv_tex_jumbo_new, 1, memory_order_relaxed);
+        else if (bytes >= HV_TEX_POOL_BIG_THRESH) atomic_fetch_add_explicit(&hv_tex_pool_big_new, 1, memory_order_relaxed);
+        else atomic_fetch_add_explicit(&hv_tex_pool_small_new, 1, memory_order_relaxed);
     }
-    if (tex) exec_tex_bytes += bytes;
+    if (tex && (!hit || use_jumbo) && bytes != UINT64_MAX) exec_tex_bytes += bytes;
     if (stall_ms > 0) {
         if (hit) {
             if (infl) exec_pool_infl++;
@@ -1873,6 +1915,23 @@ static unsigned long long archive_cap(void) {
     if (prev == 1 && o->pipeline_gate) dispatch_semaphore_signal(o->pipeline_gate);
 }
 
+static inline void hv_pipe_lru_unlink(HvReplay *r, HvPipelineCacheEntry *e) {
+    if (e->lru_prev) e->lru_prev->lru_next = e->lru_next;
+    else if (r->pipeline_lru_head == e) r->pipeline_lru_head = e->lru_next;
+    if (e->lru_next) e->lru_next->lru_prev = e->lru_prev;
+    else if (r->pipeline_lru_tail == e) r->pipeline_lru_tail = e->lru_prev;
+    e->lru_prev = nil;
+    e->lru_next = nil;
+}
+
+static inline void hv_pipe_lru_push_tail(HvReplay *r, HvPipelineCacheEntry *e) {
+    e->lru_prev = r->pipeline_lru_tail;
+    e->lru_next = nil;
+    if (r->pipeline_lru_tail) r->pipeline_lru_tail->lru_next = e;
+    else r->pipeline_lru_head = e;
+    r->pipeline_lru_tail = e;
+}
+
 /* Try a ready in-memory pipeline, or join an in-flight job with the same key.  Called before
    Metal's SPI deserializer when a prekey validated the function refs; also called after the
    descriptor was built so two callers racing on one new pipeline still share one compile. */
@@ -1881,8 +1940,10 @@ static unsigned long long archive_cap(void) {
     os_unfair_lock_lock(&cache_lock);
     HvPipelineCacheEntry *entry = pipeline_ready[key];
     if (entry) {
-        [pipeline_ready_order removeObject:key];
-        [pipeline_ready_order addObject:key];
+        if (pipeline_lru_tail != entry) {
+            hv_pipe_lru_unlink(self, entry);
+            hv_pipe_lru_push_tail(self, entry);
+        }
         os_unfair_lock_unlock(&cache_lock);
         atomic_fetch_add(&pipes_mem_hit, 1);
         [self bindPipelineEntry:entry toObject:o];
@@ -1931,15 +1992,18 @@ static unsigned long long archive_cap(void) {
         entry->state = state;
         entry->descriptor = job->template_descriptor;
         entry->tag = job->tag;
+        entry->lru_key = job->key;
         os_unfair_lock_lock(&cache_lock);
         if (pipeline_inflight[job->key] == job) [pipeline_inflight removeObjectForKey:job->key];
+        HvPipelineCacheEntry *prev = pipeline_ready[job->key];
+        if (prev) hv_pipe_lru_unlink(self, prev);
         pipeline_ready[job->key] = entry;
-        [pipeline_ready_order removeObject:job->key];
-        [pipeline_ready_order addObject:job->key];
-        while (pipeline_ready_order.count > pipeline_cache_max) {
-            NSData *old = pipeline_ready_order.firstObject;
-            [pipeline_ready_order removeObjectAtIndex:0];
-            [pipeline_ready removeObjectForKey:old];
+        hv_pipe_lru_push_tail(self, entry);
+        while (pipeline_ready.count > pipeline_cache_max && pipeline_lru_head) {
+            HvPipelineCacheEntry *old = pipeline_lru_head;
+            hv_pipe_lru_unlink(self, old);
+            if (old->lru_key) [pipeline_ready removeObjectForKey:old->lru_key];
+            else break;
         }
         os_unfair_lock_unlock(&cache_lock);
     } else if (pipeline_inflight) {
@@ -2130,7 +2194,7 @@ static unsigned long long archive_cap(void) {
 - (void)startPipeline:(HvObject *)o tag:(uint32_t)tag descriptor:(id)descriptor key:(NSData *)key {
     if (key && pipe_cache_on && pipeline_ready) {
         if ([self joinOrHitPipelineForKey:key tag:tag object:o]) return;
-        id template = tag == 0xe ? descriptor : [descriptor copy];
+        id template = [descriptor copy]; /* keep render (0xe) isolated from async archive add */
         HvPipelineJob *job = [HvPipelineJob new];
         job->key = key;
         job->tag = tag;
@@ -2568,6 +2632,7 @@ static unsigned long long archive_cap(void) {
     if (hv_pvg_lite_task_read(lite, task, at, all.mutableBytes, size)) return;
     const uint8_t *d = all.bytes;
     /* {length, page}, a layout table, {tag, size, ref}, the description. */
+    if (size < 12 + 0x18) { [self complain:@"texture entry too small"]; return; }
     memcpy(&o->length, d, 8);
     memcpy(&o->vpage, d + 8, 4);
     const uint8_t *layout = d + 12;
@@ -2578,11 +2643,14 @@ static unsigned long long archive_cap(void) {
     o->tex_block_h = layout[0x15];
     uint32_t table = o->tex_mips * 36;
     if (12 + 0x18 + table + 12 > size) { [self complain:@"texture entry too small"]; return; }
-    o->tex_layout = malloc(table);
-    memcpy(o->tex_layout, layout + 0x18, table);
     const uint8_t *rec = layout + 0x18 + table;
     uint32_t tag = *(const uint32_t *)rec;
-    MTLTextureDescriptor *t = (tag == 0x34 || tag == 0x39) ? descriptor_v2(rec + 12) : descriptor_v1(rec + 12);
+    BOOL is_v2 = (tag == 0x34 || tag == 0x39);
+    uint64_t desc_need = is_v2 ? 0x27ull : 0x18ull;
+    if (12 + 0x18 + (uint64_t)table + 12 + desc_need > size) { [self complain:@"texture descriptor too small"]; return; }
+    o->tex_layout = malloc(table);
+    memcpy(o->tex_layout, layout + 0x18, table);
+    MTLTextureDescriptor *t = is_v2 ? descriptor_v2(rec + 12) : descriptor_v1(rec + 12);
     t.storageMode = MTLStorageModePrivate;
     t.usage |= MTLTextureUsageShaderRead;
     o->object = [self newPooledTexture:t key:&o->pool_key];
@@ -2777,14 +2845,56 @@ static uint64_t plane_bytes(HvObject *s, uint32_t i) {
 
 /* Guest pixels into its IOSurface, when they changed. Optionally says how much went into
    hashing and how much into the copy, for pvg-newSurface's breakdown. */
-static os_unfair_lock iosurface_sync_lock = OS_UNFAIR_LOCK_INIT;
+static inline os_unfair_lock *pvg_surface_lock_ptr(HvObject *s) {
+    return s->plane_state ? &s->plane_state->sync_lock : &s->sync_lock;
+}
+static inline BOOL pvg_surface_stale_locked(HvObject *s) {
+    return s->plane_state ? s->plane_state->guest_stale : s->guest_stale;
+}
+static inline uint64_t pvg_surface_gen_locked(HvObject *s) {
+    return s->plane_state ? s->plane_state->write_gen : s->write_gen;
+}
+static inline uint64_t pvg_surface_mark_dirty(HvObject *s) {
+    os_unfair_lock *lk = pvg_surface_lock_ptr(s);
+    os_unfair_lock_lock(lk);
+    uint64_t gen;
+    if (s->plane_state) {
+        s->plane_state->guest_stale = YES;
+        gen = ++s->plane_state->write_gen;
+    } else {
+        s->guest_stale = YES;
+        gen = ++s->write_gen;
+    }
+    os_unfair_lock_unlock(lk);
+    return gen;
+}
+static inline void pvg_surface_clear_stale_bump(HvObject *s) {
+    os_unfair_lock *lk = pvg_surface_lock_ptr(s);
+    os_unfair_lock_lock(lk);
+    if (s->plane_state) {
+        s->plane_state->guest_stale = NO;
+        s->plane_state->write_gen++;
+    } else {
+        s->guest_stale = NO;
+        s->write_gen++;
+    }
+    os_unfair_lock_unlock(lk);
+}
+static inline void pvg_surface_mark_unmapped(HvObject *s) {
+    if (!s) return;
+    os_unfair_lock *lk = pvg_surface_lock_ptr(s);
+    os_unfair_lock_lock(lk);
+    s->unmapped = YES;
+    os_unfair_lock_unlock(lk);
+}
 
 /* Host IOSurface pixels back into guest memory after GPU rendering completes. */
 static size_t readback_iosurface(HvObject *s, uint64_t gen) {
     if (!s || !s->iosurface || !s->mapped) return 0;
-    os_unfair_lock_lock(&iosurface_sync_lock);
-    if (s->write_gen != gen) { /* a newer GPU write superseded this readback */
-        os_unfair_lock_unlock(&iosurface_sync_lock);
+    os_unfair_lock *lk = pvg_surface_lock_ptr(s);
+    os_unfair_lock_lock(lk);
+    if (s->unmapped || !pvg_surface_stale_locked(s) || pvg_surface_gen_locked(s) != gen) {
+        os_unfair_lock_unlock(lk);
         return 0;
     }
     uint8_t *to = s->mapped + s->first;
@@ -2803,7 +2913,8 @@ static size_t readback_iosurface(HvObject *s, uint64_t gen) {
             for (size_t y = 0; y < rows; y++)
                 memcpy(to + dst_off + y * dst_row, src + y * src_row, bytes);
             copied += bytes * rows;
-            have[i] = hv_pvg_hash_bytes(to + dst_off, plane_bytes(s, i));
+            uint64_t pbytes = plane_bytes(s, i);
+            if (pbytes) have[i] = hv_pvg_hash_bytes(to + dst_off, pbytes);
         }
     } else {
         const uint8_t *base = IOSurfaceGetBaseAddress(s->iosurface);
@@ -2815,16 +2926,20 @@ static size_t readback_iosurface(HvObject *s, uint64_t gen) {
         s->content_hash = guest_hash(s);
     }
     IOSurfaceUnlock(s->iosurface, kIOSurfaceLockReadOnly, NULL);
-    if (s->write_gen == gen) s->guest_stale = NO;
-    os_unfair_lock_unlock(&iosurface_sync_lock);
+    if (pvg_surface_gen_locked(s) == gen) {
+        if (s->plane_state) s->plane_state->guest_stale = NO;
+        else s->guest_stale = NO;
+    }
+    os_unfair_lock_unlock(lk);
     return copied;
 }
 
 static void sync_iosurface_timed(HvObject *s, double *hash_s, double *copy_s) {
-    if (!s->iosurface) return;
-    os_unfair_lock_lock(&iosurface_sync_lock);
-    if (s->guest_stale) { /* the GPU has newer pixels; a later readback brings them back */
-        os_unfair_lock_unlock(&iosurface_sync_lock);
+    if (!s || !s->iosurface || !s->mapped) return;
+    os_unfair_lock *lk = pvg_surface_lock_ptr(s);
+    os_unfair_lock_lock(lk);
+    if (pvg_surface_stale_locked(s)) { /* the GPU has newer pixels; a later readback brings them back */
+        os_unfair_lock_unlock(lk);
         return;
     }
     const uint8_t *from = s->mapped + s->first;
@@ -2836,19 +2951,21 @@ static void sync_iosurface_timed(HvObject *s, double *hash_s, double *copy_s) {
     double th0 = hash_s ? now_seconds() : 0;
     if (by_plane) {
         for (uint32_t i = 0; i < s->plane_count && i < 4; i++) {
-            hashes[i] = hv_pvg_hash_bytes(from + s->plane_from[i], plane_bytes(s, i));
+            uint64_t pbytes = plane_bytes(s, i);
+            if (!pbytes) continue;
+            hashes[i] = hv_pvg_hash_bytes(from + s->plane_from[i], pbytes);
             if (hashes[i] != have[i]) changed |= 1u << i;
         }
         if (!changed) {
             if (hash_s) *hash_s += now_seconds() - th0;
-            os_unfair_lock_unlock(&iosurface_sync_lock);
+            os_unfair_lock_unlock(lk);
             return;
         }
     } else {
         uint64_t hash = guest_hash(s);
         if (hash == s->content_hash) {
             if (hash_s) *hash_s += now_seconds() - th0;
-            os_unfair_lock_unlock(&iosurface_sync_lock);
+            os_unfair_lock_unlock(lk);
             return;
         }
         s->content_hash = hash;
@@ -2884,12 +3001,12 @@ static void sync_iosurface_timed(HvObject *s, double *hash_s, double *copy_s) {
            requested. Copy each changed video plane through its actual host layout. */
         for (uint32_t i = 0; i < s->plane_count && i < 4; i++) {
             if (!(changed & 1u << i)) continue;
-            have[i] = hashes[i];
             uint8_t *dst = IOSurfaceGetBaseAddressOfPlane(s->iosurface, i);
             size_t dst_row = IOSurfaceGetBytesPerRowOfPlane(s->iosurface, i);
             size_t rows = MIN((size_t)s->plane_h[i], IOSurfaceGetHeightOfPlane(s->iosurface, i));
             uint64_t src_row = s->plane_row[i], src_off = s->plane_from[i];
             if (!dst || !src_row || src_off > s->alloc || rows > (s->alloc - src_off) / src_row) continue;
+            have[i] = hashes[i];
             size_t bytes = MIN((size_t)src_row, dst_row);
             for (size_t y = 0; y < rows; y++)
                 memcpy(dst + y * dst_row, from + src_off + y * src_row, bytes);
@@ -2899,7 +3016,7 @@ static void sync_iosurface_timed(HvObject *s, double *hash_s, double *copy_s) {
         memcpy(base, from, MIN(s->alloc, IOSurfaceGetAllocSize(s->iosurface)));
     }
     IOSurfaceUnlock(s->iosurface, 0, NULL);
-    os_unfair_lock_unlock(&iosurface_sync_lock);
+    os_unfair_lock_unlock(lk);
     if (copy_s) *copy_s += now_seconds() - tc0;
     const char *dump = getenv("HV_PVG_SURFACE_DUMP");
     static int dumped;
@@ -2989,8 +3106,14 @@ static BOOL try_import_video_frame(HvReplay *r, HvVideoFrame *video, HvObject *s
     CVPixelBufferGetExtendedPixels(video->buffer, &left, &right, &top, &bottom);
     if (left || top) return NO; /* shifted visible origins are not interchangeable with the guest's texture */
     if (CVPixelBufferLockBaseAddress(video->buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return NO;
+    os_unfair_lock *lk = pvg_surface_lock_ptr(s);
     @try {
+        os_unfair_lock_lock(lk);
+        BOOL stale = pvg_surface_stale_locked(s);
         const uint64_t *previous = s->plane_state->hashes;
+        uint64_t prev_snap[4] = {previous[0], previous[1], previous[2], previous[3]};
+        os_unfair_lock_unlock(lk);
+        if (stale) return NO;
         for (uint32_t i = 0; i < 2; i++) {
             size_t width = CVPixelBufferGetWidthOfPlane(video->buffer, i);
             size_t height = CVPixelBufferGetHeightOfPlane(video->buffer, i);
@@ -3002,7 +3125,7 @@ static BOOL try_import_video_frame(HvReplay *r, HvVideoFrame *video, HvObject *s
                 visible > pitch || visible > s->plane_row[i]) return NO;
             const uint8_t *from = s->mapped + s->first + s->plane_from[i];
             video->hashes[i] = hv_pvg_hash_bytes(from, size);
-            if (previous[i] == video->hashes[i]) return NO;
+            if (prev_snap[i] == video->hashes[i]) return NO;
             for (size_t y = 0; y < height; y++)
                 if (memcmp(from + y * s->plane_row[i], src + y * pitch, visible)) return NO;
             video->offsets[i] = s->plane_from[i];
@@ -3017,10 +3140,16 @@ static BOOL try_import_video_frame(HvReplay *r, HvVideoFrame *video, HvObject *s
                 CVPixelBufferGetWidthOfPlane(video->buffer, i), CVPixelBufferGetHeightOfPlane(video->buffer, i),
                 i, &video->planes[i]) != kCVReturnSuccess || !video->planes[i] || !CVMetalTextureGetTexture(video->planes[i])) return NO;
     }
+    os_unfair_lock_lock(lk);
+    if (pvg_surface_stale_locked(s)) {
+        os_unfair_lock_unlock(lk);
+        return NO;
+    }
+    s->plane_state->video_pending = YES;
+    os_unfair_lock_unlock(lk);
     video->destination = (IOSurfaceRef)CFRetain(s->iosurface);
     HvVideoFrame *old = find_video_frame(r, s);
     if (old) [r->video_frames removeObjectIdenticalTo:old];
-    s->plane_state->video_pending = YES;
     cache_video_frame(r, video);
     r->video_imported++;
     return YES;
@@ -3187,9 +3316,16 @@ static NSString *video_mapping_key(HvPvgLite *lite, uint32_t mapping, CVPixelBuf
         memcpy(&a32, desc + 0x10, 4), memcpy(&r32, desc + 0x1c, 4);
         alloc = a32, row = r32, first = 0;
     }
+    uint64_t end_raw = 0, total_len = 0;
+    if (!alloc || alloc > (256ull << 20) ||
+        __builtin_add_overflow(alloc, (uint64_t)first, &end_raw) ||
+        __builtin_add_overflow(end_raw, 0x3fffull, &total_len)) {
+        [self complain:[NSString stringWithFormat:@"surface %llu has invalid size alloc=%llu first=%u", mapping, (unsigned long long)alloc, first]];
+        return nil;
+    }
     surface = [HvObject new];
     if (compact) memcpy(surface->described, desc, sizeof surface->described);
-    surface->length = (alloc + first + 0x3fff) & ~0x3fffull;
+    surface->length = total_len & ~0x3fffull;
     surface->row = row;
     surface->first = first;
     uint64_t sw, sh;
@@ -3236,11 +3372,21 @@ static NSString *video_mapping_key(HvPvgLite *lite, uint32_t mapping, CVPixelBuf
         }
         if (!done) {
             for (uint64_t k = i; k < j; k++) {
-                uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[k] & ~1u) << 12, 0x4000);
+                uint32_t pf = pages[k] & ~1u;
+                if (pf & 3u) {
+                    static int told_align;
+                    if (told_align++ < 8) fprintf(stderr, "hengevm: pvg-metal: surface %llu page %llu frame %#x is not 16 KB aligned; left unmapped\n", mapping, (unsigned long long)k, pf);
+                    continue;
+                }
+                uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)pf << 12, 0x4000);
                 if (!src) continue;
                 vm_address_t to = base_addr + (k << 14);
                 vm_prot_t cur, max;
-                vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+                kern_return_t kr = vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+                if (kr != KERN_SUCCESS) {
+                    static int told_kr;
+                    if (told_kr++ < 8) fprintf(stderr, "hengevm: pvg-metal: surface %llu vm_remap page %llu failed: %d\n", mapping, (unsigned long long)k, kr);
+                }
             }
         }
         i = j;
@@ -3251,6 +3397,13 @@ static NSString *video_mapping_key(HvPvgLite *lite, uint32_t mapping, CVPixelBuf
                                            deallocator:^(void *at, NSUInteger size) { vm_deallocate(mach_task_self(), (vm_address_t)at, size); }];
     if (stall_ms > 0) t_buf = now_seconds() - b0;
     surface->mapping_in_buffer = surface->object != nil;
+    if (!surface->object && !planes) {
+        vm_deallocate(mach_task_self(), (vm_address_t)surface->mapped, surface->length);
+        surface->mapped = NULL;
+        free(pages);
+        [self complain:[NSString stringWithFormat:@"surface %llu: host buffer allocation failed (%llu bytes)", mapping, (unsigned long long)surface->length]];
+        return nil;
+    }
     surfaces[key] = surface;
     [mapped_textures removeObjectForKey:key];
     if (planes >= 2) {
@@ -3263,9 +3416,9 @@ static NSString *video_mapping_key(HvPvgLite *lite, uint32_t mapping, CVPixelBuf
            the hashes it shares: a video decoder's process writes frames with the CPU and never uses the GPU, so
            nothing had copied them, and the first process to draw with one (the wallpaper's lock-screen image
            during Setup) read an empty frame: solid green. */
-        NSString *pk = [NSString stringWithFormat:@"%x/%08x/%llux%llu/%llu", pages[0] & ~1u, surface->fourcc,
-                        (unsigned long long)sw, (unsigned long long)sh, (unsigned long long)alloc];
-        id shared = planar[pk];
+        NSString *pk = (n && (pages[0] & 1)) ? [NSString stringWithFormat:@"%x/%08x/%llux%llu/%llu", pages[0] & ~1u, surface->fourcc,
+                        (unsigned long long)sw, (unsigned long long)sh, (unsigned long long)alloc] : nil;
+        id shared = pk ? planar[pk] : nil;
         if (shared && made) {
             CFRelease(made);
             surface->iosurface = (IOSurfaceRef)CFRetain((__bridge CFTypeRef)shared);
@@ -3279,7 +3432,7 @@ static NSString *video_mapping_key(HvPvgLite *lite, uint32_t mapping, CVPixelBuf
             if (told++ < 8) fprintf(stderr, "hengevm: pvg-metal: surface %llu shares the host surface of the same guest memory (%s)\n", mapping, pk.UTF8String);
         } else {
             surface->iosurface = made;
-            if (made) {
+            if (made && pk) {
                 if (planar.count >= 512) [planar removeAllObjects], [planar_uses removeAllObjects], [planar_hashes removeAllObjects]; /* old ones only lose their sharing */
                 planar[pk] = (__bridge id)made;
                 planar_uses[pk] = @1;
@@ -3294,7 +3447,7 @@ static NSString *video_mapping_key(HvPvgLite *lite, uint32_t mapping, CVPixelBuf
             }
         }
         double vi0 = stall_ms > 0 ? now_seconds() : 0;
-        HvVideoFrame *pending = video_frames.count ? pending_video_frame(self, pk) : nil;
+        HvVideoFrame *pending = (pk && video_frames.count) ? pending_video_frame(self, pk) : nil;
         BOOL imported = pending && import_video_frame(self, pending, surface);
         if (pending && !imported) {
             [video_frames removeObjectIdenticalTo:pending];
@@ -3390,6 +3543,31 @@ static void hv_defer_release(id first, id second) {
             double r0 = stall_ms > 0 ? now_seconds() : 0;
             HvObject *old_surface = surface;
             id old_views = mapped_textures[@(mapping)];
+            pvg_surface_mark_unmapped(old_surface);
+            if (video_frames.count) {
+                HvVideoFrame *video = find_video_frame(self, old_surface);
+                if (video) {
+                    if (old_surface->plane_state) {
+                        os_unfair_lock_lock(&old_surface->plane_state->sync_lock);
+                        old_surface->plane_state->video_pending = NO;
+                        os_unfair_lock_unlock(&old_surface->plane_state->sync_lock);
+                    }
+                    [video_frames removeObjectIdenticalTo:video];
+                }
+            }
+            NSString *pk = old_surface->planar_key;
+            if (pk) {
+                old_surface->planar_key = nil;
+                if ((__bridge IOSurfaceRef)planar[pk] == old_surface->iosurface) {
+                    unsigned uses = planar_uses[pk].unsignedIntValue;
+                    if (uses > 1) planar_uses[pk] = @(uses - 1);
+                    else {
+                        [planar removeObjectForKey:pk];
+                        [planar_uses removeObjectForKey:pk];
+                        [planar_hashes removeObjectForKey:pk];
+                    }
+                }
+            }
             [surfaces removeObjectForKey:@(mapping)];
             [mapped_textures removeObjectForKey:@(mapping)];
             if (stall_ms > 0) t_remove = now_seconds() - r0;
@@ -3442,11 +3620,6 @@ static void hv_defer_release(id first, id second) {
     p0 = stall_ms > 0 ? now_seconds() : 0;
     MTLTextureDescriptor *t = h.tag == 0x39 ? descriptor_v2(h.d) : descriptor_v1(h.d);
     if (stall_ms > 0) t_desc = now_seconds() - p0;
-    if (!surface) {
-        p0 = stall_ms > 0 ? now_seconds() : 0;
-        surface = [self newSurface:h.mapping];
-        if (stall_ms > 0) t_surf += now_seconds() - p0;
-    }
     if (!surface) return;
     t.storageMode = MTLStorageModeShared;
     set_framebuffer_only(t, NO);
@@ -3483,7 +3656,8 @@ static void hv_defer_release(id first, id second) {
     struct __attribute__((packed)) { uint32_t tag, size; uint16_t plane, pad; uint8_t d[64]; } mk;
     memset(&mk, 0, sizeof mk);
     mk.tag = h.tag, mk.size = h.size, mk.plane = plane;
-    memcpy(mk.d, h.d, sizeof h.d);
+    size_t copy_d = MIN((size_t)h.size, sizeof h.d);
+    memcpy(mk.d, h.d, copy_d);
     NSData *view_key = [NSData dataWithBytes:&mk length:sizeof mk];
     id<MTLTexture> reused = nil;
     NSMutableDictionary<NSData *, id<MTLTexture>> *views = nil;
@@ -3514,12 +3688,14 @@ static void hv_defer_release(id first, id second) {
         }
         else if (linear_texture_fits(device, t, surface->first, surface->row, ((id<MTLBuffer>)surface->object).length))
             o->object = [(id<MTLBuffer>)surface->object newTextureWithDescriptor:t offset:surface->first bytesPerRow:surface->row];
+        BOOL is_fallback = NO;
         if (!o->object) {
+            is_fallback = YES;
             [self complain:[NSString stringWithFormat:@"surface %llu: format %lu row %llu not possible", h.mapping, (unsigned long)t.pixelFormat, surface->row]];
             t.storageMode = MTLStorageModePrivate;
             o->object = [device newTextureWithDescriptor:t]; /* something to bind: it stays empty */
         }
-        if (o->object && mapped_cache_on && self->mapped_textures) {
+        if (o->object && !is_fallback && mapped_cache_on && self->mapped_textures) {
             if (!views) {
                 views = [NSMutableDictionary new];
                 self->mapped_textures[@(h.mapping)] = views;
@@ -3575,8 +3751,10 @@ static void hv_defer_release(id first, id second) {
     if (o && !memcmp(o->entry, e, 12)) {
         /* macOS 14's driver names a surface before it writes the surface's description: try again a while.
            And it reuses surface ids: a texture over a surface that has since been replaced is made again. */
+        HvObject *cur = (o->object && (e[0] & 0xff) == OBJ_MAPPED_TEXTURE && hv_pvg_lite_old_driver(lite))
+                            ? [self currentSurface:o->on_mapping] : o->surface;
         BOOL replaced = o->object && (e[0] & 0xff) == OBJ_MAPPED_TEXTURE && hv_pvg_lite_old_driver(lite) &&
-                        o->surface != [self currentSurface:o->on_mapping];
+                        cur && o->surface != cur;
         if (replaced) o->retries = 0;
         if ((!o->object || replaced) && (e[0] & 0xff) == OBJ_MAPPED_TEXTURE && o->retries < 600) {
             uint32_t tries = o->retries + 1;
@@ -3759,10 +3937,11 @@ static BOOL has_guest_pages(HvObject *o) {
         if (!o) continue;
         HvObject *s = (o->surface && o->surface->iosurface) ? o->surface : (o->iosurface ? o : nil);
         if (s) {
-            os_unfair_lock_lock(&iosurface_sync_lock);
-            BOOL dirty = s->guest_stale;
-            uint64_t gen = s->write_gen;
-            os_unfair_lock_unlock(&iosurface_sync_lock);
+            os_unfair_lock *lk = pvg_surface_lock_ptr(s);
+            os_unfair_lock_lock(lk);
+            BOOL dirty = pvg_surface_stale_locked(s);
+            uint64_t gen = pvg_surface_gen_locked(s);
+            os_unfair_lock_unlock(lk);
             if (dirty) {
                 if (!surface_readback) surface_readback = [NSMutableArray new];
                 [surface_readback addObject:@[s, @(gen)]];
@@ -3804,8 +3983,15 @@ static BOOL has_guest_pages(HvObject *o) {
     for (uint32_t i = 0; i < a[1]; i++, e += 8) {
         HvObject *o = [objs objectForRef:*(const uint32_t *)e];
         if (!o) continue;
-        if (e[6]) o->guest_stale = YES;
-        if (e[7]) o->guest_stale = NO;
+        HvObject *s = (o->surface && o->surface->iosurface) ? o->surface : (o->iosurface ? o : nil);
+        if (e[6]) {
+            o->guest_stale = YES;
+            if (s) pvg_surface_mark_dirty(s);
+        }
+        if (e[7]) {
+            o->guest_stale = NO;
+            if (s) pvg_surface_clear_stale_bump(s);
+        }
         if (e[4]) o->host_valid = NO;
         if (e[5]) o->host_valid = YES;
     }
@@ -3964,19 +4150,21 @@ typedef struct {
 
 /* One serialized call. Tags are the guest's. */
 - (void)useHeaps:(const uint32_t *)refs count:(uint32_t)n task:(uint32_t)task encoder:(id)e stages:(int)stages {
-    id<MTLHeap> __unsafe_unretained list[64];
-    NSMutableArray *keep = [NSMutableArray new];
-    uint32_t have = 0;
-    for (uint32_t i = 0; i < n && have < 64; i++) {
-        id heap = [self get:refs[i] task:task];
-        if (!heap) continue;
-        [keep addObject:heap];
-        list[have++] = heap;
+    for (uint32_t start = 0; start < n; ) {
+        id<MTLHeap> __unsafe_unretained list[64];
+        NSMutableArray *keep = [NSMutableArray new];
+        uint32_t have = 0;
+        while (start < n && have < 64) {
+            id heap = [self get:refs[start++] task:task];
+            if (!heap || ![heap conformsToProtocol:@protocol(MTLHeap)]) continue;
+            [keep addObject:heap];
+            list[have++] = heap;
+        }
+        if (!have) continue;
+        if (stages >= 0) [(id<MTLRenderCommandEncoder>)e useHeaps:list count:have stages:(MTLRenderStages)stages];
+        else if ([e conformsToProtocol:@protocol(MTLRenderCommandEncoder)]) [(id<MTLRenderCommandEncoder>)e useHeaps:list count:have];
+        else [(id<MTLComputeCommandEncoder>)e useHeaps:list count:have];
     }
-    if (!have) return;
-    if (stages >= 0) [(id<MTLRenderCommandEncoder>)e useHeaps:list count:have stages:(MTLRenderStages)stages];
-    else if ([e conformsToProtocol:@protocol(MTLRenderCommandEncoder)]) [(id<MTLRenderCommandEncoder>)e useHeaps:list count:have];
-    else [(id<MTLComputeCommandEncoder>)e useHeaps:list count:have];
 }
 
 - (void)render:(id<MTLRenderCommandEncoder>)e tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
@@ -4163,20 +4351,23 @@ typedef struct {
         break;
     }
     case 135: case 137: { /* {count, usage}, or {count, usage 16, stages 16}, then the resources */
+        if (r.size < 8) break;
         uint32_t count = U32(0);
-        if (count > 256 || r.size < 8 + count * 4ull) break;
-        __unsafe_unretained id<MTLResource> items[256];
-        NSMutableArray *keep = [NSMutableArray new];
-        uint32_t have = 0;
-        for (uint32_t i = 0; i < count; i++) {
-            id x = [self get:U32(8 + i * 4) task:task];
-            if (!x || [x conformsToProtocol:@protocol(MTLHeap)]) continue;
-            [keep addObject:x];
-            items[have++] = x;
+        if (r.size < 8 + (uint64_t)count * 4ull) break;
+        for (uint32_t start = 0; start < count; ) {
+            __unsafe_unretained id<MTLResource> items[256];
+            NSMutableArray *keep = [NSMutableArray new];
+            uint32_t have = 0;
+            while (start < count && have < 256) {
+                id x = [self get:U32(8 + start++ * 4) task:task];
+                if (!x || [x conformsToProtocol:@protocol(MTLHeap)] || ![x conformsToProtocol:@protocol(MTLResource)]) continue;
+                [keep addObject:x];
+                items[have++] = x;
+            }
+            if (!have) continue;
+            if (tag == 135) [e useResources:items count:have usage:(MTLResourceUsage)U32(4)];
+            else [e useResources:items count:have usage:(MTLResourceUsage)U16(4) stages:(MTLRenderStages)U16(6)];
         }
-        if (!have) break;
-        if (tag == 135) [e useResources:items count:have usage:(MTLResourceUsage)U32(4)];
-        else [e useResources:items count:have usage:(MTLResourceUsage)U16(4) stages:(MTLRenderStages)U16(6)];
         break;
     }
     case 165: { /* vertex buffers with stride: {index, count}, {ref, offset, stride}... */
@@ -4353,9 +4544,11 @@ typedef struct {
         break;
     }
     case 164: { /* where to write the tile size: {buffer ref, offset} */
+        if (r.size < 12) break;
         HvObject *o = [self object:U32(0) task:task];
+        if (o) refresh_pages(self, task, o);
         uint64_t off = U64(4);
-        if (o && o->mapped && off + 4 <= o->length) {
+        if (o && o->mapped && off <= o->length && o->length - off >= 4) {
             uint16_t dims[2] = {(uint16_t)e.tileWidth, (uint16_t)e.tileHeight};
             memcpy(o->mapped + off, dims, 4);
         }
@@ -4633,6 +4826,7 @@ typedef struct {
    450, {ref, buffer ref, offset}. The guest's Metal puts these real host values
    into its argument buffers. */
 - (void)info:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
+    if (r.size < 16) return;
     uint32_t ref = U32(0), bufref = U32(4);
     uint64_t off = U64(8);
     if (tag == 451 || tag == 469) { /* how big a texture would be in a heap: {description, buffer ref, offset} */
@@ -4640,21 +4834,22 @@ typedef struct {
         if (r.size < at + 12) return;
         MTLTextureDescriptor *t = tag == 451 ? descriptor_v1(r.p) : descriptor_v2(r.p);
         HvObject *to = [self object:U32(at) task:task];
-        refresh_pages(self, task, to);
+        if (to) refresh_pages(self, task, to);
         uint64_t where = U64(at + 4);
-        if (!to || !to->mapped || where + 16 > to->length) { [self complain:@"heap size query: no buffer"]; return; }
+        if (!to || !to->mapped || where > to->length || to->length - where < 16) { [self complain:@"heap size query: no buffer"]; return; }
         MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:t];
         uint64_t v[2] = {sa.size, sa.align};
         memcpy(to->mapped + where, v, 16);
         return;
     }
     if (tag == 460) { /* an object's identifier: {ref, kind, buffer ref, offset} */
+        if (r.size < 20) return;
         bufref = U32(8);
         off = U64(12);
     }
     HvObject *to = [self object:bufref task:task];
     if (to) refresh_pages(self, task, to);
-    uint8_t *out = to && to->mapped && off + 28 <= to->length ? to->mapped + off : NULL;
+    uint8_t *out = to && to->mapped && off <= to->length && to->length - off >= 28 ? to->mapped + off : NULL;
     id obj = [self get:ref task:task];
     if (!out || !obj) {
         [self complain:[NSString stringWithFormat:@"info %u: ref %u buffer %u (%s, %llu bytes) offset %llu: %s", tag, ref, bufref,
@@ -4747,14 +4942,34 @@ typedef struct {
     [self drainStamps];
 }
 
-/* Swap fences wait for the GPU command buffers committed before them. Fired from a CB's
-   completion handler on the Metal thread, so the shared event is set without a GPU round trip. */
+static BOOL hv_has_seq_le(NSArray<NSNumber *> *seqs, uint64_t upto) {
+    for (NSNumber *n in seqs)
+        if (n.unsignedLongLongValue <= upto) return YES;
+    return NO;
+}
+
+- (void)signalGpuEventLocked:(uint64_t)value {
+    if (!gpu_event || !value || value <= event_signaled) return;
+    event_signaled = value;
+    [gpu_event setSignaledValue:value];
+}
+
+- (void)signalGpuEvent:(uint64_t)value {
+    if (!gpu_event || !value) return;
+    os_unfair_lock_lock(&fence_lock);
+    [self signalGpuEventLocked:value];
+    os_unfair_lock_unlock(&fence_lock);
+}
+
+/* Swap and unmap fences wait for the GPU command buffers (and for unmap, any IOSurface
+   readbacks) committed before them. Fired from completion handlers and readback completion. */
 - (void)fireFencesUpTo:(uint64_t)done {
     NSMutableArray<HvFenceRecord *> *fire = nil;
     os_unfair_lock_lock(&fence_lock);
     for (NSUInteger i = 0; i < fence_waits.count; ) {
         HvFenceRecord *f = fence_waits[i];
-        if (f->upto_cb <= done) {
+        BOOL ready = f->upto_cb <= done && (!f->is_unmap || !hv_has_seq_le(rb_pending_seqs, f->upto_cb));
+        if (ready) {
             if (!fire) fire = [NSMutableArray new];
             [fire addObject:f];
             [fence_waits removeObjectAtIndex:i];
@@ -4762,9 +4977,15 @@ typedef struct {
             i++;
         }
     }
+    for (HvFenceRecord *f in fire) {
+        if (!f->is_unmap && f->value) [self signalGpuEventLocked:f->value];
+    }
     os_unfair_lock_unlock(&fence_lock);
     for (HvFenceRecord *f in fire) {
-        if (f->value && gpu_event) [gpu_event setSignaledValue:f->value];
+        if (f->is_unmap) {
+            if (f->onDone) f->onDone();
+            continue;
+        }
         if (f->gate) [self gateDone:f->gate];
         if (completions) dispatch_group_leave(completions);
     }
@@ -4786,6 +5007,7 @@ typedef struct {
     commit_lock = OS_UNFAIR_LOCK_INIT;
     fence_lock = OS_UNFAIR_LOCK_INIT;
     if (!pending_commits) pending_commits = [NSMutableArray new];
+    if (!rb_pending_seqs) rb_pending_seqs = [NSMutableArray new];
     pending_head = 0;
     if (!pending_wake) pending_wake = dispatch_semaphore_create(0);
     if (!inflight_wake) inflight_wake = dispatch_semaphore_create(0);
@@ -4852,7 +5074,7 @@ typedef struct {
 - (void)drainPendingCommits {
     if (!commit_queue) return;
     atomic_fetch_add(&commit_busy, 1);
-    for (;;) {
+    for (;;) { @autoreleasepool {
         HvCommitItem *it = nil;
         int qdepth = 0;
         BOOL noGpu = NO, fenceOnly = NO, fence = NO;
@@ -4864,8 +5086,7 @@ typedef struct {
         }
         HvCommitItem *head = pending_commits[pending_head];
         if (head->fenceOnly) {
-            if (atomic_load(&inflight) != 0) { os_unfair_lock_unlock(&commit_lock); break; }
-            fenceOnly = YES;
+            fenceOnly = YES; /* waits only for upto_cb and earlier readbacks, never stalls newer CBs */
         } else if (head->cb == nil && head->signalEvent) {
             fence = YES; /* shared-event signal after all earlier CBs finish */
         } else if (head->cb == nil && !head->signalEvent) {
@@ -4900,14 +5121,31 @@ typedef struct {
         dispatch_semaphore_signal(pending_wake);
         if (fenceOnly) {
             if (it->tex_bytes) atomic_fetch_sub(&active_tex_bytes, it->tex_bytes);
-            if (it->onDone) it->onDone();
+            uint64_t upto = atomic_load(&guest_cb_seq);
+            BOOL ready = NO;
+            os_unfair_lock_lock(&fence_lock);
+            ready = upto <= atomic_load(&cb_done_seq) && !hv_has_seq_le(rb_pending_seqs, upto);
+            if (!ready) {
+                HvFenceRecord *f = [HvFenceRecord new];
+                f->upto_cb = upto;
+                f->is_unmap = YES;
+                f->onDone = it->onDone;
+                if (!fence_waits) fence_waits = [NSMutableArray new];
+                [fence_waits addObject:f];
+            }
+            os_unfair_lock_unlock(&fence_lock);
+            if (ready) {
+                if (it->onDone) it->onDone();
+            } else {
+                [self fireFencesUpTo:atomic_load(&cb_done_seq)];
+            }
             continue;
         }
         if (fence) {
             if (it->tex_bytes) atomic_fetch_sub(&active_tex_bytes, it->tex_bytes);
             uint64_t upto = atomic_load(&guest_cb_seq);
             if (upto <= atomic_load(&cb_done_seq) || atomic_load(&inflight) == 0) {
-                if (it->signalEvent && it->submitSeq && gpu_event) [gpu_event setSignaledValue:it->submitSeq];
+                if (it->signalEvent && it->submitSeq && gpu_event) [self signalGpuEvent:it->submitSeq];
                 if (it->gate) [self gateDone:it->gate];
                 if (completions) dispatch_group_leave(completions);
             } else {
@@ -4924,7 +5162,7 @@ typedef struct {
         }
         if (noGpu) {
             if (it->tex_bytes) atomic_fetch_sub(&active_tex_bytes, it->tex_bytes);
-            if (it->signalEvent && it->submitSeq && gpu_event) [gpu_event setSignaledValue:it->submitSeq];
+            if (it->signalEvent && it->submitSeq && gpu_event) [self signalGpuEvent:it->submitSeq];
             if (it->gate) [self gateDone:it->gate];
             if (completions) dispatch_group_leave(completions);
             continue;
@@ -4933,6 +5171,7 @@ typedef struct {
         if (!cb) cb = [queue commandBuffer];
         if (!cb) {
             if (it->tex_bytes) atomic_fetch_sub(&active_tex_bytes, it->tex_bytes);
+            if (it->signalEvent && it->submitSeq && gpu_event) [self signalGpuEvent:it->submitSeq];
             atomic_fetch_sub(&inflight, 1);
             if (pending_wake) dispatch_semaphore_signal(pending_wake);
             if (it->gate) [self gateDone:it->gate];
@@ -4957,7 +5196,7 @@ typedef struct {
             uint64_t nn = now_ns();
             if (nn > it->enqueued_ns) pend_ms = (double)(nn - it->enqueued_ns) / 1e6;
         }
-        __block double commit_ms = 0, sched_ms = -1;
+        __block double commit_ms = 0;
         __block uint64_t seq = 0;
         uint64_t enc_seq = it->enc_seq;
         uint64_t gseq = atomic_fetch_add(&guest_cb_seq, 1) + 1;
@@ -4966,6 +5205,16 @@ typedef struct {
         HvStampGate *gate = it->gate;
         HvCbStats cs = it->cs;
         NSArray *surface_readback = it->surface_readback;
+        NSNumber *rb_seq_token = nil;
+        if (surface_readback.count) {
+            rb_seq_token = @(gseq);
+            os_unfair_lock_lock(&fence_lock);
+            if (!rb_pending_seqs) rb_pending_seqs = [NSMutableArray new];
+            [rb_pending_seqs addObject:rb_seq_token];
+            atomic_fetch_add(&rb_pending_count, 1);
+            os_unfair_lock_unlock(&fence_lock);
+        }
+        uint64_t commit_ns_val = t_commit ? now_ns() : 0;
         if (it->signalEvent && it->submitSeq && gpu_event) [cb encodeSignalEvent:gpu_event value:it->submitSeq];
         HvInflightEntry *wd_entry = nil;
         if (t_commit) {
@@ -4992,7 +5241,6 @@ typedef struct {
             wd_entry->qdepth = qdepth;
             [cb addScheduledHandler:^(id<MTLCommandBuffer> done) {
                 (void)done;
-                sched_ms = (CACurrentMediaTime() - t_commit) * 1e3;
                 atomic_store(&wd_entry->sched_ns, now_ns());
             }];
         }
@@ -5035,7 +5283,7 @@ typedef struct {
             if (self->inflight_wake) dispatch_semaphore_signal(self->inflight_wake);
             dispatch_async(self->commit_queue, ^{
                 if (done.error) {
-                    self->failed++;
+                    atomic_fetch_add(&self->failed, 1);
                     fprintf(stderr, "hengevm: pvg-metal: command buffer: %s\n", done.error.localizedDescription.UTF8String);
                 }
                 double gpu_dt = done.GPUEndTime > done.GPUStartTime ? done.GPUEndTime - done.GPUStartTime : 0;
@@ -5060,6 +5308,8 @@ typedef struct {
                     prev = atomic_load_explicit(&self->fps_max_sw_us, memory_order_relaxed);
                     while (sw_us > prev && !atomic_compare_exchange_weak_explicit(&self->fps_max_sw_us, &prev, sw_us, memory_order_relaxed, memory_order_relaxed)) {}
                     if (wall_ms >= self->stall_ms || gpu_ms >= self->stall_ms) {
+                        uint64_t sns = wd_entry ? atomic_load(&wd_entry->sched_ns) : 0;
+                        double sched_ms = (sns && commit_ns_val && sns >= commit_ns_val) ? (double)(sns - commit_ns_val) / 1e6 : -1.0;
                         pvg_stall_log("pvg-gpu seq=%llu submit=%llu ch=%u stamp=%u wall=%.1fms gpu=%.1fms inflight=%d commit=%.2fms pend=%.1fms startwait=%.1fms sched=%.1fms tail=%.1fms depth_now=%d idle=%.1fms swapago=%.0fms task=%u nres=%u nbuf=%u draws=%u cmp=%u blits=%u passes=%u rt=%ux%u newSurf=%u compiled=%u hit=%u newObj=%u(b%u t%u m%u f%u p%u h%u o%u) newTex=%u(%lluKB) pool=%u types=%s",
                                       (unsigned long long)seq, (unsigned long long)cs.submit_seq, ch, stamp, wall_ms, gpu_ms, qdepth,
                                       commit_ms, pend_ms, startwait_ms, sched_ms, tail_ms, depth_now, idle_ms, swapago_ms,
@@ -5099,12 +5349,26 @@ typedef struct {
                             pvg_stall_log("pvg-readback %.1f ms seq=%llu n=%lu kb=%llu",
                                           rb_ms, (unsigned long long)rb_seq, (unsigned long)surface_readback.count,
                                           (unsigned long long)(bytes >> 10));
+                        if (rb_seq_token) {
+                            os_unfair_lock_lock(&self->fence_lock);
+                            [self->rb_pending_seqs removeObjectIdenticalTo:rb_seq_token];
+                            atomic_fetch_sub(&self->rb_pending_count, 1);
+                            os_unfair_lock_unlock(&self->fence_lock);
+                            [self fireFencesUpTo:atomic_load(&self->cb_done_seq)];
+                        }
                         if (rb_gate) [self gateDone:rb_gate];
                         if (rb_group) dispatch_group_leave(rb_group);
                     });
                     [self drainPendingCommits];
                 } else {
                     for (NSArray *pair in surface_readback) readback_iosurface(pair[0], [pair[1] unsignedLongLongValue]);
+                    if (rb_seq_token) {
+                        os_unfair_lock_lock(&self->fence_lock);
+                        [self->rb_pending_seqs removeObjectIdenticalTo:rb_seq_token];
+                        atomic_fetch_sub(&self->rb_pending_count, 1);
+                        os_unfair_lock_unlock(&self->fence_lock);
+                        [self fireFencesUpTo:atomic_load(&self->cb_done_seq)];
+                    }
                     if (gate) [self gateDone:gate];
                     [self drainPendingCommits];
                     if (self->completions) dispatch_group_leave(self->completions);
@@ -5126,7 +5390,7 @@ typedef struct {
         [cb commit];
         if (c0) commit_ms = (CACurrentMediaTime() - c0) * 1e3;
         last_cb = cb;
-    }
+    } }
     atomic_fetch_sub(&commit_busy, 1);
 }
 
@@ -5136,6 +5400,9 @@ typedef struct {
 - (void)waitForPendingCommits {
     [self startCommitQueue];
     for (;;) {
+        if (inflight_wake) {
+            while (dispatch_semaphore_wait(inflight_wake, DISPATCH_TIME_NOW) == 0) {}
+        }
         dispatch_sync(commit_queue, ^{ [self drainPendingCommits]; });
         if (atomic_load(&pending_count) == 0 && atomic_load(&inflight) == 0) {
             dispatch_sync(commit_queue, ^{});
@@ -5277,19 +5544,22 @@ typedef struct {
         }
         if (tv0) t_vid = now_seconds() - tv0;
     }
-    /* The same resource's object is looked up again for its readback and sync flags;
-       hold the pointers from the first pass (worker-serial; the task table owns them). */
-    HvObject *__unsafe_unretained ro_stack[64];
-    HvObject *__unsafe_unretained *ro = NULL;
+    /* Retain resource objects across the exec so mid-exec table replacements cannot UAF ro[i];
+       always released and freed at exec exit (fixing the nres > 64 leak). */
+    CFTypeRef ro_stack[64] = {0};
+    CFTypeRef *ro = NULL;
     if (nres) {
         if (nres <= 64) ro = ro_stack;
-        else ro = (HvObject *__unsafe_unretained *)malloc((size_t)nres * sizeof *ro);
-        if (ro) for (uint32_t i = 0; i < nres; i++) ro[i] = nil;
+        else ro = (CFTypeRef *)calloc((size_t)nres, sizeof *ro);
     }
+    NSMutableArray *surface_readback = nil;
+    id e = nil; /* the open encoder */
+    uint32_t etype = 0;
+    @try {
     for (uint32_t i = 0; i < nres; i++) {
         double ts0 = detail ? now_seconds() : 0;
         HvObject *o = [self object:res[i * 2] task:task];
-        if (ro) ro[i] = o;
+        if (ro && o) ro[i] = CFBridgingRetain(o);
         if (detail) {
             double dt = now_seconds() - ts0;
             t_obj += dt;
@@ -5340,11 +5610,8 @@ typedef struct {
         }
         if (res[i * 2 + 1] & 1) { /* the guest wrote it */
             o->guest_stale = NO, o->host_valid = NO;
-            if (o->surface && o->surface->iosurface) {
-                os_unfair_lock_lock(&iosurface_sync_lock);
-                o->surface->guest_stale = NO;
-                os_unfair_lock_unlock(&iosurface_sync_lock);
-            }
+            if (o->surface && o->surface->iosurface)
+                pvg_surface_clear_stale_bump(o->surface);
         }
         if (o->guest_backed && !o->host_valid) {
             if (!o->guest_stale) {
@@ -5363,23 +5630,25 @@ typedef struct {
     }
     /* Bit 1: this exec writes it, so the guest's copy is out of date from here on. Never
        upload that over what the GPU drew: mostly zeros, which show as black boxes. */
-    NSMutableArray *surface_readback = nil;
     for (uint32_t i = 0; i < nres; i++)
         if (res[i * 2 + 1] & 2) { /* and what it is made from: a texture in a heap is the heap's bytes */
-            HvObject *o = ro ? ro[i] : [self object:res[i * 2] task:task];
+            HvObject *o = ro ? (__bridge HvObject *)ro[i] : [self object:res[i * 2] task:task];
             HvObject *s = o ? ((o->surface && o->surface->iosurface) ? o->surface : (o->iosurface ? o : nil)) : nil;
             if (s) {
-                os_unfair_lock_lock(&iosurface_sync_lock);
-                s->guest_stale = YES;
-                uint64_t gen = ++s->write_gen;
-                os_unfair_lock_unlock(&iosurface_sync_lock);
+                uint64_t gen = pvg_surface_mark_dirty(s);
                 if (!surface_readback) surface_readback = [NSMutableArray new];
-                [surface_readback addObject:@[s, @(gen)]];
+                BOOL replaced_rb = NO;
+                for (NSUInteger k = 0; k < surface_readback.count; k++) {
+                    if (surface_readback[k][0] == s) {
+                        surface_readback[k] = @[s, @(gen)];
+                        replaced_rb = YES;
+                        break;
+                    }
+                }
+                if (!replaced_rb) [surface_readback addObject:@[s, @(gen)]];
             }
             for (; o; o = o->parent) o->guest_stale = YES;
         }
-    id e = nil; /* the open encoder */
-    uint32_t etype = 0;
     for (uint32_t b = 0; b < nbuf; b++) {
         uint64_t off, blen;
         memcpy(&off, bufs + b * 16, 8);
@@ -5401,8 +5670,8 @@ typedef struct {
             p += 8;
         }
         uint32_t type = info & 0xff, cont = (info >> 8) & 0xff, more = (info >> 16) & 0xff;
-        if (p + seglen < end) end = p + seglen;
-        if (!cont && e) { [e endEncoding]; e = nil; }
+        if (seglen < (size_t)(end - p)) end = p + seglen;
+        if (e && (!cont || type != etype)) { [e endEncoding]; e = nil; }
         if (type > 2) {
             double ti0 = detail ? now_seconds() : 0;
             const uint8_t *q = p;
@@ -5410,8 +5679,13 @@ typedef struct {
                 uint32_t tag = *(const uint32_t *)q, sz = *(const uint32_t *)(q + 4);
                 if (sz < 8 || q + sz > end) break;
                 Rec r = {q + 8, sz - 8};
-                if (type == 4) [self info:tag rec:r task:task];
-                else [self complain:[NSString stringWithFormat:@"encoder type %u command %u (%u bytes) skipped", type, tag, sz]];
+                if (type == 4) {
+                    @try { [self info:tag rec:r task:task]; }
+                    @catch (NSException *x) {
+                        atomic_fetch_add(&self->failed, 1);
+                        [self complain:[NSString stringWithFormat:@"info %u failed: %@", tag, x.reason]];
+                    }
+                } else [self complain:[NSString stringWithFormat:@"encoder type %u command %u (%u bytes) skipped", type, tag, sz]];
                 q += sz;
             }
             if (detail) t_info += now_seconds() - ti0;
@@ -5491,17 +5765,27 @@ typedef struct {
         id<MTLBlitCommandEncoder> back = nil;
         for (uint32_t i = 0; i < nres; i++) {
             if (!(res[i * 2 + 1] & 4)) continue;
-            HvObject *o = ro ? ro[i] : [self object:res[i * 2] task:task];
+            HvObject *o = ro ? (__bridge HvObject *)ro[i] : [self object:res[i * 2] task:task];
             if (!o) continue;
             HvObject *s = (o->surface && o->surface->iosurface) ? o->surface : (o->iosurface ? o : nil);
             if (s) {
-                os_unfair_lock_lock(&iosurface_sync_lock);
-                BOOL dirty = s->guest_stale;
-                uint64_t gen = s->write_gen;
-                os_unfair_lock_unlock(&iosurface_sync_lock);
+                os_unfair_lock *lk = pvg_surface_lock_ptr(s);
+                os_unfair_lock_lock(lk);
+                BOOL dirty = pvg_surface_stale_locked(s);
+                uint64_t gen = pvg_surface_gen_locked(s);
+                os_unfair_lock_unlock(lk);
                 if (dirty) {
                     if (!surface_readback) surface_readback = [NSMutableArray new];
-                    [surface_readback addObject:@[s, @(gen)]];
+                    BOOL seen_rb = NO;
+                    for (NSUInteger k = 0; k < surface_readback.count; k++) {
+                        if (surface_readback[k][0] == s) {
+                            if ([surface_readback[k][1] unsignedLongLongValue] < gen)
+                                surface_readback[k] = @[s, @(gen)];
+                            seen_rb = YES;
+                            break;
+                        }
+                    }
+                    if (!seen_rb) [surface_readback addObject:@[s, @(gen)]];
                 }
             }
             if (!o->guest_backed) continue;
@@ -5512,6 +5796,15 @@ typedef struct {
         [back endEncoding];
         if (te0) t_enc += now_seconds() - te0;
         if (detail) t_back += now_seconds() - tb0;
+    }
+    } @finally {
+        if (e) { [e endEncoding]; e = nil; }
+        if (ro) {
+            for (uint32_t i = 0; i < nres; i++)
+                if (ro[i]) CFRelease(ro[i]);
+            if (ro != ro_stack) free(ro);
+            ro = NULL;
+        }
     }
     if (video_in_exec.count) {
         NSSet<HvVideoFrame *> *keep = video_in_exec;
@@ -5649,14 +5942,16 @@ typedef struct {
             pvol = hv_tex_pool_vol_bytes;
             ppurged = hv_tex_pool_purged;
             ppurged_b = hv_tex_pool_purged_bytes;
-            pbytes = big_b + sml_b;
-            pcnt = big_c + sml_c;
+            pbytes = big_b + sml_b + hv_tex_jumbo_bytes;
+            pcnt = big_c + sml_c + hv_tex_jumbo_pool.count;
             pevict = hv_tex_pool_evicts;
             pskip = hv_tex_pool_skips;
             big_ev = hv_tex_pool_big_evicts; sml_ev = hv_tex_pool_small_evicts;
             big_evb = hv_tex_pool_big_evict_bytes; sml_evb = hv_tex_pool_small_evict_bytes;
             big_h = hv_tex_pool_big_hits; sml_h = hv_tex_pool_small_hits;
-            big_n = hv_tex_pool_big_new; sml_n = hv_tex_pool_small_new;
+            big_n = atomic_exchange_explicit(&hv_tex_pool_big_new, 0, memory_order_relaxed);
+            sml_n = atomic_exchange_explicit(&hv_tex_pool_small_new, 0, memory_order_relaxed);
+            atomic_exchange_explicit(&hv_tex_jumbo_new, 0, memory_order_relaxed);
             memcpy(ev_snap, hv_tex_ev_hist, sizeof ev_snap);
             memset(hv_tex_ev_hist, 0, sizeof hv_tex_ev_hist);
             hv_tex_pool_evicts = 0;
@@ -5666,7 +5961,6 @@ typedef struct {
             hv_tex_pool_big_evicts = hv_tex_pool_small_evicts = 0;
             hv_tex_pool_big_evict_bytes = hv_tex_pool_small_evict_bytes = 0;
             hv_tex_pool_big_hits = hv_tex_pool_small_hits = 0;
-            hv_tex_pool_big_new = hv_tex_pool_small_new = 0;
             os_unfair_lock_unlock(&hv_tex_pool_lock);
             char ev_top[160] = "";
             size_t ev_pos = 0;
@@ -5705,7 +5999,6 @@ typedef struct {
                     atomic_load_explicit(&video_budget->bytes, memory_order_relaxed) >> 10);
         encode_time = gpu_wait_time = 0;
     }
-    free(ro == ro_stack ? NULL : ro);
     return YES;
 }
 
@@ -5737,20 +6030,26 @@ static const uint8_t *half_to_byte(void) {
     memcpy(&hx, (const uint8_t *)a + 0x24, 2), memcpy(&hy, (const uint8_t *)a + 0x26, 2);
     if (!w || !h || w > 512 || h > 512 || stride < (uint64_t)w * 4 || stride > 8192) return;
     uint8_t *bits = malloc((size_t)stride * h);
+    if (!bits) return;
     if (hv_pvg_lite_task_read(lite, 0, off, bits, (uint32_t)stride * h)) {
         free(bits);
         [self complain:@"pointer image unreadable"];
         return;
     }
-    free(cursor);
     MTLTextureDescriptor *ct = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
     ct.storageMode = MTLStorageModeShared;
     id<MTLTexture> glyph = [device newTextureWithDescriptor:ct];
+    if (!glyph) {
+        free(bits);
+        return;
+    }
     [glyph replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:bits bytesPerRow:(NSUInteger)stride];
     os_unfair_lock_lock(&screen_lock);
+    uint8_t *old_cursor = cursor;
     cursor = bits, cursor_w = w, cursor_h = h, cursor_stride = (uint32_t)stride, cursor_hot_x = hx, cursor_hot_y = hy;
     cursor_tex = glyph;
     os_unfair_lock_unlock(&screen_lock);
+    free(old_cursor);
     if (getenv("HV_PVG_CURSOR_LOG")) fprintf(stderr, "pvgcursor glyph %ux%u hot %d,%d stride %u first alpha %u\n", w, h, hx, hy, (uint32_t)stride, bits[(size_t)(h / 2) * stride + (size_t)(w / 2) * 4 + 3]);
 }
 
@@ -5772,23 +6071,35 @@ static const uint8_t *half_to_byte(void) {
     for (int y = drawn_y; y < drawn_y + drawn_h; y++) memcpy(frame + (size_t)y * w * 4 + (size_t)drawn_x * 4, base + (size_t)y * w * 4 + (size_t)drawn_x * 4, (size_t)drawn_w * 4);
     drawn_w = drawn_h = 0;
     const uint8_t *page = hv_pvg_lite_display_page(lite);
-    if (!page || !cursor || !(cursor_shown || page[0xe04])) return;
+    if (!page) return;
+    os_unfair_lock_lock(&screen_lock);
+    BOOL c_shown = cursor_shown;
+    uint32_t c_w = cursor_w, c_h = cursor_h, c_stride = cursor_stride;
+    int c_hx = cursor_hot_x, c_hy = cursor_hot_y;
+    uint8_t *c_copy = NULL;
+    if (cursor && c_w && c_h && c_stride && (c_shown || page[0xe04])) {
+        size_t cbytes = (size_t)c_stride * c_h;
+        c_copy = malloc(cbytes);
+        if (c_copy) memcpy(c_copy, cursor, cbytes);
+    }
+    os_unfair_lock_unlock(&screen_lock);
+    if (!c_copy) return;
     uint32_t where = __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE);
     if (getenv("HV_PVG_CURSOR_LOG")) {
         static uint32_t last;
-        if (where != last) fprintf(stderr, "pvgcursor at %u,%u shown %d flag %d\n", where & 0xffff, where >> 16, cursor_shown, page[0xe04]);
+        if (where != last) fprintf(stderr, "pvgcursor at %u,%u shown %d flag %d\n", where & 0xffff, where >> 16, c_shown, page[0xe04]);
         last = where;
     }
-    if (where == 0xffffffff) return;
+    if (where == 0xffffffff) { free(c_copy); return; }
     /* Bigger than the guest draws it. The hot spot stays where it points. */
     const int scale = cursor_scale();
-    int x = (int)(where & 0xffff) - cursor_hot_x * scale, y = (int)(where >> 16) - cursor_hot_y * scale;
-    int cw = (int)cursor_w * scale, ch = (int)cursor_h * scale;
+    int x = (int)(where & 0xffff) - c_hx * scale, y = (int)(where >> 16) - c_hy * scale;
+    int cw = (int)c_w * scale, ch = (int)c_h * scale;
     int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
     int x1 = x + cw > (int)w ? (int)w : x + cw, y1 = y + ch > (int)h ? (int)h : y + ch;
-    if (x1 <= x0 || y1 <= y0) return;
+    if (x1 <= x0 || y1 <= y0) { free(c_copy); return; }
     for (int py = y0; py < y1; py++) {
-        const uint8_t *row = cursor + (size_t)((py - y) / scale) * cursor_stride;
+        const uint8_t *row = c_copy + (size_t)((py - y) / scale) * c_stride;
         uint8_t *dst = frame + (size_t)py * w * 4 + (size_t)x0 * 4;
         for (int px = x0; px < x1; px++, dst += 4) {
             const uint8_t *src = row + (size_t)((px - x) / scale) * 4;
@@ -5798,6 +6109,7 @@ static const uint8_t *half_to_byte(void) {
             dst[2] = (uint8_t)(src[2] + (dst[2] * keep + 127) / 255);
         }
     }
+    free(c_copy);
     drawn_x = x0, drawn_y = y0, drawn_w = x1 - x0, drawn_h = y1 - y0;
 }
 
@@ -5941,8 +6253,11 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
     HvObject *surface = hv_pvg_lite_old_driver(lite) ? [self currentSurface:mapping] : (surfaces[@(mapping)] ?: [self newSurface:mapping]); /* not met yet: a resumed machine's screen */
     if (!surface) { [self complain:[NSString stringWithFormat:@"swap to unknown surface %llu", mapping]]; return; }
     BOOL half = surface->fourcc == 'RGhA';
+    os_unfair_lock_lock(&screen_lock);
+    id<MTLTexture> existing_scanout = surface->scanout;
+    os_unfair_lock_unlock(&screen_lock);
     id<MTLTexture> made_scanout = nil;
-    if (!surface->scanout) {
+    if (!existing_scanout) {
         MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:half ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm
                                                                                      width:surface->surface_w height:surface->surface_h mipmapped:NO];
         t.storageMode = MTLStorageModeShared;
@@ -5980,13 +6295,17 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
        notices by comparing descriptions, and that check belongs to the worker. Keep it there. */
     if (!hv_pvg_lite_old_driver(lite) && [self hasDisplayLayer]) {
         HvObject *surface = nil;
+        id<MTLTexture> existing_scanout = nil;
         BOOL stale = NO;
         os_unfair_lock_lock(&screen_lock);
         if (seq < screen_swap_seq) stale = YES;
-        else surface = display_surfaces[@(mapping)];
+        else {
+            surface = display_surfaces[@(mapping)];
+            existing_scanout = surface ? surface->scanout : nil;
+        }
         os_unfair_lock_unlock(&screen_lock);
         if (stale) return;
-        if (surface && !surface->scanout && lazy_scanout) {
+        if (surface && !existing_scanout && lazy_scanout) {
             id<MTLTexture> made = [self makeScanoutForSurface:surface];
             if (made) {
                 os_unfair_lock_lock(&screen_lock);
@@ -6055,6 +6374,41 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             if (changed) continue;
             return;
         }
+        /* Wait for the swap's drawing BEFORE acquiring nextDrawable so a stalled guest
+           worker/GPU never pins one of the layer's 3 drawables. */
+        if (present_cpuwait && wait && gpu_event) {
+            double w0 = stall_ms > 0 ? now_seconds() : 0;
+            BOOL superseded = NO;
+            while (!atomic_load(&stopping) && gpu_event.signaledValue < wait) {
+                if ([gpu_event waitUntilSignaledValue:wait timeoutMS:2]) break;
+                os_unfair_lock_lock(&screen_lock);
+                BOOL changed = layer_generation != generation || layer != target;
+                BOOL newer = screen_wait_seq > wait;
+                if (newer) screen_dirty = YES;
+                os_unfair_lock_unlock(&screen_lock);
+                if (changed || newer || atomic_load(&stopping)) { superseded = YES; break; }
+            }
+            if (w0) {
+                double dt = (now_seconds() - w0) * 1e3;
+                if (dt >= 0.5) {
+                    atomic_fetch_add(&present_wait_n, 1);
+                    atomic_fetch_add(&present_wait_ns, (uint64_t)(dt * 1e6));
+                }
+                if (dt >= stall_ms)
+                    pvg_stall_log("pvg-present-wait %.1f ms waitseq=%llu superseded=%d",
+                                  dt, (unsigned long long)wait, superseded ? 1 : 0);
+            }
+            if (superseded || atomic_load(&stopping)) {
+                if (superseded) atomic_fetch_add(&present_wait_superseded, 1);
+                if (atomic_load(&stopping)) {
+                    os_unfair_lock_lock(&screen_lock);
+                    presenter_running = NO;
+                    os_unfair_lock_unlock(&screen_lock);
+                    return;
+                }
+                continue;
+            }
+        }
         CGSize want = CGSizeMake(W, H);
         if (!CGSizeEqualToSize(target.drawableSize, want)) {
             [CATransaction begin];
@@ -6121,14 +6475,14 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             os_unfair_lock_unlock(&screen_lock);
             continue;
         }
-        /* The presenter's own queue: it never sits behind the guest's command buffers. The
-           shared event orders it after the drawing that came before the swap. */
+        if (atomic_load(&stopping)) {
+            os_unfair_lock_lock(&screen_lock);
+            presenter_running = NO;
+            os_unfair_lock_unlock(&screen_lock);
+            return;
+        }
         if (present_cpuwait && wait && gpu_event) {
-            /* Waiting on the CPU instead of encoding a GPU wait keeps this command buffer
-               (and its drawable) off present_queue until the guest drawing is done; a GPU
-               wait there can sit far longer than the drawing when the guest queue stalls. */
-            double w0 = stall_ms > 0 ? now_seconds() : 0;
-            BOOL superseded = NO;
+            /* If a newer swap arrived while waiting in nextDrawable, make sure its event is ready too. */
             while (!atomic_load(&stopping) && gpu_event.signaledValue < wait) {
                 if ([gpu_event waitUntilSignaledValue:wait timeoutMS:2]) break;
                 os_unfair_lock_lock(&screen_lock);
@@ -6136,25 +6490,25 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
                 BOOL newer = screen_wait_seq > wait;
                 if (newer) screen_dirty = YES;
                 os_unfair_lock_unlock(&screen_lock);
-                if (changed || newer || atomic_load(&stopping)) { superseded = YES; break; }
-            }
-            if (w0) {
-                double dt = (now_seconds() - w0) * 1e3;
-                if (dt >= 0.5) {
-                    atomic_fetch_add(&present_wait_n, 1);
-                    atomic_fetch_add(&present_wait_ns, (uint64_t)(dt * 1e6));
+                if (changed || newer || atomic_load(&stopping)) {
+                    os_unfair_lock_lock(&screen_lock);
+                    screen_dirty = YES;
+                    os_unfair_lock_unlock(&screen_lock);
+                    wait = 0;
+                    break;
                 }
-                if (dt >= stall_ms)
-                    pvg_stall_log("pvg-present-wait %.1f ms waitseq=%llu superseded=%d",
-                                  dt, (unsigned long long)wait, superseded ? 1 : 0);
             }
-            if (superseded) {
-                atomic_fetch_add(&present_wait_superseded, 1);
-                continue;
-            }
+            if (!wait && screen_dirty) continue;
         }
         id<MTLCommandBuffer> cb = [present_queue commandBuffer];
-        if (cb && !present_cpuwait && wait && gpu_event) [cb encodeWaitForEvent:gpu_event value:wait];
+        if (!cb) {
+            os_unfair_lock_lock(&screen_lock);
+            screen_dirty = YES;
+            presenter_running = NO;
+            os_unfair_lock_unlock(&screen_lock);
+            return;
+        }
+        if (!present_cpuwait && wait && gpu_event) [cb encodeWaitForEvent:gpu_event value:wait];
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = drawable.texture;
         pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -6174,7 +6528,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         const uint8_t *page = hv_pvg_lite_display_page(lite);
         uint32_t where = page ? __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE) : 0xffffffff;
-        if (ctex && where != 0xffffffff && (shown || page[0xe04])) {
+        if (ctex && W && H && where != 0xffffffff && (shown || page[0xe04])) {
             const float scale = cursor_scale();
             float x = (float)(where & 0xffff) - hx * scale, y = (float)(where >> 16) - hy * scale;
             float cw = cw0 * scale, ch = ch0 * scale;
@@ -6182,8 +6536,15 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             [e setRenderPipelineState:cursor_pipe];
             [e setVertexBytes:r length:sizeof r atIndex:0];
             [e setFragmentTexture:ctex atIndex:0];
-            NSNumber *sharpSetting = [[NSUserDefaults standardUserDefaults] objectForKey:@"henge.cursor.sharp"];
-            [e setFragmentSamplerState:sharpSetting && !sharpSetting.boolValue ? screen_sampler : cursor_sampler atIndex:0];
+            static _Atomic uint64_t sharp_next_ns;
+            static _Atomic int sharp_cached = 1;
+            uint64_t sn = now_ns();
+            if (sn >= atomic_load_explicit(&sharp_next_ns, memory_order_relaxed)) {
+                NSNumber *sharpSetting = [[NSUserDefaults standardUserDefaults] objectForKey:@"henge.cursor.sharp"];
+                atomic_store_explicit(&sharp_cached, !(sharpSetting && !sharpSetting.boolValue), memory_order_relaxed);
+                atomic_store_explicit(&sharp_next_ns, sn + 1000000000ull, memory_order_relaxed);
+            }
+            [e setFragmentSamplerState:atomic_load_explicit(&sharp_cached, memory_order_relaxed) ? cursor_sampler : screen_sampler atIndex:0];
             [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         }
         [e endEncoding];
@@ -6212,7 +6573,6 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         // Serialize the final check and commit with set_layer: a switch that has
         // returned must not be followed by a commit to its old target.
         double p_commit = 0;
-        __block double pcommit_ms = 0;
         __block uint64_t pseq = 0;
         os_unfair_lock_lock(&present_commit_lock);
         os_unfair_lock_lock(&screen_lock);
@@ -6231,8 +6591,8 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
                     double startwait_ms = done.GPUStartTime > 0 ? (done.GPUStartTime - p_commit) * 1e3 : -1;
                     double tail_ms = done.GPUEndTime > 0 ? (now_s - done.GPUEndTime) * 1e3 : -1;
                     if (wall_ms >= sm || gpu_ms >= sm)
-                        pvg_stall_log("pvg-present-gpu seq=%llu wall=%.1fms gpu=%.1fms startwait=%.1fms tail=%.1fms commit=%.2fms dwait=%.1fms %ux%u waitseq=%llu",
-                                      (unsigned long long)pseq, wall_ms, gpu_ms, startwait_ms, tail_ms, pcommit_ms, pdwait, pw, ph,
+                        pvg_stall_log("pvg-present-gpu seq=%llu wall=%.1fms gpu=%.1fms startwait=%.1fms tail=%.1fms dwait=%.1fms %ux%u waitseq=%llu",
+                                      (unsigned long long)pseq, wall_ms, gpu_ms, startwait_ms, tail_ms, pdwait, pw, ph,
                                       (unsigned long long)wait);
                 }];
             }
@@ -6240,7 +6600,11 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             pseq = atomic_fetch_add(&cb_seq, 1) + 1;
             double pc0 = stall_ms > 0 ? CACurrentMediaTime() : 0;
             [cb commit];
-            if (pc0) pcommit_ms = (CACurrentMediaTime() - pc0) * 1e3;
+            if (pc0) {
+                double pcommit_ms = (CACurrentMediaTime() - pc0) * 1e3;
+                if (pcommit_ms >= stall_ms)
+                    pvg_stall_log("pvg-present-commit %.2f ms seq=%llu %ux%u", pcommit_ms, (unsigned long long)pseq, W, H);
+            }
             gpu_frames++;
         } else {
             os_unfair_lock_lock(&screen_lock);
@@ -6294,15 +6658,20 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
     NSUInteger bpp = surface->fourcc == 'RGhA' ? 8 : 4, row = surface->row;
     uint32_t w = surface->surface_w, h = surface->surface_h;
     if (!frame || !base || frame_w != w || frame_h != h) {
+        uint8_t *new_base = malloc((size_t)w * h * 4);
+        uint8_t *new_frame = calloc((size_t)w * h, 4); /* the old one may be on screen for a moment yet: a small leak beats a crash */
+        if (!new_base || !new_frame) { free(new_base); free(new_frame); return; }
         free(base);
-        base = malloc((size_t)w * h * 4);
+        base = new_base;
+        os_unfair_lock_lock(&screen_lock);
         uint8_t *old = frame;
-        frame = calloc((size_t)w * h, 4); /* the old one may be on screen for a moment yet: a small leak beats a crash */
+        frame = new_frame;
+        frame_w = w, frame_h = h;
+        os_unfair_lock_unlock(&screen_lock);
         if (old) {
             if (!retired_frames) retired_frames = [NSMutableArray new];
             [retired_frames addObject:[NSValue valueWithPointer:old]];
         }
-        frame_w = w, frame_h = h;
         drawn_w = drawn_h = 0;
     }
     uint8_t *out = base;
@@ -6574,21 +6943,21 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
             dispatch_source_set_event_handler(timer, ^{
                 HvReplay *w = weak;
                 if (!w || atomic_load(&w->stopping)) return;
-                uint64_t now = now_ns();
                 uint64_t ls = atomic_load(&w->wd_last_submit_ns);
                 uint64_t lws = atomic_load(&w->wd_worker_start_ns);
                 uint64_t lwe = atomic_load(&w->wd_worker_end_ns);
                 uint64_t lc = atomic_load(&w->wd_last_complete_ns);
                 uint64_t lb = atomic_load(&w->wd_backlog_start_ns);
+                uint64_t now = now_ns(); /* sample AFTER timestamp loads to prevent unsigned underflow */
                 int inf = atomic_load(&w->inflight);
                 if (inf > w->wd_peak) w->wd_peak = inf;
-                double pending_ms = ls > lws ? (double)(now - ls) / 1e6 : 0.0;
+                double pending_ms = (ls > lws && now > ls) ? (double)(now - ls) / 1e6 : 0.0;
+                double worker_busy_ms = (lws > lwe && now > lws) ? (double)(now - lws) / 1e6 : 0.0;
                 uint64_t progress = lc > lb ? lc : lb;
-                double silent_ms = inf > 0 ? (double)(now - progress) / 1e6 : 0.0;
-                if (silent_ms < 0) silent_ms = 0;
+                double silent_ms = (inf > 0 && now > progress) ? (double)(now - progress) / 1e6 : 0.0;
                 double thresh_ms = w->stall_ms * 1.5;
                 if (thresh_ms < 30.0) thresh_ms = 30.0;
-                int bad = pending_ms >= thresh_ms || (inf > 0 && silent_ms >= thresh_ms);
+                int bad = pending_ms >= thresh_ms || worker_busy_ms >= thresh_ms || (inf > 0 && silent_ms >= thresh_ms);
                 if (bad) hv_pvg_probe_submit(w);
                 double now_s = (double)now / 1e9;
                 if (bad && (w->wd_last_report_s == 0.0 || now_s - w->wd_last_report_s >= 0.5)) {
@@ -6597,7 +6966,10 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
                     uint64_t pgpu = atomic_load(&w->probe_last_gpu_us);
                     uint64_t pdone = atomic_load(&w->probe_last_done_ns);
                     uint64_t pmax = atomic_load(&w->probe_max_wait_us);
-                    double page = pdone ? (double)(now - pdone) / 1e6 : -1.0;
+                    now = now_ns();
+                    double page = pdone ? (now > pdone ? (double)(now - pdone) / 1e6 : 0.0) : -1.0;
+                    double ws_ago = lws ? (now > lws ? (double)(now - lws) / 1e6 : 0.0) : -1.0;
+                    double we_ago = lwe ? (now > lwe ? (double)(now - lwe) / 1e6 : 0.0) : -1.0;
                     NSProcessInfo *pi = [NSProcessInfo processInfo];
                     long therm = (long)pi.thermalState;
                     int lowp = 0;
@@ -6609,7 +6981,7 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
                                   atomic_load(&w->commit_busy), w->wd_peak,
                                   (unsigned long long)atomic_load(&w->wd_commits),
                                   (unsigned long long)atomic_load(&w->wd_completions),
-                                  (double)(now - lws) / 1e6, (double)(now - lwe) / 1e6,
+                                  ws_ago, we_ago,
                                   (double)pwait / 1000.0, (double)pgpu / 1000.0, page, (double)pmax / 1000.0,
                                   (unsigned long long)atomic_load(&w->probe_count),
                                   (unsigned long long)atomic_load(&w->probe_inflight), therm, lowp);
@@ -7011,6 +7383,15 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                         fprintf(stderr, "hengevm: pvg-metal: op 0x3f #%u ch=%u n=%u args=[%s] obj={%s}\n",
                                 idx, ch, n, hex, obj_desc.UTF8String);
                     }
+                } else if (op == 0x38 && n >= 16) {
+                    /* Applied on r->worker in submission order so a reused task ID cannot overwrite
+                       task_root while an earlier task's exec/removeTask is still queued. */
+                    uint32_t tid = args[0] >> 1;
+                    if (hv_pvg_lite_set_task_root(lite, tid, args[3])) [r removeTask:tid];
+                } else if (op == 0x44 && n >= 28) {
+                    if (args[0] < 512)
+                        hv_pvg_lite_set_task_objects(lite, args[0], (uint64_t)args[2] << 32 | args[1],
+                                                     (uint64_t)args[4] << 32 | args[3]);
                 } else if (op == 0x20 && n >= 4) {
                     /* Delete task: the id as every other command names it. Only define task (0x38) sends it shifted left with a
                        flag in bit 0 (Apple's host: -[PGFIFO CmdDeleteTask] passes p[0] to deleteTaskID: as it is). Shifted here,
@@ -7079,11 +7460,14 @@ void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer) {
     r->screen_dirty = YES;
     [r kickPresenter:YES];
     uint64_t on_screen = r->on_screen;
+    uint64_t on_screen_seq = r->screen_swap_seq;
     os_unfair_lock_unlock(&r->screen_lock);
     os_unfair_lock_unlock(&r->present_commit_lock);
-    dispatch_async(r->worker, ^{
-        if (on_screen) [r present:on_screen];
-    });
+    if (l && on_screen) {
+        dispatch_async(r->worker, ^{
+            [r present:on_screen waitSeq:on_screen_seq];
+        });
+    }
 }
 
 uint64_t hv_pvg_metal_gpu_frames(HvPvgMetal *m) {
@@ -7113,9 +7497,17 @@ void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping) {
         /* The last mapping of a shared multi-plane surface takes its table entry along: the entry holds the host
            IOSurface (4K video frames are 27-65 MB of Henge's own memory), and the guest reuses its memory for others. */
         HvObject *s = r->surfaces[@(mapping)];
+        pvg_surface_mark_unmapped(s);
         if (r->video_frames.count) {
             HvVideoFrame *video = find_video_frame(r, s);
-            if (video) [r->video_frames removeObjectIdenticalTo:video];
+            if (video) {
+                if (s && s->plane_state) {
+                    os_unfair_lock_lock(&s->plane_state->sync_lock);
+                    s->plane_state->video_pending = NO;
+                    os_unfair_lock_unlock(&s->plane_state->sync_lock);
+                }
+                [r->video_frames removeObjectIdenticalTo:video];
+            }
             for (HvVideoFrame *pending in [r->video_frames reverseObjectEnumerator]) {
                 if (!pending->destination && pending->source_mapping == mapping) {
                     [r->video_frames removeObjectIdenticalTo:pending];
@@ -7139,6 +7531,7 @@ void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping) {
         [r->surfaces removeObjectForKey:@(mapping)];
         os_unfair_lock_lock(&r->screen_lock);
         [r->display_surfaces removeObjectForKey:@(mapping)];
+        if (r->on_screen == mapping) r->on_screen = 0;
         os_unfair_lock_unlock(&r->screen_lock);
         [r->mapped_textures removeObjectForKey:@(mapping)];
         if (r->stall_ms > 0) {
@@ -7193,7 +7586,8 @@ void hv_pvg_metal_after_gpu(HvPvgMetal *m, HvPvgLite *lite, uint64_t index) {
            finished it; when nothing at all is outstanding, answer without a command buffer. */
         @autoreleasepool {
             [r startCommitQueue];
-            if (atomic_load(&r->pending_count) == 0 && atomic_load(&r->inflight) == 0 && atomic_load(&r->commit_busy) == 0) {
+            if (atomic_load(&r->pending_count) == 0 && atomic_load(&r->inflight) == 0 &&
+                atomic_load(&r->commit_busy) == 0 && atomic_load(&r->rb_pending_count) == 0) {
                 atomic_fetch_add(&r->mapper_idle, 1);
                 hv_pvg_lite_mapper_done(lite, index);
                 dispatch_group_leave(r->completions);
@@ -7261,8 +7655,12 @@ int hv_pvg_metal_snapshot(HvPvgMetal *m, uint8_t *bgra, uint32_t w, uint32_t h) 
 int hv_pvg_metal_frame(HvPvgMetal *m, const uint8_t **pixels, uint32_t *w, uint32_t *h) {
     if (!m) return -1;
     HvReplay *r = (__bridge HvReplay *)m;
-    if (!r->frame) return -1;
-    *pixels = r->frame, *w = r->frame_w, *h = r->frame_h;
+    os_unfair_lock_lock(&r->screen_lock);
+    const uint8_t *f = r->frame;
+    uint32_t fw = r->frame_w, fh = r->frame_h;
+    os_unfair_lock_unlock(&r->screen_lock);
+    if (!f) return -1;
+    *pixels = f, *w = fw, *h = fh;
     return 0;
 }
 
@@ -7365,9 +7763,10 @@ void hv_pvg_metal_set_display_state(HvPvgMetal *m, const void *in, size_t len) {
     DisplayState d;
     memcpy(&d, in, sizeof d);
     size_t bits = (size_t)d.cursor_stride * d.cursor_h;
-    if (len < sizeof d + bits || d.cursor_w > 512 || d.cursor_h > 512 || (bits && d.cursor_stride < d.cursor_w * 4)) bits = 0;
+    if (len < sizeof d + bits || !d.cursor_w || !d.cursor_h || d.cursor_w > 512 || d.cursor_h > 512 || d.cursor_stride > 8192 || (bits && d.cursor_stride < d.cursor_w * 4)) bits = 0;
     uint8_t *copy = bits ? malloc(bits) : NULL;
     if (copy) memcpy(copy, (const uint8_t *)in + sizeof d, bits);
+    if (r->display) dispatch_sync(r->display, ^{}); /* ensure no concurrent cursorGlyph: free */
     dispatch_sync(r->worker, ^{
         @autoreleasepool {
             id<MTLTexture> glyph = nil;
@@ -7378,9 +7777,10 @@ void hv_pvg_metal_set_display_state(HvPvgMetal *m, const void *in, size_t len) {
                 glyph = [r->device newTextureWithDescriptor:ct];
                 [glyph replaceRegion:MTLRegionMake2D(0, 0, d.cursor_w, d.cursor_h) mipmapLevel:0 withBytes:copy bytesPerRow:d.cursor_stride];
             }
+            uint8_t *old_cursor = NULL;
             os_unfair_lock_lock(&r->screen_lock);
             if (copy) {
-                free(r->cursor);
+                old_cursor = r->cursor;
                 r->cursor = copy, r->cursor_w = d.cursor_w, r->cursor_h = d.cursor_h, r->cursor_stride = d.cursor_stride;
                 r->cursor_hot_x = d.hot_x, r->cursor_hot_y = d.hot_y;
                 r->cursor_tex = glyph;
@@ -7388,6 +7788,7 @@ void hv_pvg_metal_set_display_state(HvPvgMetal *m, const void *in, size_t len) {
             r->cursor_shown = d.cursor_shown != 0;
             r->on_screen = d.on_screen;
             os_unfair_lock_unlock(&r->screen_lock);
+            free(old_cursor);
             if (d.on_screen) [r present:d.on_screen];
             [r drawCursor];
         }
