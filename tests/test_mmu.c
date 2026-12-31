@@ -374,9 +374,10 @@ int main(void) {
                 continue;
             }
             xs->xpa = (r->pa + ((uint64_t)pg << 14)) | 1;
-            xs->xnext = r->xhead[pg];
-            r->xhead[pg] = xid + 1;
-            m.nxchained++;
+            hv_xslot_xlist_push(&m, hv_xslot_is_young(&m, idx),
+                                (hv_xslot_is_young(&m, idx) && r->young_xhead) ? &r->young_xhead[pg] : &r->xhead[pg],
+                                (hv_xslot_is_young(&m, idx) && r->young_xhead) ? &m.nyoung_xchained : &m.nxchained,
+                                xid, xs);
         }
         r->code_pages[10] = 1;
         hv_invalidate_code(&m, r->pa + (10ull << 14) + 0x40);

@@ -20,12 +20,14 @@ typedef struct HvRam {
     uint8_t *host;
     int readonly;
     uint8_t *code_pages; /* one byte per 16 KB page: a translated block came from here (2^pages_log2 of them) */
+    uint8_t *tenured_code_pages; /* generational JIT: pages holding at least one live tenured block */
     uint32_t pages_log2;
     uint32_t *page_gen;  /* per page: bumped to invalidate the blocks translated from it */
     /* HV_SMC_FINE: one bit per 256-byte chunk of the 16 KB page that some translated block depends on.
        A store into a code page in another chunk (a literal pool, a mutable word sharing the page)
        keeps its translations; a store that touches a marked chunk still invalidates the page. */
     uint64_t *smc_mask;
+    uint64_t *tenured_smc_mask; /* generational JIT: chunks depended on by live tenured blocks */
     /* Per page: translations in flight. While nonzero a write must invalidate conservatively,
        because the chunks of the block being made are not in smc_mask yet. */
     uint16_t *xlating;
@@ -43,6 +45,7 @@ typedef struct HvRam {
        so its code changing unchains just those (it scanned every such exit, under the translation lock: 2.3% of the
        phone's busy time at a login, and the other CPUs waited for the lock). */
     uint32_t *xhead;
+    uint32_t *young_xhead; /* generational JIT: young cross-page exits targeting this page (O(1) clear on minor flush) */
     size_t npages;
     uint64_t *code_hash; /* HV_CODE_CHECK (debugging): each code page's contents when it became code */
 } HvRam;
@@ -77,11 +80,69 @@ _Static_assert(sizeof(HvBlock) == 48, "HvBlock size");
 
 _Static_assert((HV_BLOCK_EL1 | HV_BLOCK_FPOFF | HV_BLOCK_SPX | HV_BLOCK_PAN | HV_BLOCK_NOGROUP) <= UINT16_MAX, "HvBlock.flags width");
 
+#define HV_BLOCK_TENURED_BIT 0x8000u /* in HvBlock.maker: block lives in the tenured JIT generation */
+#define HV_FLUSH_MAJOR 1 /* flush_pending bit: drop both generations (default for external callers setting = 1) */
+#define HV_FLUSH_MINOR 2 /* flush_pending bit: drop nursery only, preserving tenured blocks */
+#define HV_FLUSH_RING  4 /* flush_pending bit: evict one ring part (stambha ring) */
+#define HV_EVICTED_FILTER_BYTES (1u << 20) /* 1 MB (8M bits, k=2) filter of recently evicted young blocks */
+
+#define HV_RING_MAX_PARTS     64u
+#define HV_RING_YOUNG         0u
+#define HV_RING_TENURED       1u
+#define HV_RING_FREE          0u
+#define HV_RING_OPEN          1u
+#define HV_RING_FULL          2u
+#define HV_RING_AGE_TURNS     4u
+#define HV_RING_HOLE_QUARTERS 3u
+#define HV_RING_HOLE_BLOCKS   64u
+#define HV_RING_IN_SLOTS_MAX  (1u << 18) /* 262144 entries (1 MiB) cap per part; overflow falls back to in_refs */
+#define HV_CHURN_BITS         20u /* 1M x 4 B = 4 MiB direct-mapped ghost table */
+#define HV_CHURN_SIZE         (1u << HV_CHURN_BITS)
+#define HV_CHURN_RING         0u
+#define HV_CHURN_SMC          1u
+#define HV_CHURN_SLOT         2u
+#define HV_CHURN_OTHER        3u
+
+typedef struct HvRingPart {
+    uint8_t  state;        /* HV_RING_FREE / OPEN / FULL */
+    uint8_t  gen_kind;     /* HV_RING_YOUNG / HV_RING_TENURED */
+    uint32_t used;         /* instructions reserved from [p * part_words, +part_words) */
+    uint32_t nblocks;      /* blocks in [p * blk_stride, +blk_stride) */
+    uint32_t nslots;       /* slots in [p * slot_stride, +slot_stride) */
+    uint32_t dead_blocks;  /* stale (IC IVAU / SMC) blocks detected in this part */
+    uint32_t open_seq;     /* ring_seq when opened (AGE_TURNS) */
+    uint32_t full_seq;     /* ring_seq when closed */
+    uint64_t entries;      /* lookup hits into this part since last tenured pick */
+    uint64_t part_gen;     /* bumped each time this part is opened or evicted */
+    uint64_t in_refs;      /* bitmask of parts (src_p) that have chained into this part */
+    uint32_t in_lock;      /* spinlock guarding in_slots / in_overflow */
+    uint8_t  in_overflow;  /* 1 if in_slots hit cap or OOM -> Step 2 falls back to in_refs scan */
+    uint32_t *in_slots;    /* dynamic list of caller slots from other parts chained into this part */
+    uint32_t n_in_slots, in_slots_cap;
+    uint32_t *xids;        /* dynamic list of xslot xids owned by slots in this part */
+    uint32_t nxids, xids_cap;
+    uint32_t reuse_blk_hi, reuse_slot_hi; /* MADV_FREE_REUSE high-water mark relative to part base */
+} HvRingPart;
+
+typedef struct HvRing {
+    uint32_t nparts;
+    uint32_t part_chunks;  /* 1 MiB chunks per part */
+    uint32_t part_words;   /* instructions per part */
+    uint32_t blk_stride;   /* blocks per part (multiple of 32) */
+    uint32_t slot_stride;  /* slots per part (2 * blk_stride, multiple of 64) */
+    uint32_t young_parts;  /* target young share of parts */
+    uint8_t  open_part[2]; /* HV_RING_YOUNG, HV_RING_TENURED; 0xff = none open */
+    uint32_t ring_seq;     /* monotonic sequence incremented on part close/evict */
+    HvRingPart parts[HV_RING_MAX_PARTS];
+} HvRing;
+
 #define HV_MAX_RAM 8
-_Static_assert(HV_MAX_RAM <= 255, "HvBlock ram index width");
+_Static_assert(HV_MAX_RAM <= 127, "HvBlock ram index width (bit 15 reserved for HV_BLOCK_TENURED_BIT)");
 #define HV_MAX_MMIO 48
 #define HV_BLOCK_HASH_BITS 21
 #define HV_BLOCK_HASH (1 << HV_BLOCK_HASH_BITS) /* 2M buckets (16 MB): keeps load factor ~0.7–0.9 at 384 MB JIT */
+#define HV_YOUNG_BLOCK_HASH_BITS 19
+#define HV_YOUNG_BLOCK_HASH (1 << HV_YOUNG_BLOCK_HASH_BITS) /* 512K buckets (4 MB): O(1) memset on minor flush */
 #define HV_JC_BITS 16
 #define HV_MAX_BLOCKS (3 << 20) /* a macOS boot runs well over a million distinct blocks; a full flush retranslates them all */
 #define HV_PROF_RING (1 << 16)
@@ -91,6 +152,9 @@ _Static_assert(HV_MAX_SLOTS < (1u << 31), "slot_index bit 31 flags xjump in hv_c
 /* Counters for --stats: where the time goes. */
 typedef struct HvStats {
     uint64_t blocks, translations, block_flushes;
+    uint64_t minor_flushes, major_flushes, promoted_blocks, minor_dropped_blocks;
+    uint64_t ring_evicts, ring_evict_hole, ring_evict_age, ring_evict_young, ring_evict_lru;
+    uint64_t churn_again[4], churn_overwritten;
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
     uint64_t flush_cause[6];                   /* jit_cap, max_blocks, emit_fail, place_fail, other_pending, emit_single */
     uint64_t smc_fine_skips, smc_fine_hits, smc_xlate_races, smc_race_bails; /* HV_SMC_FINE: writes skipped, hits, races retried, retry-limit bails (no full flush) */
@@ -369,7 +433,7 @@ typedef struct HvXSlot {
     uint32_t slot;   /* slot index in m->slots */
     uint32_t xnext;  /* next xslot id + 1 on target page's HvRam.xhead[pg] list */
     uint32_t hnext;  /* next xslot id + 1 in m->xslot_hash bucket */
-    uint32_t _pad;
+    uint32_t xprev;  /* previous xslot id + 1 on target page's HvRam.xhead[pg] list (0 = head) */
 } HvXSlot;
 _Static_assert(sizeof(HvXSlot) == 32, "HvXSlot size");
 
@@ -383,13 +447,27 @@ typedef struct HvMachine {
 
     HvJitRegion jit;
     HvBlock *hash[HV_BLOCK_HASH];
+    HvBlock *young_hash[HV_YOUNG_BLOCK_HASH]; /* generational JIT nursery lookup table (when jit_gen_on) */
     HvBlock *blocks;
-    int nblocks;
+    int nblocks;                    /* tenured blocks [0, young_block_base) (or all blocks when !jit_gen_on) */
+    uint32_t young_nblocks;         /* young blocks [young_block_base, max_blocks) */
+    uint32_t young_block_base;      /* == max_blocks when !jit_gen_on */
     uint32_t max_blocks, max_slots; /* sized from the JIT region (machine.c) */
+    uint32_t young_slot_base;       /* == max_slots when !jit_gen_on; multiple of 64 */
     uint32_t blocks_reuse_hi, slots_reuse_hi; /* high-water mark returned to MADV_FREE_REUSE after a flush */
+    uint32_t young_blocks_reuse_hi, young_slots_reuse_hi;
     uint32_t slots_reuse_lock;      /* guards slots_reuse_hi growth without nesting under tr_mu */
     uint64_t meta_reclaimed_bytes;  /* bytes passed to MADV_FREE_REUSABLE in the last hv_flush_blocks */
-    int flush_pending;   /* set by helpers; the dispatcher flushes once the block has left */
+    int flush_pending;   /* bitmask of HV_FLUSH_MAJOR / HV_FLUSH_MINOR / HV_FLUSH_RING; dispatcher flushes once block leaves */
+    int jit_gen_on;      /* 1: legacy two-generation JIT (nursery + tenured); 0: single region or ring */
+    int jit_ring_on;     /* 1: multi-part ring JIT (stambha ring + hole eviction + churn ghosts) */
+    HvRing ring;
+    uint32_t *churn;     /* HV_CHURN_SIZE direct-mapped 4-byte ghost entries (when jit_ring_on) */
+    uint32_t nursery_gen; /* incremented on each minor flush (and major flush) */
+    uint32_t tenured_full_minors; /* consecutive rapid minor flushes while tenured is full */
+    uint64_t last_minor_ticks;    /* mach_absolute_time of last minor flush while tenured was full */
+    uint32_t minor_us[5];         /* last minor flush breakdown (us): tlb, filter, xslot, madv/cold_va, tail */
+    uint8_t *evicted_filter; /* HV_EVICTED_FILTER_BYTES Bloom filter of live blocks evicted on last minor flush */
 
     void *gic;
     /* Devices: called between blocks every so often and while the CPU waits.
@@ -445,7 +523,12 @@ typedef struct HvMachine {
     HvXSlot *xslot_chunks[HV_XSLOT_MAX_CHUNKS];
     uint32_t *xslot_hash;
     uint32_t xslot_hash_cap, nxslots, nxchained;
+    uint32_t xslot_free_head; /* xid + 1 freelist (linked via hnext) for ring-mode per-part xslot reuse */
+    HvXSlot *young_xslot_chunks[HV_XSLOT_MAX_CHUNKS];
+    uint32_t *young_xslot_hash;
+    uint32_t young_xslot_hash_cap, nyoung_xslots, nyoung_xchained;
     uint32_t nslots;
+    uint32_t young_nslots;    /* initialized to young_slot_base */
     HvColdVaChunk *cold_va;   /* per-chunk block VA side table for 4-word compact OOL_SLOW fallback */
     uint32_t cold_va_nchunks;
     HvCpu *cpu;              /* CPU 0: the one that polls devices */
@@ -549,9 +632,60 @@ static inline int hv_jit_metadata_set(const HvMachine *m, HvJitMetadata *table, 
     return 0;
 }
 
+static inline uint32_t hv_ring_part_of_block(const HvMachine *m, const HvBlock *b) {
+    return (uint32_t)((size_t)(b - m->blocks) / m->ring.blk_stride);
+}
+
+static inline uint32_t hv_ring_part_of_slot(const HvMachine *m, uint32_t slot) {
+    return slot / m->ring.slot_stride;
+}
+
+static inline uint32_t hv_ring_part_of_code(const HvMachine *m, const uint32_t *code) {
+    return (uint32_t)((size_t)(code - m->jit.base) / m->ring.part_words);
+}
+
+static inline uint64_t hv_churn_hash(uint64_t va, uint64_t pa, uint32_t flags) {
+    uint64_t h = (va >> 2) * 0xbf58476d1ce4e5b9ull ^ (pa >> 2) * 0x9e3779b97f4a7c15ull ^ (uint64_t)flags * 0x94d049bb133111ebull;
+    return h ^ (h >> 30);
+}
+
+static inline void hv_churn_record(HvMachine *m, uint64_t va, uint64_t pa, uint32_t flags, uint32_t src_fp, uint32_t cause) {
+    if (!m->churn) return;
+    uint64_t h = hv_churn_hash(va, pa, flags);
+    uint32_t idx = (uint32_t)h & (HV_CHURN_SIZE - 1u);
+    uint32_t tag = (uint32_t)(h >> 48);
+    if (!tag) tag = 1u; /* reserve 0 for empty slot */
+    uint32_t word = (tag << 16) | ((cause & 3u) << 14) | ((src_fp & 0xfu) << 10) | (m->ring.ring_seq & 0x3ffu);
+    uint32_t prev = __atomic_load_n(&m->churn[idx], __ATOMIC_RELAXED);
+    if (prev) m->stats.churn_overwritten++;
+    __atomic_store_n(&m->churn[idx], word, __ATOMIC_RELAXED);
+}
+
+static inline int hv_churn_promotes(HvMachine *m, uint64_t va, uint64_t pa, uint32_t flags) {
+    if (!m->churn) return 0;
+    uint64_t h = hv_churn_hash(va, pa, flags);
+    uint32_t idx = (uint32_t)h & (HV_CHURN_SIZE - 1u);
+    uint32_t tag = (uint32_t)(h >> 48);
+    if (!tag) tag = 1u;
+    uint32_t word = __atomic_load_n(&m->churn[idx], __ATOMIC_RELAXED);
+    if (!word || (word >> 16) != tag) return 0;
+    uint32_t cause = (word >> 14) & 3u;
+    if (cause != HV_CHURN_RING) return 0;
+    uint32_t age = (m->ring.ring_seq - word) & 0x3ffu;
+    return age <= HV_RING_AGE_TURNS * m->ring.nparts;
+}
+
+static inline int hv_block_is_tenured(const HvBlock *b) {
+    return (b->maker & HV_BLOCK_TENURED_BIT) != 0;
+}
+
+static inline int hv_slot_is_tenured(const HvMachine *m, uint32_t slot) {
+    return slot < m->young_slot_base;
+}
+
 static inline uint16_t hv_block_maker_pack(uint32_t maker, const HvMachine *m, const HvRam *r) {
     uint32_t idx = r ? (uint32_t)(r - m->ram) : 0;
-    return (uint16_t)((maker & 0xffu) | (idx << 8));
+    return (uint16_t)((maker & 0xffu) | ((idx & 0x7fu) << 8));
 }
 
 static inline uint32_t hv_block_maker(const HvBlock *b) {
@@ -559,7 +693,7 @@ static inline uint32_t hv_block_maker(const HvBlock *b) {
 }
 
 static inline HvRam *hv_block_ram(HvMachine *m, const HvBlock *b) {
-    return &m->ram[b->maker >> 8];
+    return &m->ram[(b->maker >> 8) & 0x7fu];
 }
 
 static inline uint32_t *hv_block_code(const HvMachine *m, const HvBlock *b) {
@@ -575,16 +709,29 @@ static inline int hv_slot_is_xpage(const HvMachine *m, uint32_t slot) {
     return (int)((__atomic_load_n(&m->slot_xbit[slot >> 6], __ATOMIC_ACQUIRE) >> (slot & 63u)) & 1u);
 }
 
-static inline HvXSlot *hv_xslot_at(HvMachine *m, uint32_t xid) {
-    return &m->xslot_chunks[xid >> HV_XSLOT_CHUNK_SHIFT][xid & (HV_XSLOT_CHUNK - 1u)];
+static inline int hv_xslot_is_young(const HvMachine *m, uint32_t slot) {
+    return m->jit_gen_on && slot >= m->young_slot_base;
 }
 
-static inline HvXSlot *hv_xslot_find_locked(HvMachine *m, uint32_t slot, uint32_t *xid_out) {
-    if (!m->xslot_hash || !m->xslot_hash_cap) return NULL;
-    uint32_t h = (slot * 2654435761u) & (m->xslot_hash_cap - 1u);
-    for (uint32_t k = m->xslot_hash[h]; k;) {
+static inline HvXSlot *hv_xslot_at_pool(HvXSlot *const *chunks, uint32_t xid) {
+    return &chunks[xid >> HV_XSLOT_CHUNK_SHIFT][xid & (HV_XSLOT_CHUNK - 1u)];
+}
+
+static inline HvXSlot *hv_xslot_at(HvMachine *m, uint32_t xid) {
+    return hv_xslot_at_pool(m->xslot_chunks, xid);
+}
+
+static inline HvXSlot *hv_young_xslot_at(HvMachine *m, uint32_t xid) {
+    return hv_xslot_at_pool(m->young_xslot_chunks, xid);
+}
+
+static inline HvXSlot *hv_xslot_find_in_pool(HvXSlot *const *chunks, const uint32_t *hash, uint32_t cap,
+                                             uint32_t slot, uint32_t *xid_out) {
+    if (!hash || !cap) return NULL;
+    uint32_t h = (slot * 2654435761u) & (cap - 1u);
+    for (uint32_t k = hash[h]; k;) {
         uint32_t xid = k - 1u;
-        HvXSlot *xs = hv_xslot_at(m, xid);
+        HvXSlot *xs = hv_xslot_at_pool(chunks, xid);
         if (xs->slot == slot) {
             if (xid_out) *xid_out = xid;
             return xs;
@@ -594,6 +741,38 @@ static inline HvXSlot *hv_xslot_find_locked(HvMachine *m, uint32_t slot, uint32_
     return NULL;
 }
 
+static inline HvXSlot *hv_xslot_find_locked(HvMachine *m, uint32_t slot, uint32_t *xid_out) {
+    if (hv_xslot_is_young(m, slot))
+        return hv_xslot_find_in_pool(m->young_xslot_chunks, m->young_xslot_hash, m->young_xslot_hash_cap, slot, xid_out);
+    return hv_xslot_find_in_pool(m->xslot_chunks, m->xslot_hash, m->xslot_hash_cap, slot, xid_out);
+}
+
+static inline void hv_xslot_xlist_push(HvMachine *m, int young, uint32_t *head_p,
+                                       uint32_t *nchained_p, uint32_t xid, HvXSlot *xs) {
+    HvXSlot *const *chunks = young ? m->young_xslot_chunks : m->xslot_chunks;
+    uint32_t old = *head_p;
+    xs->xnext = old;
+    xs->xprev = 0;
+    if (old) hv_xslot_at_pool(chunks, old - 1u)->xprev = xid + 1u;
+    *head_p = xid + 1u;
+    (*nchained_p)++;
+}
+
+static inline void hv_xslot_xlist_unlink(HvMachine *m, int young, uint32_t *head_p,
+                                         uint32_t *nchained_p, HvXSlot *xs) {
+    HvXSlot *const *chunks = young ? m->young_xslot_chunks : m->xslot_chunks;
+    uint32_t next = xs->xnext;
+    uint32_t prev = xs->xprev;
+    if (prev) hv_xslot_at_pool(chunks, prev - 1u)->xnext = next;
+    else if (*head_p) *head_p = next;
+    if (next) hv_xslot_at_pool(chunks, next - 1u)->xprev = prev;
+    xs->xnext = 0;
+    xs->xprev = 0;
+    if (*nchained_p) (*nchained_p)--;
+}
+
+void hv_ring_record_in_edge(HvMachine *m, uint32_t dst_p, uint32_t src_p, uint32_t slot);
+
 int hv_xslot_set_xa(HvMachine *m, uint32_t slot, uint64_t xa);
 
 static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
@@ -601,10 +780,26 @@ static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
     return (uint32_t)((h ^ (h >> 30)) >> (64 - HV_BLOCK_HASH_BITS)) & (HV_BLOCK_HASH - 1);
 }
 
+static inline uint32_t hv_young_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
+    uint64_t h = (va >> 2) * 0xbf58476d1ce4e5b9ull ^ (pa >> 2) * 0x9e3779b97f4a7c15ull ^ (uint64_t)flags * 0x94d049bb133111ebull;
+    return (uint32_t)((h ^ (h >> 30)) >> (64 - HV_YOUNG_BLOCK_HASH_BITS)) & (HV_YOUNG_BLOCK_HASH - 1);
+}
+
+static inline int hv_tenured_is_full(const HvMachine *m) {
+    if (!m->jit_gen_on) return 0;
+    return (uint32_t)m->nblocks >= m->young_block_base ||
+           __atomic_load_n(&m->jit.used, __ATOMIC_RELAXED) + HV_JIT_CHUNK_WORDS >= m->jit.tenured_cap;
+}
+
 /* Lock-free: blocks are only added (release store) until a flush, which stops every CPU. */
 static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, uint32_t flags, uint32_t gen) {
     for (HvBlock *b = __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE); b; b = __atomic_load_n(&b->next, __ATOMIC_ACQUIRE))
         if (b->va == va && b->pa == pa && b->flags == flags && b->gen == gen) return b;
+    if (m->jit_gen_on) {
+        uint32_t yh = hv_young_block_hash(va, pa, flags);
+        for (HvBlock *b = __atomic_load_n(&m->young_hash[yh], __ATOMIC_ACQUIRE); b; b = __atomic_load_n(&b->next, __ATOMIC_ACQUIRE))
+            if (b->va == va && b->pa == pa && b->flags == flags && b->gen == gen) return b;
+    }
     return NULL;
 }
 

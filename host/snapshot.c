@@ -938,20 +938,34 @@ static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_le
    (~600-750 MB of dirty RAM), giving iOS headroom before scanning guest RAM. */
 static void release_jit_metadata(HvMachine *m) {
     free(m->blocks); m->blocks = NULL;
+    free(m->churn); m->churn = NULL;
+    for (uint32_t p = 0; p < HV_RING_MAX_PARTS; p++) {
+        free(m->ring.parts[p].xids); m->ring.parts[p].xids = NULL;
+        m->ring.parts[p].nxids = 0; m->ring.parts[p].xids_cap = 0;
+        free(m->ring.parts[p].in_slots); m->ring.parts[p].in_slots = NULL;
+        m->ring.parts[p].n_in_slots = 0; m->ring.parts[p].in_slots_cap = 0;
+        m->ring.parts[p].in_overflow = 0; m->ring.parts[p].in_lock = 0;
+    }
     free(m->slots); m->slots = NULL;
     free(m->slot_site.entries); m->slot_site.entries = NULL;
     free(m->slot_stub.entries); m->slot_stub.entries = NULL;
     free(m->slot_cond.entries); m->slot_cond.entries = NULL;
     free(m->slot_xbit); m->slot_xbit = NULL;
     free(m->xslot_hash); m->xslot_hash = NULL;
-    for (uint32_t c = 0; c < HV_XSLOT_MAX_CHUNKS; c++) { free(m->xslot_chunks[c]); m->xslot_chunks[c] = NULL; }
+    free(m->young_xslot_hash); m->young_xslot_hash = NULL;
+    for (uint32_t c = 0; c < HV_XSLOT_MAX_CHUNKS; c++) {
+        free(m->xslot_chunks[c]); m->xslot_chunks[c] = NULL;
+        free(m->young_xslot_chunks[c]); m->young_xslot_chunks[c] = NULL;
+    }
     m->nxslots = 0; m->xslot_hash_cap = 0; m->nxchained = 0;
+    m->nyoung_xslots = 0; m->young_xslot_hash_cap = 0; m->nyoung_xchained = 0;
     if (m->cold_va) {
         for (uint32_t i = 0; i < m->cold_va_nchunks; i++)
             for (uint32_t s = 0; s < HV_COLD_VA_SLABS; s++) free(m->cold_va[i].slabs[s]);
         free(m->cold_va); m->cold_va = NULL;
     }
     madvise(m->hash, sizeof m->hash, MADV_FREE);
+    madvise(m->young_hash, sizeof m->young_hash, MADV_FREE);
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages); m->ram[i].code_pages = NULL;
         free(m->ram[i].page_gen); m->ram[i].page_gen = NULL;
@@ -961,6 +975,7 @@ static void release_jit_metadata(HvMachine *m) {
         free(m->ram[i].ijc_va); m->ram[i].ijc_va = NULL;
         free(m->ram[i].ijc_va2); m->ram[i].ijc_va2 = NULL;
         free(m->ram[i].xhead); m->ram[i].xhead = NULL;
+        free(m->ram[i].young_xhead); m->ram[i].young_xhead = NULL;
     }
     for (int i = 0; i < HV_MAX_CPUS; i++) {
         free(m->percpu[i].ijc); m->percpu[i].ijc = NULL;

@@ -150,11 +150,25 @@ void hv_jit_finish_sites(HvJitRegion *region, uint32_t *const *sites, size_t n) 
 uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words) {
     words = (words + 1) & ~(size_t)1;
     size_t at = __atomic_fetch_add(&region->used, words, __ATOMIC_RELAXED);
-    size_t cap = region->limit && region->limit < region->capacity ? region->limit : region->capacity;
+    size_t cap = region->tenured_cap ? region->tenured_cap
+                                     : (region->limit && region->limit < region->capacity ? region->limit : region->capacity);
     if (at + words > cap) return NULL; /* full: the flush resets used */
     return region->base + at;
 }
 
+uint32_t *hv_jit_reserve_gen(HvJitRegion *region, size_t words, int tenured) {
+    if (!region->tenured_cap || tenured) return hv_jit_reserve(region, words);
+    words = (words + 1) & ~(size_t)1;
+    size_t at = __atomic_fetch_add(&region->nursery_used, words, __ATOMIC_RELAXED);
+    if (at + words > region->nursery_cap) return NULL;
+    return region->base + region->nursery_base + at;
+}
+
+void hv_jit_reset_nursery(HvJitRegion *region) {
+    region->nursery_used = 0;
+}
+
 void hv_jit_reset(HvJitRegion *region) {
     region->used = 0;
+    region->nursery_used = 0;
 }

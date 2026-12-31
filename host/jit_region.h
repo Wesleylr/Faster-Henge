@@ -20,6 +20,10 @@ typedef struct HvJitRegion {
     size_t capacity;    /* in instructions */
     size_t used;        /* in instructions */
     size_t limit;       /* in instructions; 0: all of it (HV_JIT_CAP: a smaller cache in the same region, to compare) */
+    size_t tenured_cap; /* in instructions; 0: single-generation mode; >0: [0, tenured_cap) tenured, [nursery_base, +nursery_cap) nursery */
+    size_t nursery_base;
+    size_t nursery_cap;
+    size_t nursery_used;
     int owned;          /* mapped here (closed here) rather than handed in */
 } HvJitRegion;
 
@@ -42,6 +46,8 @@ void hv_jit_finish_sites(HvJitRegion *region, uint32_t *const *sites, size_t n);
 
 /* Space for `words` instructions, or NULL when the region is full. */
 uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words);
+uint32_t *hv_jit_reserve_gen(HvJitRegion *region, size_t words, int tenured);
+void hv_jit_reset_nursery(HvJitRegion *region);
 void hv_jit_reset(HvJitRegion *region);
 
 #endif

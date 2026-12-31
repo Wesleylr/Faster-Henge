@@ -140,6 +140,7 @@ typedef struct {
     int has_store;      /* the block has a guest store: its unchecked forward exits must check exit_req (SMC) */
     uint32_t slot_base;
     uint8_t has_slot_base, slot_base_used;
+    uint8_t tenured;
 } Emit;
 
 static __thread Emit E; /* each CPU translates on its own thread, outside the translation lock */
@@ -462,33 +463,75 @@ static int use_group_copy(void) {
     return v;
 }
 
+static __thread uint8_t tl_ring_part;
+static __thread uint64_t tl_ring_part_gen;
+static __thread int tl_ring_tenured;
+
+void hv_translate_set_part(uint8_t part, uint64_t part_gen, int tenured) {
+    tl_ring_part = part;
+    tl_ring_part_gen = part_gen;
+    tl_ring_tenured = tenured;
+}
+
 static __thread struct {
     HvMachine *m;
     uint64_t instance_id, gen;
-    uint32_t base, next, end;
-} tl_slot;
+    uint32_t part, base, next, end;
+} tl_slots[2]; /* 0: nursery (young), 1: tenured (or single-gen) */
 
-static uint32_t slot_take(HvMachine *m) {
-    uint64_t gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
-    if (tl_slot.m != m || tl_slot.instance_id != m->instance_id || tl_slot.gen != gen || tl_slot.next >= tl_slot.end) {
-        uint32_t start = __atomic_load_n(&m->nslots, __ATOMIC_RELAXED);
-        while (start < m->max_slots) {
-            uint32_t take = m->max_slots - start;
-            if (take > SLOT_BATCH) take = SLOT_BATCH;
-            if (__atomic_compare_exchange_n(&m->nslots, &start, start + take, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-                hv_jit_meta_reuse_slots(m, start + take);
-                tl_slot.m = m;
-                tl_slot.instance_id = m->instance_id;
-                tl_slot.gen = gen;
-                tl_slot.base = start;
-                tl_slot.next = start;
-                tl_slot.end = start + take;
-                break;
+static uint32_t slot_take(HvMachine *m, int tenured) {
+    int gi = (m->jit_ring_on || m->jit_gen_on) ? (tenured ? 1 : 0) : 1;
+    uint32_t part = m->jit_ring_on ? tl_ring_part : 0u;
+    uint64_t gen = m->jit_ring_on ? tl_ring_part_gen
+                 : gi ? __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)
+                      : __atomic_load_n(&m->nursery_gen, __ATOMIC_SEQ_CST);
+    __typeof__(tl_slots[0]) *tl = &tl_slots[gi];
+    if (tl->m != m || tl->instance_id != m->instance_id || tl->part != part || tl->gen != gen || tl->next >= tl->end) {
+        if (m->jit_ring_on) {
+            if (part >= m->ring.nparts) return ~0u;
+            HvRingPart *rp = &m->ring.parts[part];
+            uint32_t sbase = part * m->ring.slot_stride;
+            uint32_t limit = m->ring.slot_stride;
+            uint32_t start = __atomic_load_n(&rp->nslots, __ATOMIC_RELAXED);
+            while (start < limit) {
+                uint32_t take = limit - start;
+                if (take > 1024u) take = 1024u; /* small ring batch prevents 4 CPUs from draining a 16 MiB part in 6 batches */
+                if (__atomic_compare_exchange_n(&rp->nslots, &start, start + take, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                    hv_jit_meta_reuse_slots_ring(m, part, start + take);
+                    tl->m = m;
+                    tl->instance_id = m->instance_id;
+                    tl->part = part;
+                    tl->gen = gen;
+                    tl->base = sbase + start;
+                    tl->next = sbase + start;
+                    tl->end = sbase + start + take;
+                    break;
+                }
             }
+            if (start >= limit) return ~0u;
+        } else {
+            uint32_t *counter = gi ? &m->nslots : &m->young_nslots;
+            uint32_t limit = gi ? m->young_slot_base : m->max_slots;
+            uint32_t start = __atomic_load_n(counter, __ATOMIC_RELAXED);
+            while (start < limit) {
+                uint32_t take = limit - start;
+                if (take > SLOT_BATCH) take = SLOT_BATCH;
+                if (__atomic_compare_exchange_n(counter, &start, start + take, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                    hv_jit_meta_reuse_slots_gen(m, start + take, gi);
+                    tl->m = m;
+                    tl->instance_id = m->instance_id;
+                    tl->part = 0;
+                    tl->gen = gen;
+                    tl->base = start;
+                    tl->next = start;
+                    tl->end = start + take;
+                    break;
+                }
+            }
+            if (start >= limit) return ~0u;
         }
-        if (start >= m->max_slots) return ~0u;
     }
-    return tl_slot.next++;
+    return tl->next++;
 }
 
 static void put_branch_exit(Emit *e, uint64_t target, int plain) {
@@ -502,7 +545,7 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     int same_page = (target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page;
     uint64_t xa = same_page ? 0 : cross_addend(e, target);
     if (same_page || xa) {
-        slot_index = slot_take(e->m); /* thread-local batch: contiguous for 2-word stubs, no per-branch atomic */
+        slot_index = slot_take(e->m, e->tenured); /* thread-local batch: contiguous for 2-word stubs, no per-branch atomic */
     }
     if (slot_index == ~0u) {
         /* Another page may be remapped under us, so look it up by VA instead of chaining. */
@@ -565,7 +608,8 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     if (check) link_here(e, to_exit, p0);
     if (!e->has_slot_base) {
         e->has_slot_base = 1;
-        e->slot_base = tl_slot.base;
+        int gi = (e->m->jit_ring_on || e->m->jit_gen_on) ? (e->tenured ? 1 : 0) : 1;
+        e->slot_base = tl_slots[gi].base;
     }
     int rel_ok = ((uint32_t)(slot_index - e->slot_base) < 65536u && slot_index < (1u << 31));
     if (rel_ok) {
@@ -3793,6 +3837,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->has_slot_base = 0;
     e->slot_base_used = 0;
     e->slot_base = 0;
+    e->tenured = m->jit_ring_on ? tl_ring_tenured : ((!m->jit_gen_on || hv_block_is_tenured(b)) ? 1 : 0);
     uint32_t smc_lo = 0, smc_hi = 0; /* bytes read before/after b->va that this translation depends on */
 
     /* No prologue: hv_enter, chained exits and the indirect-branch cache all
@@ -3932,11 +3977,13 @@ uint64_t hv_translate_smc_chunks(void) { return E.smc_chunks; }
 /* A B, B.cond, CBZ or CBNZ now going off words away, if it reaches. 1 if it does. */
 int hv_branch_retarget(uint32_t *w, int64_t off) {
     uint32_t op = *w;
-    if ((op & 0x7c000000) == B_OP) {
+    if ((op & 0x7c000000u) == B_OP) {
         if (off < -(1 << 25) || off >= (1 << 25)) return 0;
-        *w = (op & 0xfc000000) | (off & 0x3ffffff);
+        *w = (op & 0xfc000000u) | (uint32_t)(off & 0x3ffffff);
         return 1;
     }
+    if ((op & 0xff000010u) != 0x54000000u && (op & 0x7e000000u) != 0x34000000u)
+        return 0; /* never touch a non-branch instruction */
     if (off < -(1 << 18) || off >= (1 << 18)) return 0;
     *w = (op & ~(0x7ffffu << 5)) | (uint32_t)(off & 0x7ffff) << 5;
     return 1;
@@ -3946,12 +3993,13 @@ int hv_branch_retarget(uint32_t *w, int64_t off) {
 static __thread struct {
     HvMachine *m;
     uint64_t instance_id, gen;
+    uint32_t part;
     uint32_t *tramp, *hot, *cold;
     uint32_t *tramp_xrel, *tramp_crel;
     uint32_t slot_base;
     uint8_t slot_base_set;
     uint32_t va_idx;
-} chunk;
+} chunks[2]; /* 0: nursery (young), 1: tenured (or single-gen) */
 
 static void write_rel_tramp(HvMachine *m, uint32_t *dst, uint32_t slot_base) {
     /* Entry +0 (TRAMP_XJUMP_REL): set bit 31 (no carry since slot_base + delta < HV_MAX_SLOTS < 2^31).
@@ -3968,19 +4016,27 @@ static void write_rel_tramp(HvMachine *m, uint32_t *dst, uint32_t slot_base) {
     hv_jit_finish(&m->jit, dst, 6);
 }
 
-static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, int need_base, uint32_t slot_base, uint32_t **hot_at, uint32_t **cold_at, uint32_t **tramp_at, uint32_t *va_idx_out) {
-    uint64_t gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
-    size_t extra_tramp = (need_base && chunk.m == m && chunk.instance_id == m->instance_id && chunk.gen == gen &&
-                          chunk.hot && chunk.slot_base_set && chunk.slot_base != slot_base) ? 6u : 0u;
-    if (chunk.m != m || chunk.instance_id != m->instance_id || chunk.gen != gen || !chunk.hot ||
-        (size_t)(chunk.cold - chunk.hot) < (size_t)hot + cold + extra_tramp) {
+static int chunk_take(HvMachine *m, int tenured, uint32_t hot, uint32_t cold, int need_base, uint32_t slot_base, uint32_t **hot_at, uint32_t **cold_at, uint32_t **tramp_at, uint32_t *va_idx_out) {
+    int gi = (m->jit_ring_on || m->jit_gen_on) ? (tenured ? 1 : 0) : 1;
+    uint32_t part = m->jit_ring_on ? tl_ring_part : 0u;
+    uint64_t gen = m->jit_ring_on ? tl_ring_part_gen
+                 : gi ? __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)
+                      : __atomic_load_n(&m->nursery_gen, __ATOMIC_SEQ_CST);
+    __typeof__(chunks[0]) *ch = &chunks[gi];
+    size_t extra_tramp = (need_base && ch->m == m && ch->instance_id == m->instance_id && ch->part == part && ch->gen == gen &&
+                          ch->hot && ch->slot_base_set && ch->slot_base != slot_base) ? 6u : 0u;
+    if (ch->m != m || ch->instance_id != m->instance_id || ch->part != part || ch->gen != gen || !ch->hot ||
+        (size_t)(ch->cold - ch->hot) < (size_t)hot + cold + extra_tramp) {
         size_t need = (size_t)hot + cold + TRAMP_WORDS;
+        size_t gen_cap = m->jit_ring_on ? m->ring.part_words
+                       : gi ? (m->jit.tenured_cap ? m->jit.tenured_cap : m->jit.capacity) : m->jit.nursery_cap;
         size_t want = JIT_CHUNK_WORDS;
-        if (want > m->jit.capacity) want = m->jit.capacity;
+        if (want > gen_cap) want = gen_cap;
         if (want < need) want = need;
-        uint32_t *p = hv_jit_reserve(&m->jit, want);
+        uint32_t *p = m->jit_ring_on ? hv_ring_reserve_part_chunk(m, (uint8_t)part, gen, want)
+                                     : hv_jit_reserve_gen(&m->jit, want, gi);
         if (!p) {
-            chunk.hot = NULL;
+            ch->hot = NULL;
             return -1;
         }
         static const uint32_t tramp[TRAMP_WORDS] = {
@@ -4016,31 +4072,31 @@ static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, int need_base, 
             if (__atomic_compare_exchange_n(&m->demote_relay_base[slab], &expect, hot0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
                 hot0 += HV_RELAY_WORDS;
         }
-        chunk.m = m, chunk.instance_id = m->instance_id, chunk.gen = gen;
-        chunk.tramp = p, chunk.hot = hot0, chunk.cold = end;
-        chunk.tramp_xrel = p + 16, chunk.tramp_crel = p + 17;
-        chunk.slot_base = 0, chunk.slot_base_set = 0;
-        chunk.va_idx = va_idx;
+        ch->m = m, ch->instance_id = m->instance_id, ch->part = part, ch->gen = gen;
+        ch->tramp = p, ch->hot = hot0, ch->cold = end;
+        ch->tramp_xrel = p + 16, ch->tramp_crel = p + 17;
+        ch->slot_base = 0, ch->slot_base_set = 0;
+        ch->va_idx = va_idx;
     }
     if (need_base) {
-        if (!chunk.slot_base_set) {
-            write_rel_tramp(m, chunk.tramp + 16, slot_base);
-            chunk.slot_base = slot_base;
-            chunk.slot_base_set = 1;
-        } else if (chunk.slot_base != slot_base) {
-            chunk.cold -= 6;
-            write_rel_tramp(m, chunk.cold, slot_base);
-            chunk.tramp_xrel = chunk.cold;
-            chunk.tramp_crel = chunk.cold + 1;
-            chunk.slot_base = slot_base;
+        if (!ch->slot_base_set) {
+            write_rel_tramp(m, ch->tramp + 16, slot_base);
+            ch->slot_base = slot_base;
+            ch->slot_base_set = 1;
+        } else if (ch->slot_base != slot_base) {
+            ch->cold -= 6;
+            write_rel_tramp(m, ch->cold, slot_base);
+            ch->tramp_xrel = ch->cold;
+            ch->tramp_crel = ch->cold + 1;
+            ch->slot_base = slot_base;
         }
     }
-    *hot_at = chunk.hot;
-    chunk.hot += hot;
-    chunk.cold -= cold;
-    *cold_at = chunk.cold;
-    *tramp_at = chunk.tramp;
-    *va_idx_out = chunk.va_idx;
+    *hot_at = ch->hot;
+    ch->hot += hot;
+    ch->cold -= cold;
+    *cold_at = ch->cold;
+    *tramp_at = ch->tramp;
+    *va_idx_out = ch->va_idx;
     return 0;
 }
 
@@ -4048,7 +4104,8 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     Emit *e = &E;
     uint32_t pad = hv_knob[HV_K_TEST1] & ~1u; /* HV_K1: words of nothing after each block's hot part, to see what density is worth */
     uint32_t *dst, *cold, *tramp, va_idx;
-    if (chunk_take(m, e->nhot + pad, e->ncold, e->slot_base_used, e->slot_base, &dst, &cold, &tramp, &va_idx) != 0) return -1;
+    int tenured = m->jit_ring_on ? tl_ring_tenured : ((!m->jit_gen_on || hv_block_is_tenured(b)) ? 1 : 0);
+    if (chunk_take(m, tenured, e->nhot + pad, e->ncold, e->slot_base_used, e->slot_base, &dst, &cold, &tramp, &va_idx) != 0) return -1;
     for (uint32_t k = 0; k < e->nrel; k++) {
         uint32_t at = e->rel[k].at, target = e->rel[k].target;
         if (e->rel[k].from_cold) patch_branch(&e->cold[at], (dst + target) - (cold + at));
@@ -4059,8 +4116,8 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         uint32_t at = e->trel[k].at;
         int is_cold = e->trel[k].cold;
         uint8_t kind = e->trel[k].kind;
-        uint32_t *tptr = kind == TRAMP_XJUMP_REL ? chunk.tramp_xrel :
-                         kind == TRAMP_CHAIN_REL ? chunk.tramp_crel :
+        uint32_t *tptr = kind == TRAMP_XJUMP_REL ? chunks[tenured].tramp_xrel :
+                         kind == TRAMP_CHAIN_REL ? chunks[tenured].tramp_crel :
                          tramp + tramp_off[kind];
         patch_branch(&(is_cold ? e->cold : e->hot)[at], tptr - ((is_cold ? cold : dst) + at));
     }
@@ -4102,8 +4159,18 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
             uint64_t pa = (b->pa & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | (t & ((1ull << HV_TLB_PAGE_BITS) - 1));
             HvBlock *tb = hv_block_find(m, hv_block_hash(t, pa, b->flags), t, pa, b->flags, b->gen);
             /* Safe across CPUs: tb was published with release after its ic ivau + dsb ish, and our
-               block will execute hv_jit_finish2 (dsb ish + isb) before running or being published. */
-            if (tb) code = hv_block_code(m, tb);
+               block will execute hv_jit_finish2 (dsb ish + isb) before running or being published.
+               One-way chaining in 2-gen mode; in ring mode record cross-part incoming ref bit. */
+            if (tb) {
+                if (m->jit_ring_on) {
+                    code = hv_block_code(m, tb);
+                    uint32_t dst_p = hv_ring_part_of_code(m, code);
+                    if (dst_p < m->ring.nparts && tl_ring_part < m->ring.nparts && dst_p != tl_ring_part)
+                        hv_ring_record_in_edge(m, dst_p, tl_ring_part, slot);
+                } else if (!m->jit_gen_on || !tenured || hv_block_is_tenured(tb)) {
+                    code = hv_block_code(m, tb);
+                }
+            }
         }
         if (!code) continue;
         m->slots[slot] = (uint64_t)(uintptr_t)code;

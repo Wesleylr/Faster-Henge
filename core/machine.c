@@ -305,8 +305,110 @@ static int init_rest(HvMachine *m) {
     size_t bytes = m->jit.capacity * sizeof(uint32_t);
     m->max_blocks = (uint32_t)(bytes / 160 < 4096 ? 4096 : bytes / 160);
     m->max_slots = m->max_blocks * 2;
-    m->blocks_reuse_hi = m->max_blocks;
-    m->slots_reuse_hi = m->max_slots;
+    /* Two-generation JIT (nursery + tenured), inspired by stambha's young/tenured ring:
+       new blocks enter nursery; live blocks evicted on a minor flush are recorded in a 1 MB
+       Bloom filter so blocks needed again promote straight into tenured (zero hot-path counters).
+       Tenured slots never chain directly into young blocks, avoiding reverse-edge tables. */
+    /* Multi-part ring JIT (inspired by stambha's ring.rs + code_slots.rs + churn.rs):
+       splits the JIT region into N equal parts (16 MiB each at 384 MiB -> 24 parts).
+       When full, evicts ONE part: IC IVAU hole parts (>=75% dead) -> aged tenured ->
+       young FIFO -> least-entered tenured, with a 4 MiB ghost table to tell ring
+       evictions apart from SMC invalidations. Falls back to legacy 2-gen (HV_JIT_RING=0)
+       or single-gen (HV_JIT_GEN=0). */
+    const char *gen_env = getenv("HV_JIT_GEN");
+    int want_gen = gen_env ? atoi(gen_env) != 0 : 1;
+    const char *ring_env = getenv("HV_JIT_RING");
+    int want_ring = ring_env ? atoi(ring_env) != 0 : want_gen;
+    size_t eff_words = m->jit.limit && m->jit.limit < m->jit.capacity ? m->jit.limit : m->jit.capacity;
+    size_t total_chunks = eff_words / HV_JIT_CHUNK_WORDS;
+    m->jit_ring_on = 0;
+    memset(&m->ring, 0, sizeof m->ring);
+    m->ring.open_part[0] = 0xff;
+    m->ring.open_part[1] = 0xff;
+    m->churn = NULL;
+    m->xslot_free_head = 0;
+    if (want_ring && total_chunks >= 12) {
+        const char *pmb_env = getenv("HV_RING_PART_MB");
+        size_t part_chunks = pmb_env && atoi(pmb_env) > 0 ? (size_t)atoi(pmb_env)
+                           : total_chunks >= 128 ? 16 : total_chunks >= 32 ? 4 : 2;
+        if (part_chunks < 2) part_chunks = 2;
+        if (part_chunks > 64) part_chunks = 64;
+        size_t nparts = total_chunks / part_chunks;
+        while (nparts > HV_RING_MAX_PARTS) {
+            part_chunks *= 2;
+            nparts = total_chunks / part_chunks;
+        }
+        if (nparts >= 4) {
+            uint32_t blk_stride = (uint32_t)(m->max_blocks / nparts) & ~31u;
+            if (blk_stride >= 128) {
+                m->churn = calloc(HV_CHURN_SIZE, sizeof *m->churn);
+                if (!m->churn) return -1;
+                const char *nmb_env = getenv("HV_JIT_NURSERY_MB");
+                size_t yp = nmb_env && atoi(nmb_env) > 0
+                                ? ((size_t)atoi(nmb_env) + part_chunks - 1) / part_chunks
+                                : (nparts / 4);
+                if (yp < 1) yp = 1;
+                if (yp > nparts / 2) yp = nparts / 2;
+                m->jit_ring_on = 1;
+                m->jit_gen_on = 0;
+                m->ring.nparts = (uint32_t)nparts;
+                m->ring.part_chunks = (uint32_t)part_chunks;
+                m->ring.part_words = (uint32_t)(part_chunks * HV_JIT_CHUNK_WORDS);
+                m->ring.blk_stride = blk_stride;
+                m->ring.slot_stride = blk_stride * 2u;
+                m->ring.young_parts = (uint32_t)yp;
+                for (uint32_t p = 0; p < m->ring.nparts; p++) {
+                    m->ring.parts[p].reuse_blk_hi = blk_stride;
+                    m->ring.parts[p].reuse_slot_hi = blk_stride * 2u;
+                    m->ring.parts[p].part_gen = 1;
+                }
+                m->max_blocks = m->ring.blk_stride * m->ring.nparts;
+                m->max_slots = m->ring.slot_stride * m->ring.nparts;
+                m->young_block_base = m->max_blocks;
+                m->young_slot_base = m->max_slots;
+                m->young_nslots = m->max_slots;
+                if (ring_env || total_chunks >= 64)
+                    fprintf(stderr, "hengevm: jit-ring: on (%u parts x %u MiB = %u MiB, young target %u/%u MiB, %u blk/part, 4 MiB churn)\n",
+                            m->ring.nparts, m->ring.part_chunks, m->ring.nparts * m->ring.part_chunks,
+                            m->ring.young_parts * m->ring.part_chunks, m->ring.nparts * m->ring.part_chunks,
+                            m->ring.blk_stride);
+            }
+        }
+    }
+    if (!m->jit_ring_on && want_gen && total_chunks >= 4) {
+        const char *nmb_env = getenv("HV_JIT_NURSERY_MB");
+        size_t nchunks = nmb_env && atoi(nmb_env) > 0 ? (size_t)atoi(nmb_env) : (total_chunks / 4);
+        if (nchunks < 2) nchunks = 2;
+        if (nchunks > total_chunks / 2) nchunks = total_chunks / 2;
+        if (nchunks >= total_chunks - 1) nchunks = total_chunks - 2;
+        size_t tchunks = total_chunks - nchunks;
+        uint32_t y_base = (uint32_t)((uint64_t)m->max_blocks * tchunks / total_chunks) & ~31u;
+        if (y_base >= 128 && y_base + 128 <= m->max_blocks) {
+            m->evicted_filter = calloc(HV_EVICTED_FILTER_BYTES, 1);
+            if (!m->evicted_filter) return -1;
+            m->jit_gen_on = 1;
+            m->jit.tenured_cap = tchunks * HV_JIT_CHUNK_WORDS;
+            m->jit.nursery_base = m->jit.tenured_cap;
+            m->jit.nursery_cap = nchunks * HV_JIT_CHUNK_WORDS;
+            m->jit.nursery_used = 0;
+            m->young_block_base = y_base;
+            m->young_slot_base = y_base * 2;
+            m->young_nslots = m->young_slot_base;
+            if (gen_env || total_chunks >= 64)
+                fprintf(stderr, "hengevm: jit-gen: on (%zu MiB tenured + %zu MiB nursery, %u/%u blocks)\n",
+                        tchunks, nchunks, y_base, m->max_blocks - y_base);
+        }
+    }
+    if (!m->jit_ring_on && !m->jit_gen_on) {
+        m->young_block_base = m->max_blocks;
+        m->young_slot_base = m->max_slots;
+        m->young_nslots = m->max_slots;
+        if (gen_env && !want_gen) fprintf(stderr, "hengevm: jit-gen: off (HV_JIT_GEN=0)\n");
+    }
+    m->blocks_reuse_hi = m->young_block_base;
+    m->young_blocks_reuse_hi = m->max_blocks;
+    m->slots_reuse_hi = m->young_slot_base;
+    m->young_slots_reuse_hi = m->max_slots;
     m->blocks = calloc(m->max_blocks, sizeof(HvBlock));
     if (!m->blocks) return -1;
     m->stop_pc = ~0ull;
@@ -672,15 +774,26 @@ void hv_machine_free(HvMachine *m) {
     hv_jit_region_close(&m->jit);
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);
+        free(m->ram[i].tenured_code_pages);
         free(m->ram[i].page_gen);
         free(m->ram[i].smc_mask);
+        free(m->ram[i].tenured_smc_mask);
         free(m->ram[i].xlating);
         free(m->ram[i].whint);
         free(m->ram[i].ijc_va);
         free(m->ram[i].ijc_va2);
         free(m->ram[i].xhead);
+        free(m->ram[i].young_xhead);
     }
     free(m->blocks);
+    free(m->evicted_filter);
+    free(m->churn);
+    for (uint32_t p = 0; p < HV_RING_MAX_PARTS; p++) {
+        free(m->ring.parts[p].xids);
+        m->ring.parts[p].xids = NULL;
+        free(m->ring.parts[p].in_slots);
+        m->ring.parts[p].in_slots = NULL;
+    }
     for (int i = 0; i < HV_MAX_CPUS; i++) {
         /* hv_run keeps a thread send right for statistics; CPU workers have ended. */
         if (m->percpu[i].thread) mach_port_deallocate(mach_task_self(), m->percpu[i].thread);
@@ -709,6 +822,8 @@ void hv_machine_free(HvMachine *m) {
     free(m->slot_xbit);
     free(m->xslot_hash);
     for (uint32_t c = 0; c < HV_XSLOT_MAX_CHUNKS; c++) free(m->xslot_chunks[c]);
+    free(m->young_xslot_hash);
+    for (uint32_t c = 0; c < HV_XSLOT_MAX_CHUNKS; c++) free(m->young_xslot_chunks[c]);
     if (m->cold_va) {
         for (uint32_t i = 0; i < m->cold_va_nchunks; i++)
             for (uint32_t s = 0; s < HV_COLD_VA_SLABS; s++) free(m->cold_va[i].slabs[s]);
@@ -737,16 +852,20 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     while ((1ull << r->pages_log2) < pages) r->pages_log2++;
     /* A power of two, so translated code bounds-checks a page index with one shift (IC IVAU). */
     r->code_pages = calloc((size_t)1 << r->pages_log2, 1);
+    r->tenured_code_pages = m->jit_gen_on ? calloc((size_t)1 << r->pages_log2, 1) : NULL;
     if (!m->main_ram || size > m->main_ram->size) m->main_ram = r;
     r->page_gen = calloc(pages, sizeof *r->page_gen);
     r->smc_mask = calloc(pages, sizeof *r->smc_mask);
+    r->tenured_smc_mask = m->jit_gen_on ? calloc(pages, sizeof *r->tenured_smc_mask) : NULL;
     r->xlating = calloc(pages, sizeof *r->xlating);
     r->npages = pages;
     r->whint = calloc(pages * HV_MAX_CPUS, sizeof *r->whint);
     r->ijc_va = calloc(pages, sizeof *r->ijc_va);
     r->ijc_va2 = calloc(pages, sizeof *r->ijc_va2);
     r->xhead = calloc(pages, sizeof *r->xhead);
+    r->young_xhead = m->jit_gen_on ? calloc(pages, sizeof *r->young_xhead) : NULL;
     r->code_hash = getenv("HV_CODE_CHECK") ? calloc(pages, sizeof *r->code_hash) : NULL;
+    if (m->jit_gen_on && (!r->tenured_code_pages || !r->tenured_smc_mask || !r->young_xhead)) return -1;
     return r->code_pages && r->page_gen && r->smc_mask && r->xlating && r->whint && r->ijc_va && r->ijc_va2 && r->xhead ? 0 : -1;
 }
 
@@ -770,66 +889,144 @@ uint32_t *hv_smc_counts;
 uint64_t *hv_smc_last;
 uint64_t hv_smc_pages, hv_smc_cpu, hv_smc_dma;
 
-static int xslot_hash_grow_locked(HvMachine *m, uint32_t new_cap) {
+static int xslot_hash_grow_pool(HvXSlot *const *chunks, uint32_t **hash_p, uint32_t *cap_p,
+                                uint32_t count, uint32_t new_cap) {
     uint32_t *nh = calloc(new_cap, sizeof *nh);
     if (!nh) return -1;
     uint32_t mask = new_cap - 1u;
-    for (uint32_t xid = 0; xid < m->nxslots; xid++) {
-        HvXSlot *xs = hv_xslot_at(m, xid);
+    for (uint32_t xid = 0; xid < count; xid++) {
+        HvXSlot *xs = hv_xslot_at_pool(chunks, xid);
+        if (xs->slot == ~0u) continue;
         uint32_t h = (xs->slot * 2654435761u) & mask;
         xs->hnext = nh[h];
         nh[h] = xid + 1u;
     }
-    free(m->xslot_hash);
-    m->xslot_hash = nh;
-    m->xslot_hash_cap = new_cap;
+    free(*hash_p);
+    *hash_p = nh;
+    *cap_p = new_cap;
     return 0;
+}
+
+void hv_ring_record_in_edge(HvMachine *m, uint32_t dst_p, uint32_t src_p, uint32_t slot) {
+    if (!m->jit_ring_on || dst_p >= m->ring.nparts || src_p >= m->ring.nparts || src_p == dst_p) return;
+    uint64_t dst_lo = (uint64_t)(uintptr_t)(m->jit.base + (size_t)dst_p * m->ring.part_words);
+    uint64_t dst_hi = dst_lo + (uint64_t)m->ring.part_words * sizeof(uint32_t);
+    uint64_t prev = __atomic_load_n(&m->slots[slot], __ATOMIC_ACQUIRE);
+    if (prev >= dst_lo && prev < dst_hi) return;
+    HvRingPart *rp = &m->ring.parts[dst_p];
+    __atomic_fetch_or(&rp->in_refs, 1ull << src_p, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&rp->in_overflow, __ATOMIC_ACQUIRE)) return;
+    uint32_t expected = 0;
+    while (!__atomic_compare_exchange_n(&rp->in_lock, &expected, 1u, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        expected = 0;
+#if defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
+    }
+    if (!rp->in_overflow) {
+        if (rp->n_in_slots == rp->in_slots_cap) {
+            if (rp->in_slots_cap >= HV_RING_IN_SLOTS_MAX) {
+                __atomic_store_n(&rp->in_overflow, 1, __ATOMIC_RELEASE);
+            } else {
+                uint32_t nc = rp->in_slots_cap ? rp->in_slots_cap * 2u : 256u;
+                if (nc > HV_RING_IN_SLOTS_MAX) nc = HV_RING_IN_SLOTS_MAX;
+                uint32_t *ns = realloc(rp->in_slots, (size_t)nc * sizeof *ns);
+                if (!ns) {
+                    __atomic_store_n(&rp->in_overflow, 1, __ATOMIC_RELEASE);
+                } else {
+                    rp->in_slots = ns;
+                    rp->in_slots_cap = nc;
+                }
+            }
+        }
+        if (!rp->in_overflow) rp->in_slots[rp->n_in_slots++] = slot;
+    }
+    __atomic_store_n(&rp->in_lock, 0u, __ATOMIC_RELEASE);
 }
 
 int hv_xslot_set_xa(HvMachine *m, uint32_t slot, uint64_t xa) {
     if (!xa) return 0;
     if (slot >= m->max_slots) return -1;
+    int young = hv_xslot_is_young(m, slot);
+    HvXSlot **chunks = young ? m->young_xslot_chunks : m->xslot_chunks;
+    uint32_t **hash_p = young ? &m->young_xslot_hash : &m->xslot_hash;
+    uint32_t *cap_p = young ? &m->young_xslot_hash_cap : &m->xslot_hash_cap;
+    uint32_t *count_p = young ? &m->nyoung_xslots : &m->nxslots;
+    uint32_t init_cap = young ? (1u << 16) : (1u << 18);
+    uint32_t max_cap = young ? (1u << 21) : (1u << 22);
     pthread_mutex_lock(&m->tr_mu);
-    HvXSlot *xs = hv_xslot_find_locked(m, slot, NULL);
+    HvXSlot *xs = hv_xslot_find_in_pool(chunks, *hash_p, *cap_p, slot, NULL);
     if (xs) {
         xs->xa = xa;
         xs->xpa = 0;
         pthread_mutex_unlock(&m->tr_mu);
         return 0;
     }
-    if (!m->xslot_hash) {
-        if (xslot_hash_grow_locked(m, 1u << 18) != 0) {
+    if (!*hash_p) {
+        if (xslot_hash_grow_pool(chunks, hash_p, cap_p, *count_p, init_cap) != 0) {
             pthread_mutex_unlock(&m->tr_mu);
             return -1;
         }
-    } else if (m->nxslots >= m->xslot_hash_cap && m->xslot_hash_cap < (1u << 22)) {
-        if (xslot_hash_grow_locked(m, m->xslot_hash_cap * 2u) != 0) {
-            pthread_mutex_unlock(&m->tr_mu);
-            return -1;
-        }
-    }
-    uint32_t xid = m->nxslots;
-    uint32_t ci = xid >> HV_XSLOT_CHUNK_SHIFT;
-    if (ci >= HV_XSLOT_MAX_CHUNKS) {
-        pthread_mutex_unlock(&m->tr_mu);
-        return -1;
-    }
-    if (!m->xslot_chunks[ci]) {
-        m->xslot_chunks[ci] = calloc(HV_XSLOT_CHUNK, sizeof(HvXSlot));
-        if (!m->xslot_chunks[ci]) {
+    } else if (*count_p >= *cap_p && *cap_p < max_cap) {
+        if (xslot_hash_grow_pool(chunks, hash_p, cap_p, *count_p, *cap_p * 2u) != 0) {
             pthread_mutex_unlock(&m->tr_mu);
             return -1;
         }
     }
-    xs = hv_xslot_at(m, xid);
-    uint32_t h = (slot * 2654435761u) & (m->xslot_hash_cap - 1u);
+    uint32_t xid;
+    int reused = 0;
+    if (!young && m->jit_ring_on && m->xslot_free_head) {
+        xid = m->xslot_free_head - 1u;
+        HvXSlot *fx = hv_xslot_at_pool(chunks, xid);
+        m->xslot_free_head = fx->hnext;
+        reused = 1;
+    } else {
+        xid = *count_p;
+        uint32_t ci = xid >> HV_XSLOT_CHUNK_SHIFT;
+        if (ci >= HV_XSLOT_MAX_CHUNKS) {
+            pthread_mutex_unlock(&m->tr_mu);
+            return -1;
+        }
+        if (!chunks[ci]) {
+            chunks[ci] = calloc(HV_XSLOT_CHUNK, sizeof(HvXSlot));
+            if (!chunks[ci]) {
+                pthread_mutex_unlock(&m->tr_mu);
+                return -1;
+            }
+        }
+    }
+    if (!young && m->jit_ring_on) {
+        uint32_t p = hv_ring_part_of_slot(m, slot);
+        if (p < m->ring.nparts) {
+            HvRingPart *rp = &m->ring.parts[p];
+            if (rp->nxids == rp->xids_cap) {
+                uint32_t nc = rp->xids_cap ? rp->xids_cap * 2u : 256u;
+                uint32_t *nx = realloc(rp->xids, (size_t)nc * sizeof *nx);
+                if (!nx) {
+                    if (reused) {
+                        HvXSlot *fx = hv_xslot_at_pool(chunks, xid);
+                        fx->hnext = m->xslot_free_head;
+                        m->xslot_free_head = xid + 1u;
+                    }
+                    pthread_mutex_unlock(&m->tr_mu);
+                    return -1;
+                }
+                rp->xids = nx;
+                rp->xids_cap = nc;
+            }
+            rp->xids[rp->nxids++] = xid;
+        }
+    }
+    xs = hv_xslot_at_pool(chunks, xid);
+    uint32_t h = (slot * 2654435761u) & (*cap_p - 1u);
     xs->xa = xa;
     xs->xpa = 0;
     xs->slot = slot;
     xs->xnext = 0;
-    xs->hnext = m->xslot_hash[h];
-    m->xslot_hash[h] = xid + 1u;
-    m->nxslots = xid + 1u;
+    xs->xprev = 0;
+    xs->hnext = (*hash_p)[h];
+    (*hash_p)[h] = xid + 1u;
+    if (!reused) *count_p = xid + 1u;
     __atomic_fetch_or(&m->slot_xbit[slot >> 6], 1ull << (slot & 63u), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&m->tr_mu);
     return 0;
@@ -844,9 +1041,11 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
        retranslated the next time it is looked up. The block running now may
        finish with the old code, as it would with a real instruction pipeline. */
     r->code_pages[pg] = 0;
+    if (r->tenured_code_pages) r->tenured_code_pages[pg] = 0;
     /* Before the generation: a translator that sees the new generation must set its mask bits after
        this clear, or discard its work (see lookup's post-translation generation check). */
     if (r->smc_mask) __atomic_store_n(&r->smc_mask[pg], 0, __ATOMIC_SEQ_CST);
+    if (r->tenured_smc_mask) __atomic_store_n(&r->tenured_smc_mask[pg], 0, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&r->page_gen[pg], 1, __ATOMIC_SEQ_CST);
     m->stats.flush_smc++;
     if (hv_smc_counts && pg < hv_smc_pages) {
@@ -862,27 +1061,34 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
     pthread_mutex_lock(&m->tr_mu);
     uint32_t *flush_sites[64];
     size_t nflush = 0;
-    for (uint32_t k = r->xhead[pg]; k;) {
-        HvXSlot *xs = hv_xslot_at(m, k - 1u);
-        uint32_t idx = xs->slot;
-        k = xs->xnext;
-        xs->xnext = 0;
-        xs->xpa = 0;
-        __atomic_store_n(&m->slots[idx], 0, __ATOMIC_RELEASE);
-        uint32_t *site = hv_jit_metadata_get(m, &m->slot_site, idx);
-        if (site) {
-            uint32_t *stub = hv_jit_metadata_get(m, &m->slot_stub, idx);
-            uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff); /* back to its stub */
-            hv_jit_write(&m->jit, site, &insn, 4);
-            flush_sites[nflush++] = site;
-            if (nflush == sizeof flush_sites / sizeof flush_sites[0]) {
-                hv_jit_finish_sites(&m->jit, flush_sites, nflush);
-                nflush = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t *head_p = pass == 0 ? &r->xhead[pg] : (r->young_xhead ? &r->young_xhead[pg] : NULL);
+        if (!head_p) continue;
+        HvXSlot *const *chunks = pass == 0 ? m->xslot_chunks : m->young_xslot_chunks;
+        uint32_t *nchained_p = pass == 0 ? &m->nxchained : &m->nyoung_xchained;
+        for (uint32_t k = *head_p; k;) {
+            HvXSlot *xs = hv_xslot_at_pool(chunks, k - 1u);
+            uint32_t idx = xs->slot;
+            k = xs->xnext;
+            xs->xnext = 0;
+            xs->xprev = 0;
+            xs->xpa = 0;
+            __atomic_store_n(&m->slots[idx], 0, __ATOMIC_RELEASE);
+            uint32_t *site = hv_jit_metadata_get(m, &m->slot_site, idx);
+            if (site) {
+                uint32_t *stub = hv_jit_metadata_get(m, &m->slot_stub, idx);
+                uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff); /* back to its stub */
+                hv_jit_write(&m->jit, site, &insn, 4);
+                flush_sites[nflush++] = site;
+                if (nflush == sizeof flush_sites / sizeof flush_sites[0]) {
+                    hv_jit_finish_sites(&m->jit, flush_sites, nflush);
+                    nflush = 0;
+                }
             }
+            if (*nchained_p) (*nchained_p)--;
         }
-        m->nxchained--;
+        *head_p = 0;
     }
-    r->xhead[pg] = 0;
     pthread_mutex_unlock(&m->tr_mu);
     if (nflush) hv_jit_finish_sites(&m->jit, flush_sites, nflush);
     /* The indirect-branch cache may lead into the stale blocks: drop those entries (or, without HV_IJC_PAGES, the

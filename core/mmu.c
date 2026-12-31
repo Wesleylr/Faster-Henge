@@ -2188,6 +2188,16 @@ void *hv_chain_resolve(HvCpu *cpu, uint32_t idx, uint64_t target) {
         pcs->jc[j].va = target, pcs->jc[j].b = b;
     }
     uint32_t *bcode = hv_block_code(m, b);
+    /* One-way chaining invariant in legacy 2-gen mode: tenured slots never patch directly into young blocks.
+       In multi-part ring mode, record cross-part incoming reference so single-part eviction unchains it. */
+    if (m->jit_ring_on) {
+        uint32_t src_p = hv_ring_part_of_slot(m, idx);
+        uint32_t dst_p = hv_ring_part_of_code(m, bcode);
+        if (src_p < m->ring.nparts && dst_p < m->ring.nparts && src_p != dst_p)
+            hv_ring_record_in_edge(m, dst_p, src_p, idx);
+    } else if (m->jit_gen_on && idx < m->young_slot_base && !hv_block_is_tenured(b)) {
+        return NULL;
+    }
     __atomic_store_n(&m->slots[idx], (uint64_t)(uintptr_t)bcode, __ATOMIC_RELEASE);
     uint32_t *site = hv_jit_metadata_peek(m, &m->slot_site, idx);
     if (site) {
@@ -2210,7 +2220,8 @@ void *hv_chain_resolve(HvCpu *cpu, uint32_t idx, uint64_t target) {
         int ok = 0;
         if ((op & 0x7c000000u) == 0x14000000u) {
             if (off >= -(1 << 25) && off < (1 << 25)) op = (op & 0xfc000000u) | (uint32_t)(off & 0x3ffffff), ok = 1;
-        } else if (off >= -(1 << 18) && off < (1 << 18)) {
+        } else if (((op & 0xff000010u) == 0x54000000u || (op & 0x7e000000u) == 0x34000000u) &&
+                   off >= -(1 << 18) && off < (1 << 18)) {
             op = (op & ~(0x7ffffu << 5)) | (uint32_t)(off & 0x7ffff) << 5, ok = 1;
         }
         if (ok) {

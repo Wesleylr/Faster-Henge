@@ -40,6 +40,7 @@ int hv_translate_block(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
    translation lock). place returns -1 if the region is full. */
 int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);
 int hv_translate_place(HvMachine *m, HvBlock *b);
+void hv_translate_set_part(uint8_t part, uint64_t part_gen, int tenured);
 uint32_t hv_translate_last_words(void);
 /* HV_SMC_FINE: the 256-byte page chunks (64-bit page-relative mask) the last emitted block depends on. */
 uint64_t hv_translate_smc_chunks(void);

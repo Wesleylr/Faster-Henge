@@ -17,7 +17,7 @@ METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -frame
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_pvg_hash \
         $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm $(B)/test_pvg_compute_dispatch $(B)/test_pvg_sched $(B)/test_pvg_texpool $(B)/test_vtdec $(B)/test_pvg_video $(B)/test_hle $(B)/test_csr \
-        $(B)/test_jit_metadata $(B)/test_smc
+        $(B)/test_jit_metadata $(B)/test_smc $(B)/test_jit_gen $(B)/test_jit_ring
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -153,6 +153,10 @@ $(B)/test_hle: tests/test_hle.c core/hle.h $(ENGINE) | $(B)
 	$(CC) $(CFLAGS) tests/test_hle.c $(ENGINE) $(HLE_LIBS) -o $@
 $(B)/test_jit_metadata: tests/test_jit_metadata.c tests/bench_programs.S tests/harness.S tests/harness.h tests/jit_loop_fixture.h $(ENGINE)
 	$(CC) $(CFLAGS) -Itests tests/test_jit_metadata.c tests/bench_programs.S tests/harness.S $(ENGINE) $(HLE_LIBS) -o $@
+$(B)/test_jit_gen: tests/test_jit_gen.c tests/harness.S tests/harness.h $(ENGINE)
+	$(CC) $(CFLAGS) -Itests tests/test_jit_gen.c tests/harness.S $(ENGINE) $(HLE_LIBS) -o $@
+$(B)/test_jit_ring: tests/test_jit_ring.c tests/harness.S tests/harness.h $(ENGINE)
+	$(CC) $(CFLAGS) -Itests tests/test_jit_ring.c tests/harness.S $(ENGINE) $(HLE_LIBS) -o $@
 $(B)/test_vtdec: tests/test_vtdec.c devices/vtdec_decode.c devices/vtdec_decode.h devices/vtdec_wire.c \
                  devices/vtdec_plist.c devices/vtdec.h devices/vtdec_wire.h devices/vtdec_plist.h | $(B)
 	$(CC) $(CFLAGS) tests/test_vtdec.c devices/vtdec_decode.c devices/vtdec_wire.c devices/vtdec_plist.c \
