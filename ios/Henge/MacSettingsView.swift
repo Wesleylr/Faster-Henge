@@ -31,14 +31,15 @@ struct MacSettingsView: View {
                 DeskHeading("Memory")
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(alignment: .firstTextBaseline) {
-                        Text("\(mac.ramMB / 1024) GB").font(.system(size: 26, weight: .bold))
+                        Text(Device.formatMemoryMB(mac.ramMB)).font(.system(size: 26, weight: .bold))
                         Spacer()
                         Text(Entitlements.increasedMemory ? "Outside the app's limit once JIT is on" : "Used from free storage if needed")
                             .font(.system(size: 13)).foregroundStyle(Desk.dim).multilineTextAlignment(.trailing)
                     }
-                    Stepper("Memory", value: Binding(get: { mac.ramMB / 1024 }, set: { mac.ramMB = $0 * 1024; save() }), in: Device.memoryChoices)
+                    Stepper("Memory", value: Binding(get: { mac.ramMB }, set: { mac.ramMB = $0; save() }),
+                            in: Device.memoryMinMB...Device.memoryMaxMB, step: Device.memoryStepMB)
                         .font(.system(size: 16))
-                    if let note = Device.memoryNote(mac.ramMB / 1024) {
+                    if let note = Device.memoryNoteMB(mac.ramMB) {
                         Text(note).font(.system(size: 13)).foregroundStyle(Desk.dim)
                     }
                 }

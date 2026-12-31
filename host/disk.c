@@ -13,6 +13,7 @@
 #define DISK_IO_CHUNK (128u << 20)
 
 int hv_disk_open(HvDisk *d, const char *path, uint64_t offset, int readonly) {
+    d->rfd = -1;
     d->wfd = -1;
     d->fd = open(path, readonly ? O_RDONLY : O_RDWR);
     if (d->fd < 0) return -1;
@@ -25,6 +26,17 @@ int hv_disk_open(HvDisk *d, const char *path, uint64_t offset, int readonly) {
     d->offset = offset;
     d->size = (uint64_t)st.st_size - offset;
     d->readonly = readonly;
+    /* HV_READ_CACHE=0: reads skip the host's cache (F_NOCACHE), avoiding double-caching disk.img
+       in both the host page cache and the guest's UBC. Uses a separate O_RDONLY fd so cached
+       writes on d->fd stay unaffected unless HV_WRITE_CACHE=0 is also set. Off by default. */
+    const char *rc = getenv("HV_READ_CACHE");
+    if (rc && !atoi(rc)) {
+        d->rfd = open(path, O_RDONLY);
+        if (d->rfd >= 0 && fcntl(d->rfd, F_NOCACHE, 1) == -1) {
+            close(d->rfd);
+            d->rfd = -1;
+        }
+    }
     /* HV_WRITE_CACHE=0: writes skip the host's cache (F_NOCACHE), so a long run of them cannot pile up
        gigabytes of dirty pages; reads stay cached, and the kernel keeps the two coherent. Off by default:
        on the Mac bench big writes took 2-3x as long that way (2 GB + sync 4-6 s -> 9-17 s) and everyday
@@ -42,16 +54,18 @@ int hv_disk_open(HvDisk *d, const char *path, uint64_t offset, int readonly) {
 
 void hv_disk_close(HvDisk *d) {
     if (d->fd >= 0) close(d->fd);
+    if (d->rfd >= 0) close(d->rfd);
     if (d->wfd >= 0) close(d->wfd);
-    d->fd = d->wfd = -1;
+    d->fd = d->rfd = d->wfd = -1;
 }
 
 int hv_disk_read(HvDisk *d, uint64_t off, void *buf, uint64_t len) {
     if (off > d->size || len > d->size - off) return -1;
+    int fd = d->rfd >= 0 ? d->rfd : d->fd;
     uint8_t *p = buf;
     while (len) {
         size_t count = len > DISK_IO_CHUNK ? DISK_IO_CHUNK : (size_t)len;
-        ssize_t n = pread(d->fd, p, count, (off_t)(d->offset + off));
+        ssize_t n = pread(fd, p, count, (off_t)(d->offset + off));
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return -1;
         p += n;
@@ -65,7 +79,7 @@ int hv_disk_read(HvDisk *d, uint64_t off, void *buf, uint64_t len) {
    transfers and splitting at DISK_IO_CHUNK for the 128 MB cap. */
 static uint64_t disk_transferv(HvDisk *d, uint64_t off, struct iovec *vec, int count, int write_op) {
     if (off > d->size || (write_op && d->readonly)) return 0;
-    int fd = write_op && d->wfd >= 0 ? d->wfd : d->fd;
+    int fd = write_op ? (d->wfd >= 0 ? d->wfd : d->fd) : (d->rfd >= 0 ? d->rfd : d->fd);
     uint64_t remaining = d->size - off, done = 0;
     for (int i = 0; i < count; i++) {
         if (vec[i].iov_len > remaining) return 0;

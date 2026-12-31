@@ -596,6 +596,29 @@ int main(void) {
     check("gpio interrupt cleared", board.gic->level[32 + VMAPPLE_IRQ_GPIO], 0);
     test_guest_programs();
 
+    {   /* HV_READ_CACHE=0 uses a dedicated F_NOCACHE read fd coherent with cached writes on fd. */
+        HvDisk cd, ucd;
+        uint8_t wbuf[1024], rbuf[1024], v0[256], v1[768];
+        for (size_t i = 0; i < sizeof wbuf; i++) wbuf[i] = (uint8_t)(i * 3 + 17);
+        unsetenv("HV_READ_CACHE");
+        check("disk read cache on by default", hv_disk_open(&cd, root_path, 0, 0) == 0 && cd.rfd == -1, 1);
+        hv_disk_close(&cd);
+        setenv("HV_READ_CACHE", "0", 1);
+        check("HV_READ_CACHE=0 opens F_NOCACHE rfd", hv_disk_open(&ucd, root_path, 0, 0) == 0 && ucd.rfd >= 0, 1);
+        check("disk write with uncached rfd", hv_disk_write(&ucd, 4096, wbuf, sizeof wbuf), 0);
+        memset(rbuf, 0, sizeof rbuf);
+        check("uncached read matches cached write",
+              hv_disk_read(&ucd, 4096, rbuf, sizeof rbuf) == 0 && memcmp(rbuf, wbuf, sizeof wbuf) == 0, 1);
+        memset(v0, 0, sizeof v0);
+        memset(v1, 0, sizeof v1);
+        struct iovec iov[2] = {{v0, sizeof v0}, {v1, sizeof v1}};
+        check("uncached readv matches cached write",
+              hv_disk_readv(&ucd, 4096, iov, 2) == sizeof wbuf &&
+              memcmp(v0, wbuf, sizeof v0) == 0 && memcmp(v1, wbuf + sizeof v0, sizeof v1) == 0, 1);
+        hv_disk_close(&ucd);
+        unsetenv("HV_READ_CACHE");
+    }
+
     hv_disk_close(&root);
     hv_disk_close(&aux);
     unlink(root_path);

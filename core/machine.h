@@ -80,7 +80,8 @@ _Static_assert((HV_BLOCK_EL1 | HV_BLOCK_FPOFF | HV_BLOCK_SPX | HV_BLOCK_PAN | HV
 #define HV_MAX_RAM 8
 _Static_assert(HV_MAX_RAM <= 255, "HvBlock ram index width");
 #define HV_MAX_MMIO 48
-#define HV_BLOCK_HASH (1 << 22) /* 4M buckets (32 MB): keeps load factor ~0.6 at 2.5M blocks (512 MB JIT) */
+#define HV_BLOCK_HASH_BITS 21
+#define HV_BLOCK_HASH (1 << HV_BLOCK_HASH_BITS) /* 2M buckets (16 MB): keeps load factor ~0.7–0.9 at 384 MB JIT */
 #define HV_JC_BITS 16
 #define HV_MAX_BLOCKS (3 << 20) /* a macOS boot runs well over a million distinct blocks; a full flush retranslates them all */
 #define HV_PROF_RING (1 << 16)
@@ -597,7 +598,7 @@ int hv_xslot_set_xa(HvMachine *m, uint32_t slot, uint64_t xa);
 
 static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
     uint64_t h = (va >> 2) * 0xbf58476d1ce4e5b9ull ^ (pa >> 2) * 0x9e3779b97f4a7c15ull ^ (uint64_t)flags * 0x94d049bb133111ebull;
-    return (uint32_t)((h ^ (h >> 30)) >> (64 - 22)) & (HV_BLOCK_HASH - 1);
+    return (uint32_t)((h ^ (h >> 30)) >> (64 - HV_BLOCK_HASH_BITS)) & (HV_BLOCK_HASH - 1);
 }
 
 /* Lock-free: blocks are only added (release store) until a flush, which stops every CPU. */

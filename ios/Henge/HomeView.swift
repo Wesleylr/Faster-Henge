@@ -160,7 +160,7 @@ extension VirtualMac {
     var summary: String {
         var parts: [String] = []
         if let osName { parts.append(osName) }
-        parts.append("\(ramMB / 1024) GB")
+        parts.append(Device.formatMemoryMB(ramMB))
         return parts.joined(separator: " · ")
     }
 }

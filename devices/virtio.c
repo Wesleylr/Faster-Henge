@@ -31,7 +31,30 @@ static void add_cap(HvVirtio *v, uint8_t at, uint8_t next, uint8_t type, uint32_
     }
 }
 
+static int is_balloon(const HvVirtio *v) {
+    return (uint16_t)(v->pci.config[2] | v->pci.config[3] << 8) == 0x1045;
+}
+
+static int balloon_diag_ok(void) {
+    static int force = -1;
+    static int lines;
+    if (force < 0) force = getenv("HV_BALLOON_LOG") != NULL;
+    if (force) return 1;
+    if (lines < 96) {
+        lines++;
+        return 1;
+    }
+    if (lines == 96) {
+        lines++;
+        fprintf(stderr, "hengevm: balloon: diag quiet after 96 lines (HV_BALLOON_LOG=1 logs all)\n");
+    }
+    return 0;
+}
+
 static void reset(HvVirtio *v) {
+    if (is_balloon(v) && balloon_diag_ok())
+        fprintf(stderr, "hengevm: balloon: virtio reset (prev status %#x driver_features %#llx)\n",
+                v->status, (unsigned long long)v->driver_features);
     v->driver_features = 0;
     v->dfsel = v->gfsel = 0;
     v->status = 0;
@@ -41,8 +64,9 @@ static void reset(HvVirtio *v) {
     hv_pci_set_intx(&v->pci, 0);
 }
 
-static uint64_t common_read(HvVirtio *v, uint64_t off) {
+static uint64_t common_read(HvVirtio *v, uint64_t off, unsigned size) {
     HvVirtq *q = v->qsel < v->nq ? &v->q[v->qsel] : NULL;
+    if (off == 0x14 && size == 2) return (uint64_t)v->status | ((uint64_t)v->config_gen << 8);
     switch (off) {
     case 0x00: return v->dfsel;
     case 0x04: return v->dfsel < 2 ? (uint32_t)(v->features >> (32 * v->dfsel)) : 0;
@@ -82,11 +106,24 @@ static void common_write(HvVirtio *v, uint64_t off, uint64_t val, unsigned size)
         if (v->gfsel < 2) {
             uint64_t mask = 0xffffffffull << (32 * v->gfsel);
             v->driver_features = (v->driver_features & ~mask) | (((uint64_t)(uint32_t)val << (32 * v->gfsel)) & v->features);
+            if (is_balloon(v) && balloon_diag_ok())
+                fprintf(stderr, "hengevm: balloon: driver_features[%u] wrote %#x (offered %#llx accepted %#llx)\n",
+                        v->gfsel, (unsigned)(uint32_t)val,
+                        (unsigned long long)v->features, (unsigned long long)v->driver_features);
         }
         break;
     case 0x14:
         if ((uint8_t)val == 0) reset(v);
-        else v->status = (uint8_t)val;
+        else {
+            uint8_t prev = v->status;
+            v->status = (uint8_t)val;
+            if (is_balloon(v) && prev != v->status && balloon_diag_ok()) {
+                uint16_t cmd = 0;
+                memcpy(&cmd, v->pci.config + 0x04, 2);
+                fprintf(stderr, "hengevm: balloon: status %#x -> %#x (pci_cmd %#x intx %d slot %d df %#llx)\n",
+                        prev, v->status, cmd, v->pci.intx, v->pci.slot, (unsigned long long)v->driver_features);
+            }
+        }
         break;
     case 0x16: v->qsel = (uint16_t)val; break;
     case 0x18:
@@ -94,10 +131,18 @@ static void common_write(HvVirtio *v, uint64_t off, uint64_t val, unsigned size)
         else if (q) /* the driver would index its rings by a size we do not use: say so */
             fprintf(stderr, "virtio %04x: queue %u size %llu refused (max %d)\n", v->pci.config[2] | v->pci.config[3] << 8,
                     v->qsel, (unsigned long long)val, HV_VIRTQ_MAX_SIZE);
-        if (getenv("HV_VIRTIO_CFG_LOG"))
+        if (getenv("HV_VIRTIO_CFG_LOG") || (is_balloon(v) && balloon_diag_ok()))
             fprintf(stderr, "virtio %04x: queue %u size %llu\n", v->pci.config[2] | v->pci.config[3] << 8, v->qsel, (unsigned long long)val);
         break;
-    case 0x1c: if (q) q->enabled = val & 1; break;
+    case 0x1c:
+        if (q) {
+            q->enabled = val & 1;
+            if (is_balloon(v) && balloon_diag_ok())
+                fprintf(stderr, "hengevm: balloon: q%u enabled=%u size=%u desc=%#llx avail=%#llx used=%#llx\n",
+                        v->qsel, q->enabled, q->size,
+                        (unsigned long long)q->desc, (unsigned long long)q->avail, (unsigned long long)q->used);
+        }
+        break;
     case 0x20: case 0x24: if (q) set64(&q->desc, off, val, size); break;
     case 0x28: case 0x2c: if (q) set64(&q->avail, off, val, size); break;
     case 0x30: case 0x34: if (q) set64(&q->used, off, val, size); break;
@@ -108,11 +153,20 @@ static void common_write(HvVirtio *v, uint64_t off, uint64_t val, unsigned size)
 static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
     HvVirtio *v = d->opaque;
     if (bar != BAR) return ~0ull;
-    if (off < ISR) return common_read(v, off);
+    if (off < ISR) {
+        uint64_t r = common_read(v, off, size);
+        if (is_balloon(v) && (off == 0x04 || off == 0x10 || off == 0x12 || off == 0x14 || off == 0x15 || off == 0x1a) &&
+            balloon_diag_ok())
+            fprintf(stderr, "hengevm: balloon: common read +%#llx (%u) = %#llx\n",
+                    (unsigned long long)off, size, (unsigned long long)r);
+        return r;
+    }
     if (off < DEVICE) { /* ISR: reading clears it and drops the line */
         uint8_t isr = v->isr;
         v->isr = 0;
         hv_pci_set_intx(&v->pci, 0);
+        if (is_balloon(v) && isr && balloon_diag_ok())
+            fprintf(stderr, "hengevm: balloon: ISR read returned %#x (config_gen %u)\n", isr, v->config_gen);
         return isr;
     }
     if (off < NOTIFY) {
@@ -140,6 +194,9 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t val, unsigned
     } else if (off >= NOTIFY) {
         int q = (int)((off - NOTIFY) / NOTIFY_MULT);
         if (q < v->nq && v->q[q].enabled && (v->status & 4) && v->notify) v->notify(v, q); /* DRIVER_OK */
+        else if (is_balloon(v) && balloon_diag_ok())
+            fprintf(stderr, "hengevm: balloon: notify q%d ignored (nq %u enabled %u status %#x)\n",
+                    q, v->nq, q >= 0 && q < v->nq ? v->q[q].enabled : 0, v->status);
     }
 }
 

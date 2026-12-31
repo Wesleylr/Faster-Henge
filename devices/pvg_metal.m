@@ -86,6 +86,8 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     uint64_t bytes;
     uint64_t put_ns, put_seq;
     uint32_t w, h, fmt;
+    BOOL is_volatile;
+    BOOL vol_checked;
 }
 @end
 @implementation HvTexturePoolEntry
@@ -98,6 +100,8 @@ static NSMutableArray<HvTexturePoolEntry *> *hv_tex_pool_big;
 static NSMutableArray<HvTexturePoolEntry *> *hv_tex_pool_small;
 static NSMutableArray<HvTexturePoolEntry *> *hv_tex_jumbo_pool;
 static uint64_t hv_tex_pool_big_bytes, hv_tex_pool_small_bytes, hv_tex_jumbo_bytes;
+static uint64_t hv_tex_pool_vol_bytes;
+static uint64_t hv_tex_pool_purged, hv_tex_pool_purged_bytes;
 static uint64_t hv_tex_jumbo_hits, hv_tex_jumbo_new, hv_tex_jumbo_evicts;
 static uint64_t hv_tex_pool_big_evicts, hv_tex_pool_small_evicts;
 static uint64_t hv_tex_pool_big_evict_bytes, hv_tex_pool_small_evict_bytes;
@@ -106,6 +110,7 @@ static uint64_t hv_tex_pool_big_new, hv_tex_pool_small_new;
 static uint64_t hv_tex_pool_evicts;
 static uint64_t hv_tex_pool_skips;
 static _Atomic uint64_t hv_tex_fps_big_ev, hv_tex_fps_big_ev_bytes;
+static _Atomic uint64_t hv_tex_pool_pressure_until_ns;
 static HvTexEvictSlot hv_tex_ev_hist[16];
 static os_unfair_lock hv_tex_pool_lock = OS_UNFAIR_LOCK_INIT;
 #define HV_TEX_POOL_MAX_BYTES (384ull << 20)
@@ -125,9 +130,49 @@ static os_unfair_lock hv_tex_pool_lock = OS_UNFAIR_LOCK_INIT;
 #define HV_TEX_JUMBO_TTL_NS 4000000000ull
 static _Atomic int hv_tex_pool_on = -1;
 static _Atomic int hv_tex_jumbo_on = -1;
+static _Atomic int hv_tex_pool_purgeable_on = -1;
 static _Atomic int hv_tex_pool_guard_ms = -1;
 static _Atomic int hv_tex_pool_wait_done = -1;
-static _Atomic uint64_t hv_global_commit_seq, hv_global_done_seq;
+static _Atomic uint64_t hv_global_enc_seq, hv_global_commit_seq, hv_global_done_seq;
+static int hv_tex_pool_purgeable_enabled(void) {
+    int v = atomic_load_explicit(&hv_tex_pool_purgeable_on, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("HV_TEX_POOL_PURGEABLE");
+        v = !(e && e[0] == '0' && e[1] == '\0');
+        atomic_store_explicit(&hv_tex_pool_purgeable_on, v, memory_order_relaxed);
+    }
+    return v;
+}
+static uint64_t hv_tex_pool_cap_mb(const char *name, uint64_t def_mb) {
+    const char *e = getenv(name);
+    if (!e || !*e) return def_mb;
+    long v = strtol(e, NULL, 10);
+    return v >= 0 ? (uint64_t)v : def_mb;
+}
+static uint64_t hv_tex_pool_big_cap(uint64_t now) {
+    static int64_t cfg = -1;
+    if (cfg < 0) cfg = (int64_t)(hv_tex_pool_cap_mb("HV_TEX_POOL_BIG_MB", HV_TEX_POOL_BIG_BYTES >> 20) << 20);
+    uint64_t cap = (uint64_t)cfg;
+    uint64_t until = atomic_load_explicit(&hv_tex_pool_pressure_until_ns, memory_order_relaxed);
+    if (until && now < until) cap = MIN(cap / 2, 96ull << 20);
+    return cap;
+}
+static uint64_t hv_tex_pool_small_cap(uint64_t now) {
+    static int64_t cfg = -1;
+    if (cfg < 0) cfg = (int64_t)(hv_tex_pool_cap_mb("HV_TEX_POOL_SMALL_MB", HV_TEX_POOL_SMALL_BYTES >> 20) << 20);
+    uint64_t cap = (uint64_t)cfg;
+    uint64_t until = atomic_load_explicit(&hv_tex_pool_pressure_until_ns, memory_order_relaxed);
+    if (until && now < until) cap = MIN(cap / 2, 48ull << 20);
+    return cap;
+}
+static uint64_t hv_tex_jumbo_cap(uint64_t now) {
+    static int64_t cfg = -1;
+    if (cfg < 0) cfg = (int64_t)(hv_tex_pool_cap_mb("HV_TEX_JUMBO_MB", HV_TEX_JUMBO_MAX_BYTES >> 20) << 20);
+    uint64_t cap = (uint64_t)cfg;
+    uint64_t until = atomic_load_explicit(&hv_tex_pool_pressure_until_ns, memory_order_relaxed);
+    if (until && now < until) return 0;
+    return cap;
+}
 static int hv_tex_jumbo_enabled(void) {
     int v = atomic_load_explicit(&hv_tex_jumbo_on, memory_order_relaxed);
     if (v < 0) {
@@ -381,6 +426,7 @@ typedef struct {
     NSArray *surface_readback; /* IOSurface surfaces to copy back after this CB completes */
     uint64_t submitSeq;
     uint64_t enqueued_ns;
+    uint64_t enc_seq;
     uint64_t tex_bytes; /* transient allocated/jumbo-reused texture bytes retained by this CB */
     void (^onDone)(void);
 }
@@ -771,12 +817,81 @@ static void hv_tex_ev_record_locked(const HvTexturePoolEntry *old) {
     dst->count = 1; dst->bytes = old->bytes;
 }
 
+static void hv_tex_entry_unaccount_locked(HvTexturePoolEntry *e) {
+    if (e->is_volatile) {
+        hv_tex_pool_vol_bytes = hv_tex_pool_vol_bytes >= e->bytes ? hv_tex_pool_vol_bytes - e->bytes : 0;
+        e->is_volatile = NO;
+    }
+}
+
+/* Marks GPU-idle pooled textures as MTLPurgeableStateVolatile so iOS deducts them from
+   phys_footprint and discards them cleanly under pressure instead of compressing or swapping.
+   Only called once e->put_seq <= done_seq (all CBs encoded before the texture entered the pool
+   have completed on the GPU). Entries are appended in non-decreasing put_seq order. */
+static BOOL hv_tex_try_mark_volatile(id<MTLTexture> tex, BOOL *emptied) {
+    if (emptied) *emptied = NO;
+    if (!tex) return NO;
+    MTLPurgeableState prev = [tex setPurgeableState:MTLPurgeableStateVolatile];
+    if (prev == MTLPurgeableStateEmpty) {
+        if (emptied) *emptied = YES;
+        return NO;
+    }
+    if (prev == MTLPurgeableStateVolatile) return YES;
+    MTLPurgeableState cur = [tex setPurgeableState:MTLPurgeableStateKeepCurrent];
+    if (cur == MTLPurgeableStateEmpty) {
+        if (emptied) *emptied = YES;
+        return NO;
+    }
+    return cur == MTLPurgeableStateVolatile;
+}
+
+static void hv_tex_pool_mark_volatile_locked(NSMutableArray<HvTexturePoolEntry *> *pool, uint64_t *pbytes,
+                                             uint64_t done_seq, NSMutableArray<HvTexturePoolEntry *> **dropped) {
+    if (!pool.count || !hv_tex_pool_purgeable_enabled()) return;
+    for (NSUInteger i = 0; i < pool.count; ) {
+        HvTexturePoolEntry *e = pool[i];
+        if (e->put_seq > done_seq) break;
+        if (e->is_volatile || e->vol_checked || !e->texture) { i++; continue; }
+        e->vol_checked = YES;
+        BOOL emptied = NO;
+        if (hv_tex_try_mark_volatile(e->texture, &emptied)) {
+            e->is_volatile = YES;
+            hv_tex_pool_vol_bytes += e->bytes;
+            i++;
+            continue;
+        }
+        if (emptied) {
+            *pbytes -= e->bytes;
+            hv_tex_pool_purged++;
+            hv_tex_pool_purged_bytes += e->bytes;
+            if (!*dropped) *dropped = [NSMutableArray new];
+            [*dropped addObject:e];
+            [pool removeObjectAtIndex:i];
+            continue;
+        }
+        i++;
+    }
+}
+
+static void hv_tex_pool_sweep_volatile(void) {
+    if (!hv_tex_pool_purgeable_enabled()) return;
+    uint64_t done_seq = atomic_load_explicit(&hv_global_done_seq, memory_order_acquire);
+    NSMutableArray<HvTexturePoolEntry *> *dropped = nil;
+    os_unfair_lock_lock(&hv_tex_pool_lock);
+    hv_tex_pool_mark_volatile_locked(hv_tex_pool_big, &hv_tex_pool_big_bytes, done_seq, &dropped);
+    hv_tex_pool_mark_volatile_locked(hv_tex_pool_small, &hv_tex_pool_small_bytes, done_seq, &dropped);
+    hv_tex_pool_mark_volatile_locked(hv_tex_jumbo_pool, &hv_tex_jumbo_bytes, done_seq, &dropped);
+    os_unfair_lock_unlock(&hv_tex_pool_lock);
+    (void)dropped;
+}
+
 static uint64_t now_ns(void);
 static void hv_tex_jumbo_sweep_locked(uint64_t now, NSMutableArray<HvTexturePoolEntry *> **dropped) {
     if (!hv_tex_jumbo_pool.count) return;
     for (NSInteger i = (NSInteger)hv_tex_jumbo_pool.count - 1; i >= 0; i--) {
         HvTexturePoolEntry *e = hv_tex_jumbo_pool[(NSUInteger)i];
         if (!e->put_ns || now <= e->put_ns || now - e->put_ns < HV_TEX_JUMBO_TTL_NS) continue;
+        hv_tex_entry_unaccount_locked(e);
         hv_tex_jumbo_bytes -= e->bytes;
         hv_tex_jumbo_evicts++;
         if (!*dropped) *dropped = [NSMutableArray new];
@@ -803,13 +918,22 @@ static id<MTLTexture> hv_tex_jumbo_take(NSData *key, uint64_t bytes) {
     id<MTLTexture> out = nil;
     os_unfair_lock_lock(&hv_tex_pool_lock);
     hv_tex_jumbo_sweep_locked(now, &dropped);
-    for (NSUInteger i = 0; i < hv_tex_jumbo_pool.count; i++) {
+    for (NSUInteger i = 0; i < hv_tex_jumbo_pool.count; ) {
         HvTexturePoolEntry *e = hv_tex_jumbo_pool[i];
-        if (![e->key isEqualToData:key]) continue;
-        if (e->put_seq > done_seq) continue; /* GPU still using it */
-        out = e->texture;
+        if (![e->key isEqualToData:key]) { i++; continue; }
+        if (e->put_seq > done_seq) { i++; continue; } /* GPU still using it */
+        BOOL was_vol = e->is_volatile;
+        hv_tex_entry_unaccount_locked(e);
         hv_tex_jumbo_bytes -= e->bytes;
         [hv_tex_jumbo_pool removeObjectAtIndex:i];
+        if (was_vol && [e->texture setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty) {
+            hv_tex_pool_purged++;
+            hv_tex_pool_purged_bytes += e->bytes;
+            if (!dropped) dropped = [NSMutableArray new];
+            [dropped addObject:e];
+            continue;
+        }
+        out = e->texture;
         hv_tex_jumbo_hits++;
         break;
     }
@@ -823,10 +947,23 @@ static void hv_tex_jumbo_put(NSData *key, id<MTLTexture> texture, uint64_t bytes
         bytes > HV_TEX_JUMBO_MAX_SINGLE)
         return;
     uint64_t now = now_ns();
+    uint64_t max_bytes = hv_tex_jumbo_cap(now);
+    if (!max_bytes || bytes > max_bytes) return;
+    uint64_t put_seq = atomic_load_explicit(&hv_global_enc_seq, memory_order_acquire);
+    uint64_t done_seq = atomic_load_explicit(&hv_global_done_seq, memory_order_acquire);
+    BOOL is_vol = NO, vol_checked = NO;
+    if (hv_tex_pool_purgeable_enabled() && put_seq <= done_seq) {
+        BOOL emptied = NO;
+        vol_checked = YES;
+        is_vol = hv_tex_try_mark_volatile(texture, &emptied);
+        if (emptied) return;
+    }
     HvTexturePoolEntry *e = [HvTexturePoolEntry new];
     e->key = key, e->texture = texture, e->bytes = bytes;
     e->put_ns = now;
-    e->put_seq = atomic_load_explicit(&hv_global_commit_seq, memory_order_acquire);
+    e->put_seq = put_seq;
+    e->is_volatile = is_vol;
+    e->vol_checked = vol_checked;
     e->w = (uint32_t)texture.width, e->h = (uint32_t)texture.height, e->fmt = (uint32_t)texture.pixelFormat;
     NSMutableArray<HvTexturePoolEntry *> *dropped = nil;
     os_unfair_lock_lock(&hv_tex_pool_lock);
@@ -834,18 +971,21 @@ static void hv_tex_jumbo_put(NSData *key, id<MTLTexture> texture, uint64_t bytes
     if (!hv_tex_jumbo_pool) hv_tex_jumbo_pool = [NSMutableArray new];
     while (hv_tex_jumbo_pool.count &&
            (hv_tex_jumbo_pool.count >= HV_TEX_JUMBO_MAX_ENTRIES ||
-            hv_tex_jumbo_bytes + bytes > HV_TEX_JUMBO_MAX_BYTES)) {
+            hv_tex_jumbo_bytes + bytes > max_bytes)) {
         HvTexturePoolEntry *old = hv_tex_jumbo_pool.firstObject;
+        hv_tex_entry_unaccount_locked(old);
         hv_tex_jumbo_bytes -= old->bytes;
         hv_tex_jumbo_evicts++;
         if (!dropped) dropped = [NSMutableArray new];
         [dropped addObject:old];
         [hv_tex_jumbo_pool removeObjectAtIndex:0];
     }
-    if (hv_tex_jumbo_bytes + bytes <= HV_TEX_JUMBO_MAX_BYTES) {
+    if (hv_tex_jumbo_bytes + bytes <= max_bytes) {
         [hv_tex_jumbo_pool addObject:e];
         hv_tex_jumbo_bytes += bytes;
+        if (e->is_volatile) hv_tex_pool_vol_bytes += bytes;
     }
+    hv_tex_pool_mark_volatile_locked(hv_tex_jumbo_pool, &hv_tex_jumbo_bytes, done_seq, &dropped);
     os_unfair_lock_unlock(&hv_tex_pool_lock);
     (void)dropped;
 }
@@ -857,7 +997,7 @@ static uint64_t hv_tex_pool_clear(void) {
     b = hv_tex_pool_big; s = hv_tex_pool_small; j = hv_tex_jumbo_pool;
     freed = hv_tex_pool_big_bytes + hv_tex_pool_small_bytes + hv_tex_jumbo_bytes;
     hv_tex_pool_big = nil; hv_tex_pool_small = nil; hv_tex_jumbo_pool = nil;
-    hv_tex_pool_big_bytes = hv_tex_pool_small_bytes = hv_tex_jumbo_bytes = 0;
+    hv_tex_pool_big_bytes = hv_tex_pool_small_bytes = hv_tex_jumbo_bytes = hv_tex_pool_vol_bytes = 0;
     os_unfair_lock_unlock(&hv_tex_pool_lock);
     (void)b; (void)s; (void)j;
     return freed;
@@ -874,25 +1014,36 @@ static id<MTLTexture> hv_tex_pool_take_info(NSData *key, uint64_t bytes, uint64_
     uint64_t guard_ns = guard_ms > 0 ? (uint64_t)guard_ms * 1000000ull : 0;
     uint64_t done_seq = atomic_load_explicit(&hv_global_done_seq, memory_order_acquire);
     BOOL big = split && bytes >= HV_TEX_POOL_BIG_THRESH;
+    NSMutableArray<HvTexturePoolEntry *> *dropped = nil;
     id<MTLTexture> out = nil;
     os_unfair_lock_lock(&hv_tex_pool_lock);
     NSMutableArray<HvTexturePoolEntry *> *pool = big ? hv_tex_pool_big : hv_tex_pool_small;
     uint64_t *pbytes = big ? &hv_tex_pool_big_bytes : &hv_tex_pool_small_bytes;
-    for (NSUInteger i = 0; i < pool.count; i++) {
+    for (NSUInteger i = 0; i < pool.count; ) {
         HvTexturePoolEntry *e = pool[i];
-        if (![e->key isEqualToData:key]) continue;
-        if (guard_ns && e->put_ns && now > e->put_ns && now - e->put_ns < guard_ns) continue;
-        if (wait_done && e->put_seq > done_seq) continue;
-        out = e->texture;
+        if (![e->key isEqualToData:key]) { i++; continue; }
+        if (guard_ns && e->put_ns && now > e->put_ns && now - e->put_ns < guard_ns) { i++; continue; }
+        if (wait_done && e->put_seq > done_seq) { i++; continue; }
+        BOOL was_vol = e->is_volatile;
+        hv_tex_entry_unaccount_locked(e);
         *pbytes -= e->bytes;
+        [pool removeObjectAtIndex:i];
+        if (was_vol && [e->texture setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty) {
+            hv_tex_pool_purged++;
+            hv_tex_pool_purged_bytes += e->bytes;
+            if (!dropped) dropped = [NSMutableArray new];
+            [dropped addObject:e];
+            continue;
+        }
+        out = e->texture;
         if (age_us_out && e->put_ns && now > e->put_ns) *age_us_out = (now - e->put_ns) / 1000ull;
         if (infl_out && e->put_seq > done_seq) *infl_out = YES;
-        [pool removeObjectAtIndex:i];
         if (bytes >= HV_TEX_POOL_BIG_THRESH) hv_tex_pool_big_hits++;
         else hv_tex_pool_small_hits++;
         break;
     }
     os_unfair_lock_unlock(&hv_tex_pool_lock);
+    (void)dropped;
     return out;
 }
 
@@ -914,13 +1065,29 @@ static void hv_tex_pool_put(NSData *key, id<MTLTexture> texture) {
     if (!hv_tex_pool_enabled()) return;
     int split = hv_tex_pool_split_on();
     BOOL big = split && bytes >= HV_TEX_POOL_BIG_THRESH;
-    uint64_t max_bytes = split ? (big ? HV_TEX_POOL_BIG_BYTES : HV_TEX_POOL_SMALL_BYTES) : HV_TEX_POOL_MAX_BYTES;
+    uint64_t now = now_ns();
+    uint64_t big_cap = hv_tex_pool_big_cap(now);
+    uint64_t sml_cap = hv_tex_pool_small_cap(now);
+    uint64_t max_bytes = split ? (big ? big_cap : sml_cap) : (big_cap + sml_cap);
     NSUInteger max_entries = split ? (big ? HV_TEX_POOL_BIG_ENTRIES : HV_TEX_POOL_SMALL_ENTRIES) : HV_TEX_POOL_MAX_ENTRIES;
+    if (!max_bytes || bytes > max_bytes) return;
+    uint64_t put_seq = atomic_load_explicit(&hv_global_enc_seq, memory_order_acquire);
+    uint64_t done_seq = atomic_load_explicit(&hv_global_done_seq, memory_order_acquire);
+    BOOL is_vol = NO, vol_checked = NO;
+    if (hv_tex_pool_purgeable_enabled() && put_seq <= done_seq) {
+        BOOL emptied = NO;
+        vol_checked = YES;
+        is_vol = hv_tex_try_mark_volatile(texture, &emptied);
+        if (emptied) return;
+    }
     HvTexturePoolEntry *e = [HvTexturePoolEntry new];
     e->key = key, e->texture = texture, e->bytes = bytes;
-    e->put_ns = now_ns();
-    e->put_seq = atomic_load_explicit(&hv_global_commit_seq, memory_order_acquire);
+    e->put_ns = now;
+    e->put_seq = put_seq;
+    e->is_volatile = is_vol;
+    e->vol_checked = vol_checked;
     e->w = (uint32_t)texture.width, e->h = (uint32_t)texture.height, e->fmt = (uint32_t)texture.pixelFormat;
+    NSMutableArray<HvTexturePoolEntry *> *dropped = nil;
     os_unfair_lock_lock(&hv_tex_pool_lock);
     NSMutableArray<HvTexturePoolEntry *> *pool = big ? hv_tex_pool_big : hv_tex_pool_small;
     if (!pool) {
@@ -931,6 +1098,7 @@ static void hv_tex_pool_put(NSData *key, id<MTLTexture> texture) {
     uint64_t *pbytes = big ? &hv_tex_pool_big_bytes : &hv_tex_pool_small_bytes;
     while (pool.count && (pool.count >= max_entries || *pbytes + bytes > max_bytes)) {
         HvTexturePoolEntry *old = pool.firstObject;
+        hv_tex_entry_unaccount_locked(old);
         *pbytes -= old->bytes;
         hv_tex_pool_evicts++;
         if (old->bytes >= HV_TEX_POOL_BIG_THRESH) {
@@ -943,13 +1111,18 @@ static void hv_tex_pool_put(NSData *key, id<MTLTexture> texture) {
             hv_tex_pool_small_evict_bytes += old->bytes;
         }
         hv_tex_ev_record_locked(old);
+        if (!dropped) dropped = [NSMutableArray new];
+        [dropped addObject:old];
         [pool removeObjectAtIndex:0];
     }
     if (*pbytes + bytes <= max_bytes) {
         [pool addObject:e];
         *pbytes += bytes;
+        if (e->is_volatile) hv_tex_pool_vol_bytes += bytes;
     }
+    hv_tex_pool_mark_volatile_locked(pool, pbytes, done_seq, &dropped);
     os_unfair_lock_unlock(&hv_tex_pool_lock);
+    (void)dropped;
 }
 
 /* Metal aborts the app, rather than failing, on a linear texture whose rows don't hold its width or don't fit the buffer.
@@ -4656,6 +4829,8 @@ typedef struct {
     }
     item->enqueued_ns = now_ns();
     os_unfair_lock_lock(&commit_lock);
+    if (item->cb)
+        item->enc_seq = atomic_fetch_add_explicit(&hv_global_enc_seq, 1, memory_order_release) + 1;
     [pending_commits addObject:item];
     int pc = atomic_fetch_add(&pending_count, 1) + 1;
     if (item->tex_bytes) {
@@ -4784,6 +4959,7 @@ typedef struct {
         }
         __block double commit_ms = 0, sched_ms = -1;
         __block uint64_t seq = 0;
+        uint64_t enc_seq = it->enc_seq;
         uint64_t gseq = atomic_fetch_add(&guest_cb_seq, 1) + 1;
         uint64_t cb_tex_bytes = it->tex_bytes;
         uint32_t ch = it->channel, stamp = it->stamp;
@@ -4850,9 +5026,11 @@ typedef struct {
                 uint64_t prev = atomic_load(&self->cb_done_seq);
                 while (gseq > prev && !atomic_compare_exchange_weak(&self->cb_done_seq, &prev, gseq)) {}
                 uint64_t done_now = atomic_load(&self->cb_done_seq);
-                uint64_t gprev = atomic_load_explicit(&hv_global_done_seq, memory_order_relaxed);
-                while (done_now > gprev && !atomic_compare_exchange_weak_explicit(&hv_global_done_seq, &gprev, done_now, memory_order_release, memory_order_relaxed)) {}
                 [self fireFencesUpTo:done_now];
+            }
+            if (enc_seq) {
+                uint64_t gprev = atomic_load_explicit(&hv_global_done_seq, memory_order_relaxed);
+                while (enc_seq > gprev && !atomic_compare_exchange_weak_explicit(&hv_global_done_seq, &gprev, enc_seq, memory_order_release, memory_order_relaxed)) {}
             }
             if (self->inflight_wake) dispatch_semaphore_signal(self->inflight_wake);
             dispatch_async(self->commit_queue, ^{
@@ -5460,7 +5638,7 @@ typedef struct {
             uint64_t ph = atomic_exchange(&tex_pool_hits, 0), pb = atomic_exchange(&tex_pool_hit_bytes, 0);
             uint64_t rbn = atomic_exchange(&rb_count, 0), rbb = atomic_exchange(&rb_bytes, 0);
             uint64_t rbs = atomic_exchange(&rb_sum_us, 0), rbm = atomic_exchange(&rb_max_us, 0);
-            uint64_t pbytes = 0, pevict = 0, pskip = 0;
+            uint64_t pbytes = 0, pevict = 0, pskip = 0, pvol = 0, ppurged = 0, ppurged_b = 0;
             uint64_t big_b = 0, sml_b = 0, big_ev = 0, sml_ev = 0, big_evb = 0, sml_evb = 0;
             uint64_t big_h = 0, sml_h = 0, big_n = 0, sml_n = 0;
             NSUInteger pcnt = 0, big_c = 0, sml_c = 0;
@@ -5468,6 +5646,9 @@ typedef struct {
             os_unfair_lock_lock(&hv_tex_pool_lock);
             big_b = hv_tex_pool_big_bytes; big_c = hv_tex_pool_big.count;
             sml_b = hv_tex_pool_small_bytes; sml_c = hv_tex_pool_small.count;
+            pvol = hv_tex_pool_vol_bytes;
+            ppurged = hv_tex_pool_purged;
+            ppurged_b = hv_tex_pool_purged_bytes;
             pbytes = big_b + sml_b;
             pcnt = big_c + sml_c;
             pevict = hv_tex_pool_evicts;
@@ -5480,6 +5661,8 @@ typedef struct {
             memset(hv_tex_ev_hist, 0, sizeof hv_tex_ev_hist);
             hv_tex_pool_evicts = 0;
             hv_tex_pool_skips = 0;
+            hv_tex_pool_purged = 0;
+            hv_tex_pool_purged_bytes = 0;
             hv_tex_pool_big_evicts = hv_tex_pool_small_evicts = 0;
             hv_tex_pool_big_evict_bytes = hv_tex_pool_small_evict_bytes = 0;
             hv_tex_pool_big_hits = hv_tex_pool_small_hits = 0;
@@ -5497,13 +5680,15 @@ typedef struct {
                 if (wrote > 0 && (size_t)wrote < sizeof ev_top - ev_pos) ev_pos += (size_t)wrote;
                 ev_snap[best].count = 0;
             }
-            fprintf(stderr, "hengevm: pvg-metal: sched: all %llu avg %.1f max %.1f ms; newObj>0 %llu avg %.1f max %.1f ms; newObj=0 %llu avg %.1f max %.1f ms; newTex>0 %llu avg %.1f max %.1f ms; tex new %llu (%.1f MB) pool %llu (%.1f MB saved) pool_now=%.1fMB(%lu) ev=%llu skip=%llu; split=%d big=%.1fMB(%lu) h=%llu/%llu ev=%llu(%.1fMB) sml=%.1fMB(%lu) h=%llu/%llu ev=%llu(%.1fMB) ev_top=[%s]; rb %llu %.1f/%.1fms %.1fMB\n",
+            fprintf(stderr, "hengevm: pvg-metal: sched: all %llu avg %.1f max %.1f ms; newObj>0 %llu avg %.1f max %.1f ms; newObj=0 %llu avg %.1f max %.1f ms; newTex>0 %llu avg %.1f max %.1f ms; tex new %llu (%.1f MB) pool %llu (%.1f MB saved) pool_now=%.1fMB(%lu) vol=%.1fMB purged=%llu(%.1fMB) ev=%llu skip=%llu; split=%d big=%.1fMB(%lu) h=%llu/%llu ev=%llu(%.1fMB) sml=%.1fMB(%lu) h=%llu/%llu ev=%llu(%.1fMB) ev_top=[%s]; rb %llu %.1f/%.1fms %.1fMB\n",
                     (unsigned long long)sn[0], sn[0] ? (double)ss[0] / sn[0] / 1000.0 : 0.0, sm[0] / 1000.0,
                     (unsigned long long)sn[1], sn[1] ? (double)ss[1] / sn[1] / 1000.0 : 0.0, sm[1] / 1000.0,
                     (unsigned long long)sn[2], sn[2] ? (double)ss[2] / sn[2] / 1000.0 : 0.0, sm[2] / 1000.0,
                     (unsigned long long)sn[3], sn[3] ? (double)ss[3] / sn[3] / 1000.0 : 0.0, sm[3] / 1000.0,
                     (unsigned long long)tn, (double)tb / 1048576.0, (unsigned long long)ph, (double)pb / 1048576.0,
-                    (double)pbytes / 1048576.0, (unsigned long)pcnt, (unsigned long long)pevict, (unsigned long long)pskip,
+                    (double)pbytes / 1048576.0, (unsigned long)pcnt,
+                    (double)pvol / 1048576.0, (unsigned long long)ppurged, (double)ppurged_b / 1048576.0,
+                    (unsigned long long)pevict, (unsigned long long)pskip,
                     hv_tex_pool_split_on(),
                     (double)big_b / 1048576.0, (unsigned long)big_c, (unsigned long long)big_h, (unsigned long long)(big_h + big_n),
                     (unsigned long long)big_ev, (double)big_evb / 1048576.0,
@@ -6480,6 +6665,7 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
                     int imax = atomic_exchange_explicit(&w->fps_inf_max, 0, memory_order_relaxed);
                     int pmax = atomic_exchange_explicit(&w->fps_pend_max, 0, memory_order_relaxed);
                     hv_tex_jumbo_sweep(now_ns());
+                    hv_tex_pool_sweep_volatile();
                     uint64_t jhit = 0, jbytes = 0, jev = 0;
                     os_unfair_lock_lock(&hv_tex_pool_lock);
                     jhit = hv_tex_jumbo_hits;
@@ -6569,10 +6755,10 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
                     if (prev && now - prev < 5000000000ull) return;
                     atomic_store_explicit(&last_warn_ns, now, memory_order_relaxed);
                 }
+                atomic_store_explicit(&hv_tex_pool_pressure_until_ns, now + 30000000000ull, memory_order_relaxed);
                 uint64_t freed = hv_tex_pool_clear();
-                if (freed)
-                    fprintf(stderr, "hengevm: pvg-metal: memory pressure %s; cleared tex pool (%.1f MB)\n",
-                            critical ? "critical" : "warn", (double)freed / (1024.0 * 1024.0));
+                fprintf(stderr, "hengevm: pvg-metal: memory pressure %s; cleared tex pool (%.1f MB, shrunk caps for 30s)\n",
+                        critical ? "critical" : "warn", (double)freed / (1024.0 * 1024.0));
             });
             dispatch_resume(mps);
             r->mem_pressure_src = mps;
@@ -6798,8 +6984,33 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                 } else if (op == 0x34) {
                     [r invalidate:args length:n];
                 } else if (op == 0x3f) {
-                    /* "May be thrown away": Apple's host only marks it purgeable, and the bytes stay
-                       until the system needs the memory. Here they just stay. */
+                    /* "May be thrown away": Apple's host marks it purgeable, and the bytes stay
+                       until the system needs the memory. Log the wire payload before mutating
+                       purgeable state so we never discard a live object with the wrong layout. */
+                    static _Atomic uint32_t purge_logged;
+                    static int purge_all = -1;
+                    if (purge_all < 0) purge_all = getenv("HV_PVG_PURGE_LOG") != NULL;
+                    uint32_t idx = atomic_fetch_add_explicit(&purge_logged, 1, memory_order_relaxed);
+                    if (purge_all || idx < 24) {
+                        char hex[192] = "";
+                        size_t pos = 0;
+                        uint32_t nw = n / 4;
+                        for (uint32_t i = 0; i < nw && i < 16; i++) {
+                            int w = snprintf(hex + pos, sizeof hex - pos, "%s%08x", i ? " " : "", args[i]);
+                            if (w > 0 && (size_t)w < sizeof hex - pos) pos += (size_t)w;
+                        }
+                        NSString *obj_desc = @"-";
+                        if (n >= 8) {
+                            HvTaskObjectTable *objs = [r existingTaskTable:args[0]];
+                            HvObject *o = objs ? [objs objectForRef:args[1]] : nil;
+                            if (o)
+                                obj_desc = [NSString stringWithFormat:@"cls=%s len=%llu gb=%d",
+                                            o->object ? object_getClassName(o->object) : "nil",
+                                            (unsigned long long)o->length, (int)o->guest_backed];
+                        }
+                        fprintf(stderr, "hengevm: pvg-metal: op 0x3f #%u ch=%u n=%u args=[%s] obj={%s}\n",
+                                idx, ch, n, hex, obj_desc.UTF8String);
+                    }
                 } else if (op == 0x20 && n >= 4) {
                     /* Delete task: the id as every other command names it. Only define task (0x38) sends it shifted left with a
                        flag in bit 0 (Apple's host: -[PGFIFO CmdDeleteTask] passes p[0] to deleteTaskID: as it is). Shifted here,
@@ -7114,6 +7325,10 @@ void hv_pvg_metal_quiesce(HvPvgMetal *m) {
             }
             fprintf(stderr, "hengevm: pvg-metal: quiesced, %u GPU-only objects copied to guest memory\n", copied);
         });
+        uint64_t freed = hv_tex_pool_clear();
+        if (freed)
+            fprintf(stderr, "hengevm: pvg-metal: quiesce cleared tex pool (%.1f MB)\n",
+                    (double)freed / (1024.0 * 1024.0));
         dispatch_group_wait(r->completions, DISPATCH_TIME_FOREVER);
     }
 }

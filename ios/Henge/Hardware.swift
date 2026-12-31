@@ -42,13 +42,27 @@ enum Device {
         return mb >= 14_000 ? 8 : mb >= 10_000 ? 6 : mb >= 7_000 ? 4 : mb >= 5_000 ? 3 : 2
     }
 
-    /// The choices for a Mac's memory, in GB.
+    /// The choices for a Mac's memory, in GB (and in 512 MB steps so 3584 MB / 3.5 GB can be selected).
     static let memoryChoices = 1...16
+    static let memoryMinMB = 1024
+    static let memoryMaxMB = 16384
+    static let memoryStepMB = 512
+
+    static func formatMemoryMB(_ mb: Int) -> String {
+        if mb % 1024 == 0 { return "\(mb / 1024) GB" }
+        return String(format: "%.1f GB", Double(mb) / 1024.0)
+    }
 
     /// What a choice risks on this device, if anything. An install always gets at least 2 GB (Installer.install).
     static func memoryNote(_ gb: Int) -> String? {
         if gb < 4 { return "macOS has little room under 4 GB, so it can be very slow." }
         if gb > suggestedRAMGB { return "More than \(suggestedRAMGB) GB is a lot for this \(name): iOS may close Henge when macOS gets busy." }
+        return nil
+    }
+
+    static func memoryNoteMB(_ mb: Int) -> String? {
+        if mb < 4096 { return "macOS has little room under 4 GB, so it can be very slow." }
+        if mb > suggestedRAMGB * 1024 { return "More than \(suggestedRAMGB) GB is a lot for this \(name): iOS may close Henge when macOS gets busy." }
         return nil
     }
 

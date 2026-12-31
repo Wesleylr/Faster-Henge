@@ -8,7 +8,7 @@ struct InstallView: View {
     @StateObject private var display = DisplayRouter()
     @State private var release = MacOSRelease.all.first(where: Installer.haveImage) ?? MacOSRelease.recommended
     @State private var name = "Mac"
-    @State private var ramGB = Device.suggestedRAMGB
+    @State private var ramMB = Device.suggestedRAMGB * 1024
     @State private var deleteAfter = false
     @State private var refresh = 0 // redraws the list when a download is deleted
     @State private var details = false
@@ -93,16 +93,16 @@ struct InstallView: View {
                 .padding(.horizontal, 17)
                 .padding(.vertical, 14)
             Rectangle().fill(Desk.hairline).frame(height: 0.5)
-            Stepper(value: $ramGB, in: Device.memoryChoices) {
+            Stepper(value: $ramMB, in: Device.memoryMinMB...Device.memoryMaxMB, step: Device.memoryStepMB) {
                 HStack {
                     Text("Memory").font(.system(size: 16))
                     Spacer()
-                    Text("\(ramGB) GB").font(.system(size: 16, weight: .semibold))
+                    Text(Device.formatMemoryMB(ramMB)).font(.system(size: 16, weight: .semibold))
                 }
             }
             .padding(.horizontal, 17)
             .padding(.vertical, 10)
-            if let note = Device.memoryNote(ramGB) {
+            if let note = Device.memoryNoteMB(ramMB) {
                 Text(note)
                     .font(.system(size: 13))
                     .foregroundStyle(Desk.dim)
@@ -119,7 +119,7 @@ struct InstallView: View {
         .deskCard()
 
         Button(Installer.haveImage(release) ? "Install" : "Download and Install") {
-            installer.start(release, name: name.isEmpty ? "Mac" : name, ramMB: ramGB * 1024, cpus: cpus, keepImage: !deleteAfter)
+            installer.start(release, name: name.isEmpty ? "Mac" : name, ramMB: ramMB, cpus: cpus, keepImage: !deleteAfter)
         }
         .buttonStyle(DeskButtonStyle(enabled: jitReady && !Device.chipTooOld))
         .disabled(!jitReady || Device.chipTooOld)

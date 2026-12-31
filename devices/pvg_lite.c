@@ -208,6 +208,33 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
     PUTF(0xa24, 1.0f);
     PUTF(0xa38, 1.0f);
     d[0xa73] = 1;
+    const char *patch = getenv("HV_PVG_DISPLAY_PATCH");
+    if (patch && *patch) {
+        /* Experimental opt-in override for probing display page words (e.g. HV_PVG_DISPLAY_PATCH=0x20=1,0xa73=0).
+           4-byte-aligned offsets write u32; unaligned offsets write u8. Leave unset for default behaviour. */
+        const char *s = patch;
+        while (*s) {
+            while (*s == ' ' || *s == '\t' || *s == ',') s++;
+            if (!*s) break;
+            char *eq = NULL;
+            unsigned long off = strtoul(s, &eq, 0);
+            if (!eq || *eq != '=') break;
+            char *end = NULL;
+            unsigned long val = strtoul(eq + 1, &end, 0);
+            if (end == eq + 1) break;
+            if ((off & 3u) == 0 && off <= 0x3ffcu)
+                *(uint32_t *)(d + off) = (uint32_t)val;
+            else if (off < 0x4000u)
+                d[off] = (uint8_t)val;
+            s = end;
+        }
+    }
+    if ((patch && *patch) || getenv("HV_PVG_OPS")) {
+        fprintf(stderr, "hengevm: pvg-lite: display_page 0x18=%#x 0x1c=%#x 0x20=%#x 0x208=%u 0x210=%#x 0x214=%#x 0xa73=%u%s%s\n",
+                *(uint32_t *)(d + 0x18), *(uint32_t *)(d + 0x1c), *(uint32_t *)(d + 0x20),
+                *(uint32_t *)(d + 0x208), *(uint32_t *)(d + 0x210), *(uint32_t *)(d + 0x214),
+                (unsigned)d[0xa73], (patch && *patch) ? " patch=" : "", (patch && *patch) ? patch : "");
+    }
     PUT32(0x200, 1); /* the mode list's sequence number, which the guest acks */
     d[0xfa9] = 1;    /* ack pending */
     PUT32(0xfc0, 1); /* state: told the guest, waiting for the ack */
