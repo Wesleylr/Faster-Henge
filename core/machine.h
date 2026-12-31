@@ -374,6 +374,8 @@ typedef struct HvPerCpu {
     uint8_t gs_why, gs_first;    /* last OOL_GROUP failure reason (0..4) and grp->first insn index */
     struct { uint64_t va; uint32_t hits; } gs_seen[1024]; /* repeat detector for auto-demoting hot GROUP_SLOW blocks */
     uint64_t wfi_ticks;          /* host ticks spent asleep in WFI by this CPU */
+    uint64_t blocks;             /* dispatch-loop block entries on this CPU (summed on read) */
+    uint64_t slow_mem;           /* hv_mem_emulate calls on this CPU (summed on read) */
 } HvPerCpu;
 
 /* Adaptive host QoS: with input idle and the guest lightly loaded, the CPU threads can
@@ -805,6 +807,20 @@ static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint
 
 static inline int hv_nogroup_marked(const HvMachine *m, uint64_t va) {
     return __atomic_load_n(&m->nogroup_va[((va >> 2) ^ (va >> 14)) & (HV_NOGROUP_SIZE - 1u)], __ATOMIC_RELAXED) == (va | 1ull);
+}
+
+static inline uint64_t hv_machine_blocks(const HvMachine *m) {
+    uint64_t n = m->stats.blocks;
+    for (int i = 0; i < HV_MAX_CPUS; i++)
+        n += __atomic_load_n(&m->percpu[i].blocks, __ATOMIC_RELAXED);
+    return n;
+}
+
+static inline uint64_t hv_machine_slow_mem(const HvMachine *m) {
+    uint64_t n = m->stat_slow_mem;
+    for (int i = 0; i < HV_MAX_CPUS; i++)
+        n += __atomic_load_n(&m->percpu[i].slow_mem, __ATOMIC_RELAXED);
+    return n;
 }
 
 int hv_machine_init(HvMachine *m, size_t jit_bytes);

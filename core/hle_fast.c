@@ -254,18 +254,21 @@ static int hle_memmove(HvCpu *cpu, uint64_t dst, uint64_t src, uint64_t len) {
 }
 
 static inline int diff_u64(uint64_t va, uint64_t vb, const uint8_t *pa, const uint8_t *pb) {
-    int idx = __builtin_ctzll(va ^ vb) >> 3;
-    return (int)pa[idx] - (int)pb[idx];
+    (void)pa; (void)pb;
+    int shift = __builtin_ctzll(va ^ vb) & ~7;
+    return (int)((va >> shift) & 0xffu) - (int)((vb >> shift) & 0xffu);
 }
 
 static inline int str_diff_u64(uint64_t va, uint64_t vb, uint64_t z, const uint8_t *pa, const uint8_t *pb) {
+    (void)pa; (void)pb;
     if (va == vb) return 0;
     int d = __builtin_ctzll(va ^ vb) >> 3;
     if (z) {
         int zi = __builtin_ctzll(z) >> 3;
         if (zi < d) return 0;
     }
-    return (int)pa[d] - (int)pb[d];
+    int shift = d * 8;
+    return (int)((va >> shift) & 0xffu) - (int)((vb >> shift) & 0xffu);
 }
 
 static int hle_memcmp(HvCpu *cpu, uint64_t a, uint64_t b, uint64_t len) {
@@ -631,10 +634,14 @@ static int hle_memset_pattern(HvCpu *cpu, uint64_t dst, uint64_t pat_va, uint64_
     if (!resolve_range(cpu, dst, len, 1, dp, &nd)) return 1;
     uint64_t off = dst & PAGE_MASK;
     uint64_t rem = len;
+    uint32_t phase = 0;
     for (uint32_t i = 0; i < nd && rem; i++) {
         uint64_t chunk = PAGE_SIZE - off;
         if (chunk > rem) chunk = rem;
-        fill_pattern_bytes(dp[i] + off, pat, pat_len, chunk);
+        uint8_t rot[16];
+        for (uint32_t k = 0; k < pat_len; k++) rot[k] = pat[(phase + k) & (pat_len - 1)];
+        fill_pattern_bytes(dp[i] + off, rot, pat_len, chunk);
+        phase = (phase + (uint32_t)(chunk & (pat_len - 1))) & (pat_len - 1);
         off = 0;
         rem -= chunk;
     }

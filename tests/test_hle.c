@@ -2026,9 +2026,9 @@ static void test_rt_noop_learn_without_stats(void) {
     CHECK(cpu.rt_hits[1] == 0 && cpu.rt_bails[1] == 0 && m.stats.rt_bail_why[1][0] == 0,
           "stats counters should stay off when HV_HLE_RT_STATS=0");
 
-    /* Trigger periodic rt_noop_maintain on cpu 0 by rolling m.stats.blocks to 0x10000. */
+    /* Trigger periodic rt_noop_maintain on cpu 0 by rolling cpu 0 blocks to 0x10000. */
     *obj_isa = noop_cls_va;
-    m.stats.blocks = 0xffff;
+    cpu.pc_state->blocks = 0xffff;
     seed_canary_regs(&cpu);
     run_call(&m, &cpu, CODE_VA + RETAIN_OFF, obj_va, 0, 0);
     CHECK(m.stats.rt_noop_cls[0][0] == noop_cls_va && m.stats.rt_noop_cls[0][1] == 0,
@@ -2057,7 +2057,7 @@ static void test_rt_noop_learn_without_stats(void) {
     *(uint32_t *)(sh_mem + 0x800) = 0xaa0003e0u;
     m.stats.rt_noop_last_t = 0;
     m.stats.rt_noop_verify_t = 0;
-    m.stats.blocks = 0xffff;
+    cpu.pc_state->blocks = 0xffff;
     *obj_isa = noop_cls_va;
     seed_canary_regs(&cpu);
     run_call(&m, &cpu, CODE_VA + RETAIN_OFF, obj_va, 0, 0);

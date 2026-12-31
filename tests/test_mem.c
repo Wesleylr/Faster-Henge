@@ -194,6 +194,7 @@ int main(void) {
             memcpy(native_data, data, DATA_SIZE);
             reset_data();
             m.stat_slow_mem = 0;
+            for (int c = 0; c < HV_MAX_CPUS; c++) m.percpu[c].slow_mem = 0;
             int bad = run_jit(&m, p, &init, &jit, mode == 2 ? mmu_on : mode == 3 ? mmu_on_el0 : NULL);
             if (!bad) bad = compare_cpus(p->name, &native, &jit);
             for (size_t off = 0; off < DATA_SIZE && !bad; off += 8)
@@ -206,7 +207,7 @@ int main(void) {
                     bad = 1;
                 }
             printf("%-11s %-18s: %-4s (%llu slow-path accesses)\n", p->name, mode_names[mode], bad ? "FAIL" : "ok",
-                   (unsigned long long)m.stat_slow_mem);
+                   (unsigned long long)hv_machine_slow_mem(&m));
             failed += bad != 0;
         }
     }

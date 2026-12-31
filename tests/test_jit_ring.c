@@ -163,7 +163,10 @@ int main(void) {
     te->addend = 0;
     /* Ensure pC is distinct from pA2 (already checked); make bS2 live in a fresh young part. */
     uint32_t pS2 = hv_ring_part_of_block(&m, bS2);
-    check("hv_chain_resolve allows TENURED->YOUNG in ring mode", hv_chain_resolve(cpu0, ten_slot, paC) != NULL, 1);
+    /* Cross-part chaining must defer from no-SIMD hv_chain_resolve() to chain() (under tr_mu, SIMD saved). */
+    check("hv_chain_resolve defers cross-part TENURED->YOUNG to chain()", hv_chain_resolve(cpu0, ten_slot, paC) == NULL, 1);
+    hv_ring_record_in_edge(&m, pC, pA2, ten_slot);
+    m.slots[ten_slot] = (uint64_t)(uintptr_t)hv_block_code(&m, bC);
     check("target part in_refs records caller pA2", (m.ring.parts[pC].in_refs >> pA2) & 1ull, 1);
     check("target part in_slots records ten_slot", m.ring.parts[pC].n_in_slots >= 1 && m.ring.parts[pC].in_slots[0] == ten_slot, 1);
     check("ten_slot chained into pC", m.slots[ten_slot] != 0, 1);

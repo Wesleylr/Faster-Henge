@@ -1605,9 +1605,9 @@ static int inl_objc_msgsend(Emit *e, InlineBails *b, const uint32_t *code, uint3
     put(e, LDR_X(6, 28, HV_CPU_SPILL(0)));
     inl_guest_addr_w(e, b, 6, 0, 16, 2);
     put(e, LDP_X(7, 6, 15, 0)); /* x7 = IMP, x6 = SEL */
+    inl_bail_if_zero_w(e, b, 6, 5);   /* empty bucket: uncached (check before matching SEL == 0) */
     put(e, SUB_X(15, 6, 1));
     hit_at[nhit++] = inl_cbz(e, 15); /* SEL matched */
-    inl_bail_if_zero_w(e, b, 6, 5);   /* empty bucket: uncached */
     put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
     inl_sub_imm(e, 15, 15, 16);
     put(e, STR_X(15, 28, HV_CPU_SPILL(0))); /* advance after loading */
@@ -1630,9 +1630,9 @@ static int inl_objc_msgsend(Emit *e, InlineBails *b, const uint32_t *code, uint3
     put(e, LDR_X(6, 28, HV_CPU_SPILL(0)));
     inl_guest_addr_w(e, b, 6, 0, 16, 2);
     put(e, LDP_X(7, 6, 15, 0));
+    inl_bail_if_zero_w(e, b, 6, 5);
     put(e, SUB_X(15, 6, 1));
     hit_at[nhit++] = inl_cbz(e, 15);
-    inl_bail_if_zero_w(e, b, 6, 5);
     put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
     inl_sub_imm(e, 15, 15, 16);
     put(e, STR_X(15, 28, HV_CPU_SPILL(0)));
@@ -1863,7 +1863,7 @@ static int emit_inline_memmove(Emit *e, uint8_t id) {
     put(e, MOV_X(6, 15));                   /* host src */
     put(e, LDR_X(7, 28, HV_CPU_SPILL(0)));  /* host dst */
     put(e, STR_X(0, 28, HV_CPU_SPILL(1)));  /* guest dst for x0 */
-    put(e, SUB_X(15, 0, 1));                /* guest dst - src */
+    put(e, SUB_X(15, 7, 6));                /* host dst - src (handles aliased guest VA mappings) */
     inl_jump_if_zero(e, &ok, 15);
     inl_cmp_sub(e, 15, 2);
     uint32_t to_bwd = inl_bcond(e, 3); /* LO: dst - src < len, copy backward */
@@ -1997,23 +1997,24 @@ static int emit_inline_memcmp(Emit *e, uint8_t id) {
     uint32_t diff_calc;
     uint32_t diff0_at = e->n;
     patch_branch(&e->w[to_diff0], (int64_t)diff0_at - to_diff0);
-    put(e, EOR_X(15, 15, 1));
+    put(e, MOV_X(0, 15));
+    put(e, MOV_X(3, 1));
+    put(e, EOR_X(15, 0, 3));
     uint32_t to_calc0 = inl_emit_b(e);
     uint32_t diff8_at = e->n;
     patch_branch(&e->w[to_diff8], (int64_t)diff8_at - to_diff8);
     put(e, EOR_X(15, 0, 3));
-    inl_add_imm(e, 6, 6, 8);
-    inl_add_imm(e, 7, 7, 8);
     diff_calc = e->n;
     patch_branch(&e->w[to_calc0], (int64_t)diff_calc - to_calc0);
+    /* Extract differing bytes directly from loaded registers (x0 vs x3) to avoid concurrent re-read TOCTOU. */
     put(e, RBIT_X(15, 15));
     put(e, CLZ_X(15, 15));
-    inl_lsr_imm(e, 15, 15, 3);
-    put(e, ADD_LSL(6, 6, 15, 0));
-    put(e, ADD_LSL(7, 7, 15, 0));
-    put(e, LDRB_X(15, 6, 0));
-    put(e, LDRB_X(0, 7, 0));
-    put(e, SUB_X(0, 15, 0));
+    put(e, 0x927d09efu); /* AND x15, x15, #0x38: (ctz >> 3) << 3 = bit shift of first differing byte */
+    put(e, 0x9ac02400u | (15u << 16) | (0u << 5) | 0u); /* LSRV x0, x0, x15 */
+    put(e, 0x9ac02400u | (15u << 16) | (3u << 5) | 3u); /* LSRV x3, x3, x15 */
+    put(e, UBFM_X(0, 0, 0, 7)); /* AND x0, x0, #0xff */
+    put(e, UBFM_X(3, 3, 0, 7)); /* AND x3, x3, #0xff */
+    put(e, SUB_X(0, 0, 3));
     inl_jump_b(e, &ok);
 
     uint32_t tail8_at = e->n;
@@ -2022,12 +2023,19 @@ static int emit_inline_memcmp(Emit *e, uint8_t id) {
     uint32_t to_bytes = inl_bcond(e, 3);
     put(e, LDR_X(15, 6, 0));
     put(e, LDR_X(0, 7, 0));
-    put(e, EOR_X(15, 15, 0));
-    uint32_t to_diff_tail8 = inl_cbnz(e, 15);
-    patch_branch(&e->w[to_diff_tail8], (int64_t)diff_calc - to_diff_tail8);
+    put(e, EOR_X(1, 15, 0));
+    uint32_t to_diff_tail8 = inl_cbnz(e, 1);
     inl_add_imm(e, 6, 6, 8);
     inl_add_imm(e, 7, 7, 8);
     inl_sub_imm(e, 2, 2, 8);
+    uint32_t to_bytes_after_tail = inl_emit_b(e);
+    patch_branch(&e->w[to_diff_tail8], (int64_t)e->n - to_diff_tail8);
+    put(e, MOV_X(3, 0));
+    put(e, MOV_X(0, 15));
+    put(e, MOV_X(15, 1));
+    uint32_t tail_to_calc = inl_emit_b(e);
+    patch_branch(&e->w[tail_to_calc], (int64_t)diff_calc - tail_to_calc);
+    patch_branch(&e->w[to_bytes_after_tail], (int64_t)e->n - to_bytes_after_tail);
     patch_branch(&e->w[to_bytes], (int64_t)e->n - to_bytes);
 
     uint32_t to_equal_end = inl_cbz(e, 2);
@@ -2462,10 +2470,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         uint32_t k = __builtin_ctz(op.bytes);
         put(e, 0xd1000000u | HV_TLB_ADJ << 10 | T << 5 | T); /* sub T, T, #ADJ */
         put(e, 0x92400000u | 50u << 16 | (49u + k) << 10 | T << 5 | T);
-    } else if (op.bytes <= HV_TLB_ADJ + 1 && !vec_kind && !e->slow_mem) {
+    } else if (op.bytes <= HV_TLB_ADJ + 1 && !op.vec && !e->slow_mem) {
         /* Fast check allows HV_TLB_ADJ bytes past page_va: accesses in the last
            15 bytes of a page (~0.09%) miss into hv_tlb_refill, which completes
-           plain integer ops in-place via try_fast_page_end_mem (or falls back). */
+           plain integer ops in-place via try_fast_page_end_mem (or falls back).
+           V=1 (op.vec) uses the exact end check so in-page SIMD loads/stores
+           never fall through to hv_mem_emulate. */
         put(e, UBFM_X(T, T, HV_TLB_PAGE_BITS, 63));
     } else {
         put_add_imm(e, T, T, (int64_t)op.bytes - 1 - HV_TLB_ADJ);
@@ -2473,9 +2483,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     }
     put(e, CBNZ_X(T));
     /* Pre/post-index writeback happens after the access, and RMW/ordered forms
-       have not touched guest state at retry: all non-vector accesses <= 64 B
-       can use the light TLB refill instead of hv_mem_emulate. */
-    int can_refill = !vec_kind && op.bytes <= 64 && !e->slow_mem;
+       have not touched guest state at retry: all accesses <= 64 B (including
+       LD1/ST1/LD2..ST4) can use the light TLB refill instead of hv_mem_emulate. */
+    int can_refill = op.bytes <= 64 && !e->slow_mem;
     /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 10 align, bit 0 write, bits 2..1 table, 8..3 bytes - 1 */
     uint32_t rflags = can_refill
         ? (1u << 9) | (uint32_t)(op.align && op.bytes > 1 ? 1u << 10 : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3
@@ -3491,10 +3501,13 @@ static void patch_branch(uint32_t *w, int64_t off) {
    go through one word at the end of the hot part. */
 static uint32_t link_site(Emit *e, uint32_t at) {
     if (!e->flat && (e->hot[at] & 0x7e000000) == 0x36000000) {
-        uint32_t v = e->other_n++;
-        if (v < MAX_WORDS) e->hot[v] = B_OP;
-        patch_branch(&e->hot[at], (int64_t)v - at);
-        at = v;
+        uint32_t v = e->other_n;
+        if (v < MAX_WORDS && (int64_t)v - (int64_t)at < 8192) {
+            e->other_n = v + 1;
+            e->hot[v] = B_OP;
+            patch_branch(&e->hot[at], (int64_t)v - at);
+            at = v;
+        }
     }
     link_here(e, at, 0);
     return at;
@@ -3556,7 +3569,7 @@ static void emit_ool(Emit *e) {
             retry = e->n;
             if (o->reload) put(e, LDR_X(o->reload - 1, 28, o->reload_slot)); /* the base the hot part did not load */
             put(e, B_OP);
-            plink(e, e->n - 1, 1, o->retry, 0);
+            plink(e, e->n - 1, 1, o->retry, to_cold);
         }
         uint32_t site_at = to_cold ? (link_here(e, o->at, 1), o->at) : link_site(e, o->at);
         uint32_t recheck_delta = (o->at + 1) - o->retry;
@@ -3731,6 +3744,7 @@ static uint32_t plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_
         /* Another load or store: what it may write. */
         if (op.load && !op.vec) KILL(op.rt), KILL(op.rt2);
         KILL(op.rs);
+        if (op.kind == HV_MEM_CASP && op.rs < 30) KILL(op.rs + 1);
         if (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST || op.mode == HV_ADDR_REG) KILL(op.rn);
         if (op.kind == HV_MEM_VEC_MULTI || op.kind == HV_MEM_VEC_SINGLE) KILL(op.rn);
     }

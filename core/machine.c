@@ -1036,12 +1036,12 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
     HvRam *r = hv_ram_lookup(m, pa);
     if (!r) return;
     uint64_t pg = (pa - r->pa) >> HV_TLB_PAGE_BITS;
-    if (!r->code_pages[pg]) return;
+    if (!__atomic_load_n(&r->code_pages[pg], __ATOMIC_SEQ_CST)) return;
     /* Blocks remember the generation they were made under; a stale one is
        retranslated the next time it is looked up. The block running now may
        finish with the old code, as it would with a real instruction pipeline. */
-    r->code_pages[pg] = 0;
-    if (r->tenured_code_pages) r->tenured_code_pages[pg] = 0;
+    __atomic_store_n(&r->code_pages[pg], 0, __ATOMIC_SEQ_CST);
+    if (r->tenured_code_pages) __atomic_store_n(&r->tenured_code_pages[pg], 0, __ATOMIC_SEQ_CST);
     /* Before the generation: a translator that sees the new generation must set its mask bits after
        this clear, or discard its work (see lookup's post-translation generation check). */
     if (r->smc_mask) __atomic_store_n(&r->smc_mask[pg], 0, __ATOMIC_SEQ_CST);

@@ -687,14 +687,29 @@ int main(void) {
         if (c5.ijc_shared_salt != sa_sh || c5.ijc_salt[0] == sa_priv)
             printf("  FAIL shared ijc B: sh=%llx expected=%llx\n", (unsigned long long)c5.ijc_shared_salt, (unsigned long long)sa_sh), failures++;
 
-        /* Dropping A's ASID must not drop B's shared slot. */
+        /* Dropping A's ASID (ASIDE1IS) must invalidate shared_ijc (via a new salt/cid)
+           so recycled L3 tables cannot alias the old shared entry. */
         hv_ijc_drop_asid(&c5, 1);
         uint64_t *tab0 = c5.pc_state->ijc;
-        uint64_t tag = shared ^ c5.ijc_shared_salt;
+        uint64_t tag = shared ^ sa_sh;
         uint64_t *ent = tab0 + (size_t)hv_ijc_index(tag) * 2;
+        uint64_t new_tag = shared ^ c5.ijc_shared_salt;
+        uint64_t *new_ent = tab0 + (size_t)hv_ijc_index(new_tag) * 2;
         checks++;
-        if (ent[0] != tag || ent[1] != (uint64_t)(uintptr_t)hv_block_code(&m, &blk))
-            printf("  FAIL shared ijc survived ASID drop\n"), failures++;
+        if (c5.ijc_shared_salt == sa_sh || new_ent[0] == new_tag || ent[0] == new_tag)
+            printf("  FAIL shared ijc survived ASID drop (ent=%llx new_ent=%llx sh=%llx old=%llx)\n",
+                   (unsigned long long)ent[0], (unsigned long long)new_ent[0],
+                   (unsigned long long)c5.ijc_shared_salt, (unsigned long long)sa_sh), failures++;
+
+        /* Re-establish shared group across A and B for isolation/range-drop checks. */
+        c5.ttbr0_el1 = A;
+        hv_ijc_switch(&c5);
+        sa_sh = c5.ijc_shared_salt;
+        hv_ijc_fill(&c5, &blk);
+        c5.ttbr0_el1 = B;
+        hv_ijc_switch(&c5);
+        tag = shared ^ c5.ijc_shared_salt;
+        ent = tab0 + (size_t)hv_ijc_index(tag) * 2;
 
         /* C has a different L2 table in shared region: must not share A/B's salt (gets its own group or private salt). */
         c5.ttbr0_el1 = C;

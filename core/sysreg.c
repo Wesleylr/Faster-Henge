@@ -532,7 +532,7 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                             known = 1;
                     }
                     static _Thread_local uint32_t sr_nth;
-                    if (known && (skip_sr < 2 || (sr_nth++ & 127) || !hv_tlb_check_all(cpu))) {
+                    if (known && dt < 4800 && (skip_sr < 2 || (sr_nth++ & 127) || !hv_tlb_check_all(cpu))) {
                         if (m->stats_interval) m->stats.sr_flush_skipped++;
                         return 0;
                     }
