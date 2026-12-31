@@ -42,15 +42,16 @@ enum Device {
         return mb >= 14_000 ? 8 : mb >= 10_000 ? 6 : mb >= 7_000 ? 4 : mb >= 5_000 ? 3 : 2
     }
 
-    /// The choices for a Mac's memory, in GB (and in 512 MB steps so 3584 MB / 3.5 GB can be selected).
+    /// The choices for a Mac's memory, in GB (and in 256 MB steps for fine tuning).
     static let memoryChoices = 1...16
     static let memoryMinMB = 1024
     static let memoryMaxMB = 16384
-    static let memoryStepMB = 512
+    static let memoryStepMB = 256
 
     static func formatMemoryMB(_ mb: Int) -> String {
         if mb % 1024 == 0 { return "\(mb / 1024) GB" }
-        return String(format: "%.1f GB", Double(mb) / 1024.0)
+        if mb % 512 == 0 { return String(format: "%.1f GB", Double(mb) / 1024.0) }
+        return String(format: "%.2f GB", Double(mb) / 1024.0)
     }
 
     /// What a choice risks on this device, if anything. An install always gets at least 2 GB (Installer.install).

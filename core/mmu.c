@@ -1888,6 +1888,7 @@ static uint64_t cold_va_lookup(HvMachine *m, const uint32_t *resume, uint32_t me
 }
 
 int hv_tlb_refill_compact(HvCpu *cpu, uint64_t va, uint32_t insn, uint32_t meta0, const uint32_t *resume, HvHelperInfo *info) {
+    if (meta0 & 1u) va = cpu->x[(insn >> 5) & 31u];
     uint32_t rflags = hv_mem_rflags_from_insn(insn, (meta0 >> 1) & 3u);
     info->insn = insn;
     info->op = HV_OP_MEM | (rflags << 8);

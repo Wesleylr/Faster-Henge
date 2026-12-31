@@ -268,7 +268,7 @@ Lhelper_normal:
 Lhelper_mem_compact:
     // Compact OOL_SLOW stub (4 words instead of 8, no per-block page quad):
     //   [x30+0]: insn
-    //   [x30+4]: meta0 (el_idx[2:1] | insn_idx[9:3] | delta_join[13:10] | (back_retry-1)[31:14])
+    //   [x30+4]: meta0 (va_from_rn[0] | el_idx[2:1] | insn_idx[9:3] | delta_join[13:10] | (back_retry-1)[31:14])
     // Guest x30 is already saved in [x28, #240]; x7 holds the guest VA; NZCV is live.
     stp x0, x1, [x28, #0]
     stp x2, x3, [x28, #16]

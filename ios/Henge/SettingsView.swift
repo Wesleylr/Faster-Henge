@@ -117,6 +117,8 @@ struct SettingsView: View {
                     Toggle("Grouped memory accesses", isOn: $groups)
                     Toggle("Superblocks (experimental)", isOn: $superblocks)
                     Picker("Code cache", selection: $codeCacheMB) {
+                        Text("256 MB").tag(256)
+                        Text("320 MB").tag(320)
                         Text("384 MB").tag(384)
                         Text("512 MB").tag(512)
                         Text("1 GB").tag(1024)

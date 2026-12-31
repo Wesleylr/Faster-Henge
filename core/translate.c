@@ -70,6 +70,7 @@ typedef struct {
     uint32_t rflags;    /* hv_tlb_refill's flags for it (0: no refill, straight to the helper) */
     uint8_t plain;      /* exits: an ordinary branch (see put_branch_exit); 2: one whose exit_req check is done already */
     uint8_t in_cold;    /* 1: emitted from cold code (e.g. HV_GROUPS fallback copy) */
+    uint8_t direct;     /* 1: addr == op.rn (non-stolen, non-literal, no pre-access offset) */
 } Ool;
 
 /* Loads and stores on one base register, close together in a block: the first
@@ -2461,10 +2462,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         uint32_t k = __builtin_ctz(op.bytes);
         put(e, 0xd1000000u | HV_TLB_ADJ << 10 | T << 5 | T); /* sub T, T, #ADJ */
         put(e, 0x92400000u | 50u << 16 | (49u + k) << 10 | T << 5 | T);
+    } else if (op.bytes <= HV_TLB_ADJ + 1 && !vec_kind && !e->slow_mem) {
+        /* Fast check allows HV_TLB_ADJ bytes past page_va: accesses in the last
+           15 bytes of a page (~0.09%) miss into hv_tlb_refill, which completes
+           plain integer ops in-place via try_fast_page_end_mem (or falls back). */
+        put(e, UBFM_X(T, T, HV_TLB_PAGE_BITS, 63));
     } else {
-        /* The exact end: inpage + bytes - 1. For a small access the correction is
-           negative (put_add_imm subtracts), so a page-tail access passes here instead
-           of taking the conservative OOL exact-recheck path. */
         put_add_imm(e, T, T, (int64_t)op.bytes - 1 - HV_TLB_ADJ);
         put(e, UBFM_X(T, T, HV_TLB_PAGE_BITS, 63));
     }
@@ -2481,7 +2484,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                      .addr = (uint8_t)addr,
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                      .tag_off = (uint32_t)(el_idx * 2 + (op.store ? 1 : 0)), .retry = retry, .rflags = rflags,
-                     .reload = (uint8_t)(live_base && !role ? A + 1 : 0), .reload_slot = slot_of(op.rn)});
+                     .reload = (uint8_t)(live_base && !role ? A + 1 : 0), .reload_slot = slot_of(op.rn),
+                     .direct = (uint8_t)direct});
     slow = e->nool - 1;
     }
     /* Single loads and stores take [addr, addend] directly; the rest want the host address in A. */
@@ -3521,12 +3525,16 @@ static void emit_ool(Emit *e) {
             else link_site(e, o->at);
             uint32_t insn_idx = (uint32_t)(insn_off >> 2);
             uint32_t el_idx = (o->rflags >> 1) & 3u;
-            if (o->addr != 7) put(e, MOV_X(7, o->addr));
+            /* Lhelper_mem_compact saves x0..x5,x8..x14,x16..x17 before calling C, so direct
+               loads/stores using those base regs can set meta0 bit 0 and skip `mov x7, rn`. */
+            int va_from_rn = o->addr != 7 && o->direct && o->addr <= 17 && !is_free(o->addr) &&
+                             ((o->insn >> 5) & 31u) == o->addr;
+            if (o->addr != 7 && !va_from_rn) put(e, MOV_X(7, o->addr));
             put(e, STR_X(30, 28, HV_CPU_X(30)));
             put_tramp(e, BL_OP, TRAMP_MEM_SLOW);
             uint32_t meta_at = e->n + 1;
             put(e, o->insn);
-            put(e, (el_idx << 1) | (insn_idx << 3) | (delta_join << 10));
+            put(e, (va_from_rn ? 1u : 0u) | (el_idx << 1) | (insn_idx << 3) | (delta_join << 10));
             e->mfix[e->nmfix].at = meta_at;
             e->mfix[e->nmfix].retry = o->retry;
             e->mfix[e->nmfix].cold = (uint8_t)(!e->flat);
